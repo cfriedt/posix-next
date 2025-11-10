@@ -19,7 +19,7 @@ extern "C" {
 /* SIG_ERR must be defined by the libc signal.h */
 
 #if defined(_XOPEN_SOURCE) || defined(__DOXYGEN__)
-#define SIG_HOLD ((void *)-2)
+#define SIG_HOLD ((void (*)(int))-2)
 #endif
 
 /* SIG_IGN must be defined by the libc signal.h */
