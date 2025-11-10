@@ -14,7 +14,7 @@
 #define SELECT_NANOSLEEP       1
 #define SELECT_CLOCK_NANOSLEEP 0
 
-static inline uint64_t cycle_get_64(void)
+static inline __maybe_unused uint64_t cycle_get_64(void)
 {
 	if (IS_ENABLED(CONFIG_TIMER_HAS_64BIT_CYCLE_COUNTER)) {
 		return k_cycle_get_64();
