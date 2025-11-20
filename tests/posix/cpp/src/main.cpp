@@ -10,6 +10,7 @@
 #include <fnmatch.h>
 #include <grp.h>
 #include <limits.h>
+#include <monetary.h>
 #include <mqueue.h>
 #include <net/if.h>
 #include <netdb.h>
