@@ -1,0 +1,606 @@
+diff --git a/tests/kernel/mem_protect/mem_map/prj.conf b/tests/kernel/mem_protect/mem_map/prj.conf
+index e39776e7067..2bbba1d59e2 100644
+--- a/tests/kernel/mem_protect/mem_map/prj.conf
++++ b/tests/kernel/mem_protect/mem_map/prj.conf
+@@ -1,2 +1,4 @@
+ CONFIG_ZTEST=y
+ CONFIG_TEST_USERSPACE=y
++CONFIG_DYNAMIC_OBJECTS=y
++CONFIG_HEAP_MEM_POOL_SIZE=4096
+diff --git a/tests/kernel/mem_protect/mem_map/src/main.c b/tests/kernel/mem_protect/mem_map/src/main.c
+index 765545baaae..5db1af13718 100644
+--- a/tests/kernel/mem_protect/mem_map/src/main.c
++++ b/tests/kernel/mem_protect/mem_map/src/main.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
++#include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/ztest.h>
+ #include <zephyr/toolchain.h>
+ #include <mmu.h>
+@@ -771,6 +772,49 @@ ZTEST(mem_map_api, test_k_mem_map_user)
+ #endif /* CONFIG_USERSPACE */
+ }
+ 
++/**
++ * @brief Test that a mapped stack object is referenced by its creator at once
++ *
++ * @details
++ * k_object_map_size() hands the object to the kernel-object collector, which
++ * frees any dynamic object nothing references, on the next permission sweep
++ * from any CPU. The creator's permission therefore has to be in place by the
++ * time the object is collectable, not granted afterwards. Skipped without
++ * userspace or dynamic objects.
++ *
++ * Test steps:
++ * - Map a stack object with k_object_map_size().
++ * - Look it up and validate it for the calling thread.
++ * - Revoke the calling thread's access and look it up again.
++ *
++ * Expected result:
++ * - The object is collectable and valid for its creator right after the call.
++ * - It is gone once that last reference is dropped.
++ *
++ * @see k_object_map_size()
++ */
++ZTEST(mem_map_api, test_k_object_map_size)
++{
++#if defined(CONFIG_USERSPACE) && defined(CONFIG_DYNAMIC_OBJECTS)
++	k_thread_stack_t *stack;
++	struct k_object *ko;
++
++	k_thread_system_pool_assign(k_current_get());
++	stack = k_object_map_size(K_OBJ_THREAD_STACK_ELEMENT, CONFIG_MMU_PAGE_SIZE);
++	zassert_not_null(stack, "mapping a stack object failed");
++	ko = k_object_find(stack);
++	zassert_not_null(ko, "mapped stack object not found");
++	zassert_true((ko->flags & K_OBJ_FLAG_ALLOC) != 0U, "mapped stack object not collectable");
++	zassert_equal(k_object_validate(ko, K_OBJ_THREAD_STACK_ELEMENT, _OBJ_INIT_ANY), 0,
++		      "creator holds no reference to its mapped stack object");
++
++	k_object_access_revoke(stack, k_current_get());
++	zassert_is_null(k_object_find(stack), "unreferenced mapped stack object was kept");
++#else
++	ztest_test_skip();
++#endif /* CONFIG_USERSPACE && CONFIG_DYNAMIC_OBJECTS */
++}
++
+ /* ztest main entry*/
+ void *mem_map_env_setup(void)
+ {
+diff --git a/tests/kernel/signal/src/main.c b/tests/kernel/signal/src/main.c
+index 2166cf223dc..8ddddb2a040 100644
+--- a/tests/kernel/signal/src/main.c
++++ b/tests/kernel/signal/src/main.c
+@@ -20,6 +20,7 @@ BUILD_ASSERT(K_SIG_NUM_RT >= 0);
+ static void block_rt_signals(void);
+ static void k_sig_queue_reused_thread_object(void);
+ static void k_sig_queue_dead_target(void);
++static void k_sig_queue_pinned_target(void);
+ static void k_sig_queue_kill(void);
+ 
+ static struct k_sig_set rt_sigset;
+@@ -86,6 +87,7 @@ ZTEST(signal, test_k_sig_queue)
+ 
+ 	k_sig_queue_reused_thread_object();
+ 	k_sig_queue_dead_target();
++	k_sig_queue_pinned_target();
+ 	k_sig_queue_kill();
+ }
+ 
+@@ -280,6 +282,32 @@ static void k_sig_queue_dead_target(void)
+ 	zassert_equal(k_sig_timedwait(&rt_sigset, NULL, K_NO_WAIT), K_SIG_RTMIN);
+ }
+ 
++static void unpin_work_fn(struct k_work *work)
++{
++	ARG_UNUSED(work);
++
++	z_sig_unpin(&noop_test_thread);
++}
++
++static K_WORK_DELAYABLE_DEFINE(unpin_work, unpin_work_fn);
++
++/* a join does not return while a signal operation holds the thread */
++static void k_sig_queue_pinned_target(void)
++{
++	uint32_t t0;
++
++	k_thread_create(&noop_test_thread, noop_test_stack, K_THREAD_STACK_SIZEOF(noop_test_stack),
++			dead_target_entry, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0,
++			K_FOREVER);
++	z_sig_pin(&noop_test_thread);
++	k_thread_abort(&noop_test_thread);
++
++	t0 = k_uptime_get_32();
++	(void)k_work_schedule(&unpin_work, K_MSEC(100));
++	zassert_ok(k_thread_join(&noop_test_thread, K_FOREVER));
++	zassert_true((k_uptime_get_32() - t0) >= 90U, "the join returned with the thread held");
++}
++
+ static ZTEST_BMEM volatile bool kill_spinning;
+ 
+ static void kill_spin_entry(void *arg1, void *arg2, void *arg3)
+diff --git a/tests/kernel/threads/dynamic_thread/prj.conf b/tests/kernel/threads/dynamic_thread/prj.conf
+index f70a552b445..6f0793694ec 100644
+--- a/tests/kernel/threads/dynamic_thread/prj.conf
++++ b/tests/kernel/threads/dynamic_thread/prj.conf
+@@ -1,3 +1,4 @@
+ CONFIG_ZTEST=y
+ CONFIG_TEST_USERSPACE=y
+ CONFIG_HEAP_MEM_POOL_SIZE=32768
++CONFIG_THREAD_DETACH=y
+diff --git a/tests/kernel/threads/dynamic_thread/src/main.c b/tests/kernel/threads/dynamic_thread/src/main.c
+index 795aea63589..41e6ea4c133 100644
+--- a/tests/kernel/threads/dynamic_thread/src/main.c
++++ b/tests/kernel/threads/dynamic_thread/src/main.c
+@@ -7,10 +7,14 @@
+ #include <zephyr/ztest.h>
+ #include <zephyr/irq_offload.h>
+ #include <zephyr/debug/stack.h>
++#include <zephyr/internal/syscall_handler.h>
+ 
+ #define STACKSIZE (256 + CONFIG_TEST_EXTRA_STACK_SIZE)
+ 
+ static K_THREAD_STACK_DEFINE(dyn_thread_stack, STACKSIZE);
++/* a supervisor thread runs the kernel on its own stack */
++#define KERNEL_STACKSIZE (1024 + CONFIG_TEST_EXTRA_STACK_SIZE)
++static K_KERNEL_STACK_DEFINE(kernel_thread_stack, KERNEL_STACKSIZE);
+ static K_SEM_DEFINE(start_sem, 0, 1);
+ static K_SEM_DEFINE(end_sem, 0, 1);
+ static ZTEST_BMEM struct k_thread *dyn_thread;
+@@ -271,6 +275,105 @@ ZTEST(thread_dynamic, test_thread_index_recycled_on_unref)
+ 	zassert_mem_equal(before, _thread_idx_map, sizeof(before), "thread indexes leaked");
+ }
+ 
++/* allocate thread objects until none is left, then release them all: the number tells
++ * whether every index has come back
++ */
++static int count_free_thread_objects(void)
++{
++	int n = 0;
++
++	while (n < (int)ARRAY_SIZE(dynamic_threads)) {
++		dynamic_threads[n] = k_object_alloc(K_OBJ_THREAD);
++		if (dynamic_threads[n] == NULL) {
++			break;
++		}
++		n++;
++	}
++	for (int i = 0; i < n; i++) {
++		k_object_release(dynamic_threads[i]);
++		dynamic_threads[i] = NULL;
++	}
++
++	return n;
++}
++
++/**
++ * @ingroup kernel_thread_tests
++ * @brief A running thread's object outlives its references; the join disposes of it
++ *
++ * @details The creator's release and even k_object_free() must leave a running
++ * thread's object alone. Joining the dead thread is its reap: the object is
++ * disposed of and its thread index returns.
++ */
++ZTEST(thread_dynamic, test_thread_object_live_until_joined)
++{
++	struct k_thread *t;
++	k_tid_t tid;
++	int free_objs;
++
++	if (!IS_ENABLED(CONFIG_USERSPACE)) {
++		ztest_test_skip();
++	}
++
++	free_objs = count_free_thread_objects();
++	t = k_object_alloc(K_OBJ_THREAD);
++	zassert_not_null(t, "unable to allocate a thread object");
++
++	tid = k_thread_create(t, kernel_thread_stack, KERNEL_STACKSIZE, dyn_thread_entry, NULL,
++			      NULL, NULL, 0, 0, K_NO_WAIT);
++	zassert_equal(tid, t);
++
++	/* the creator's reference goes: the thread's own keeps the object */
++	k_object_release(t);
++	zassert_not_null(k_object_find(t), "running thread's object disposed by release");
++	k_object_free(t);
++	zassert_not_null(k_object_find(t), "running thread's object disposed by k_object_free()");
++
++	k_sem_give(&start_sem);
++	zassert_ok(k_sem_take(&end_sem, K_FOREVER));
++	zassert_ok(k_thread_join(t, K_FOREVER));
++
++	zassert_equal(count_free_thread_objects(), free_objs, "joined thread's index not returned");
++}
++
++/**
++ * @ingroup kernel_thread_tests
++ * @brief A detached thread's death is its reap
++ *
++ * @details No join is possible; the next thread allocation finds the index of
++ * the dead detached thread back in the map.
++ */
++ZTEST(thread_dynamic, test_thread_object_detached_reaped)
++{
++	struct k_thread *t;
++	int free_objs;
++
++	if (!IS_ENABLED(CONFIG_USERSPACE)) {
++		ztest_test_skip();
++	}
++
++	free_objs = count_free_thread_objects();
++	t = k_object_alloc(K_OBJ_THREAD);
++	zassert_not_null(t, "unable to allocate a thread object");
++
++	(void)k_thread_create(t, kernel_thread_stack, KERNEL_STACKSIZE, dyn_thread_entry, NULL,
++			      NULL, NULL, 0, 0, K_NO_WAIT);
++	zassert_ok(k_thread_detach(t));
++
++	k_sem_give(&start_sem);
++	zassert_ok(k_sem_take(&end_sem, K_FOREVER));
++
++	/* the thread exits right after the give: give it a bounded time to halt */
++	for (uint32_t t0 = k_uptime_get_32(); (k_uptime_get_32() - t0) < 500U;) {
++		if (count_free_thread_objects() == free_objs) {
++			break;
++		}
++		k_msleep(1);
++	}
++	zassert_equal(count_free_thread_objects(), free_objs,
++		      "detached thread's index not returned");
++}
++
+ /**
+  * @brief Verify that a kernel thread can create a dynamic user thread.
+  *
+diff --git a/tests/kernel/threads/sys_thread/CMakeLists.txt b/tests/kernel/threads/sys_thread/CMakeLists.txt
+new file mode 100644
+index 00000000000..740660e5ee8
+--- /dev/null
++++ b/tests/kernel/threads/sys_thread/CMakeLists.txt
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: Apache-2.0
++
++cmake_minimum_required(VERSION 3.20.0)
++find_package(Zephyr HINTS $ENV{ZEPHYR_BASE})
++project(sys_thread)
++
++target_sources(app PRIVATE src/main.c)
+diff --git a/tests/kernel/threads/sys_thread/Kconfig b/tests/kernel/threads/sys_thread/Kconfig
+new file mode 100644
+index 00000000000..969ada12482
+--- /dev/null
++++ b/tests/kernel/threads/sys_thread/Kconfig
+@@ -0,0 +1,15 @@
++# Copyright (c) 2026, Friedt Professional Engineering Services, Inc
++# SPDX-License-Identifier: Apache-2.0
++
++config SYS_THREAD_STACK_MIN_ADD_TEST
++	def_int 2
++
++config SYS_THREAD_THREAD_MIN_ADD_TEST
++	def_int 2
++
++# Thread stacks on e.g. x86* can be quite large due to guard regions
++config HEAP_MEM_POOL_ADD_SIZE_TEST
++	def_int 65536 if USERSPACE
++	def_int 16384
++
++source "Kconfig.zephyr"
+diff --git a/tests/kernel/threads/sys_thread/prj.conf b/tests/kernel/threads/sys_thread/prj.conf
+new file mode 100644
+index 00000000000..aefd71a909a
+--- /dev/null
++++ b/tests/kernel/threads/sys_thread/prj.conf
+@@ -0,0 +1,16 @@
++CONFIG_ZTEST=y
++CONFIG_SYS_THREAD=y
++
++# these should be 1 larger than the corresponding MIN_ADD values in Kconfig
++CONFIG_SYS_THREAD_STACK_MAX=3
++CONFIG_SYS_THREAD_THREAD_MAX=3
++
++CONFIG_MAIN_STACK_SIZE=4096
++CONFIG_ZTEST_STACK_SIZE=4096
++
++# This is to avoid ballooning stack sizes with large guard regions on x86*
++CONFIG_INIT_STACKS=y
++CONFIG_MAX_THREAD_BYTES=6
++CONFIG_HW_STACK_PROTECTION=n
++CONFIG_TEST_HW_STACK_PROTECTION=n
++CONFIG_THREAD_DETACH=y
+diff --git a/tests/kernel/threads/sys_thread/src/main.c b/tests/kernel/threads/sys_thread/src/main.c
+new file mode 100644
+index 00000000000..451aaf25f31
+--- /dev/null
++++ b/tests/kernel/threads/sys_thread/src/main.c
+@@ -0,0 +1,224 @@
++/*
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/kernel.h>
++#include <zephyr/sys/thread.h>
++#include <zephyr/ztest.h>
++
++
++static void thread_entry(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++}
++
++ZTEST_USER(sys_thread, test_thread_pool)
++{
++	int i;
++	struct k_thread *th[SYS_THREAD_THREAD_MIN + 1];
++
++	for (i = 0; i < SYS_THREAD_THREAD_MIN; ++i) {
++		zassert_ok(sys_thread_create(&th[i], NULL, 0, 0, thread_entry, NULL, NULL, NULL,
++					K_LOWEST_APPLICATION_THREAD_PRIO,
++					K_INHERIT_PERMS));
++	}
++
++	if (CONFIG_SYS_THREAD_THREAD_MAX == SYS_THREAD_THREAD_MIN) {
++		/* if min and max are the same, only statically allocated threads are in the pool */
++		zassert_equal(-ENOMEM, sys_thread_create(&th[i], NULL, 0, 0, thread_entry, NULL,
++					NULL, NULL,
++					K_LOWEST_APPLICATION_THREAD_PRIO, 0));
++	} else {
++		/* allocate one more from the heap */
++		zassert_ok(sys_thread_create(&th[i], NULL, 0, 0, thread_entry, NULL, NULL, NULL,
++					K_LOWEST_APPLICATION_THREAD_PRIO, 0));
++		++i;
++	}
++
++	for (--i; i >= 0; --i) {
++		zassert_ok(k_thread_join(th[i], K_FOREVER));
++	}
++}
++
++static ZTEST_BMEM sys_thread_once_t once = SYS_THREAD_ONCE_INIT;
++static ZTEST_BMEM int once_count;
++static ZTEST_BMEM bool once_started;
++
++static void once_func(void)
++{
++	++once_count;
++}
++
++static void once_slow(void)
++{
++	once_started = true;
++	k_msleep(20);
++	++once_count;
++}
++
++static void once_entry(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	sys_thread_once(&once, (void (*)(void))p1);
++}
++
++static void once_reset(void)
++{
++	once = (sys_thread_once_t)SYS_THREAD_ONCE_INIT;
++	once_count = 0;
++	once_started = false;
++}
++
++static void once_single(void)
++{
++	struct k_thread *th;
++
++	once_reset();
++
++	sys_thread_once(&once, once_func);
++	sys_thread_once(&once, once_func);
++
++	zassert_ok(sys_thread_create(&th, NULL, 0, 0, once_entry, once_func, NULL, NULL,
++				     K_LOWEST_APPLICATION_THREAD_PRIO, K_INHERIT_PERMS));
++	zassert_ok(k_thread_join(th, K_FOREVER));
++
++	zassert_equal(once_count, 1, "init routine ran %d times", once_count);
++}
++
++static void once_contended(void)
++{
++	struct k_thread *th;
++
++	once_reset();
++
++	zassert_ok(sys_thread_create(&th, NULL, 0, 0, once_entry, once_slow, NULL, NULL,
++				     K_LOWEST_APPLICATION_THREAD_PRIO, K_INHERIT_PERMS));
++	while (!once_started) {
++		k_msleep(1);
++	}
++
++	/* must block until the initializer in th completes */
++	sys_thread_once(&once, once_slow);
++	zassert_equal(once_count, 1, "returned before init routine completed");
++
++	zassert_ok(k_thread_join(th, K_FOREVER));
++	zassert_equal(once_count, 1, "init routine ran %d times", once_count);
++}
++
++ZTEST_USER(sys_thread, test_once)
++{
++	once_single();
++	once_contended();
++}
++
++static void sleep_entry(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	k_sleep(K_FOREVER);
++}
++
++/* detached pooled threads return to the pool on their own: the pool fills again */
++ZTEST_USER(sys_thread, test_thread_pool_detached)
++{
++	struct k_thread *th[SYS_THREAD_THREAD_MIN];
++
++	if (SYS_THREAD_THREAD_MIN == 0) {
++		ztest_test_skip();
++	}
++
++	for (int round = 0; round < 3; ++round) {
++		for (int i = 0; i < SYS_THREAD_THREAD_MIN; ++i) {
++			zassert_ok(sys_thread_create(&th[i], NULL, 0, 0, thread_entry, NULL, NULL,
++						     NULL, K_LOWEST_APPLICATION_THREAD_PRIO,
++						     K_INHERIT_PERMS),
++				   "round %d: thread %d", round, i);
++			zassert_ok(k_thread_detach(th[i]));
++		}
++		/* let them run and exit; the next allocation reclaims them */
++		k_msleep(20);
++	}
++}
++
++/* threads aborted by another thread are parked, and their join reclaims them */
++ZTEST_USER(sys_thread, test_thread_pool_abort)
++{
++	struct k_thread *th[SYS_THREAD_THREAD_MIN];
++
++	if (SYS_THREAD_THREAD_MIN == 0) {
++		ztest_test_skip();
++	}
++
++	for (int round = 0; round < 3; ++round) {
++		for (int i = 0; i < SYS_THREAD_THREAD_MIN; ++i) {
++			zassert_ok(sys_thread_create(&th[i], NULL, 0, 0, sleep_entry, NULL, NULL,
++						     NULL, K_LOWEST_APPLICATION_THREAD_PRIO,
++						     K_INHERIT_PERMS),
++				   "round %d: thread %d", round, i);
++		}
++		k_msleep(5);
++		for (int i = 0; i < SYS_THREAD_THREAD_MIN; ++i) {
++			k_thread_abort(th[i]);
++		}
++		for (int i = 0; i < SYS_THREAD_THREAD_MIN; ++i) {
++			zassert_ok(k_thread_join(th[i], K_NO_WAIT));
++		}
++	}
++}
++
++#ifdef CONFIG_SIGNAL
++static K_SEM_DEFINE(signal_blocked, 0, 1);
++static K_SEM_DEFINE(signal_exit, 0, 1);
++
++static void signal_entry(void *p1, void *p2, void *p3)
++{
++	struct k_sig_set set;
++
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	(void)k_sig_emptyset(&set);
++	(void)k_sig_addset(&set, K_SIG_RTMIN);
++	(void)k_sig_mask(K_SIG_BLOCK, &set, NULL);
++	k_sem_give(&signal_blocked);
++	(void)k_sem_take(&signal_exit, K_FOREVER);
++}
++
++/* the signals still queued for a pooled thread go with it when it is reaped */
++ZTEST(sys_thread, test_thread_pool_signal)
++{
++	const union k_sig_val val = {0};
++	struct k_sig_set set;
++	struct k_thread *th;
++
++	zassert_ok(sys_thread_create(&th, NULL, 0, 0, signal_entry, NULL, NULL, NULL,
++				     K_LOWEST_APPLICATION_THREAD_PRIO, 0));
++	zassert_ok(k_sem_take(&signal_blocked, K_FOREVER));
++
++	/* fill the queue with signals the thread blocks and never takes */
++	for (int i = 0; i < SIGNAL_QUEUE_SIZE; ++i) {
++		zassert_ok(k_sig_queue(th, K_SIG_RTMIN, val), "signal %d", i);
++	}
++	zassert_equal(k_sig_queue(k_current_get(), K_SIG_RTMIN, val), -EAGAIN);
++
++	k_sem_give(&signal_exit);
++	zassert_ok(k_thread_join(th, K_FOREVER));
++
++	/* nothing names the reaped thread: the queue has room again */
++	zassert_ok(k_sig_queue(k_current_get(), K_SIG_RTMIN, val));
++	(void)k_sig_emptyset(&set);
++	(void)k_sig_addset(&set, K_SIG_RTMIN);
++	zassert_equal(k_sig_timedwait(&set, NULL, K_NO_WAIT), K_SIG_RTMIN);
++}
++#endif /* CONFIG_SIGNAL */
++
++ZTEST_SUITE(sys_thread, NULL, NULL, NULL, NULL, NULL);
+diff --git a/tests/kernel/threads/sys_thread/testcase.yaml b/tests/kernel/threads/sys_thread/testcase.yaml
+new file mode 100644
+index 00000000000..0cf34b0f20c
+--- /dev/null
++++ b/tests/kernel/threads/sys_thread/testcase.yaml
+@@ -0,0 +1,56 @@
++common:
++  tags:
++    - kernel
++  min_ram: 64
++
++tests:
++  kernel.threads.sys_thread:
++    integration_platforms:
++      - native_sim
++      - qemu_x86
++      - qemu_x86/atom/nommu
++      - qemu_x86_64
++      - qemu_cortex_a53
++      - qemu_cortex_a53/qemu_cortex_a53/smp
++      - qemu_cortex_m3
++      - qemu_riscv32
++      - qemu_riscv32e
++      - qemu_riscv64
++      - qemu_riscv64/qemu_virt_riscv64/smp
++
++  kernel.threads.sys_thread.userspace:
++    filter: ARCH_HAS_USERSPACE
++    # skip x86* here because of the extremely large guard regions required
++    # See tests/kernel/threads/dynamic_thread_stack for those platforms.
++    # Probably should have an elastipool option that uses paged memory and
++    # make that the default on systems with paged memory.
++    platform_exclude:
++      - qemu_x86
++      - qemu_x86/atom/nommu
++      - qemu_x86_64
++    integration_platforms:
++      - qemu_cortex_a53
++      - qemu_cortex_a53/qemu_cortex_a53/smp
++      - qemu_cortex_m3
++      - qemu_riscv32
++      - qemu_riscv32e
++      - qemu_riscv64
++      - qemu_riscv64/qemu_virt_riscv64/smp
++    extra_configs:
++      - CONFIG_USERSPACE=y
++      - CONFIG_TEST_USERSPACE=y
++
++  kernel.threads.sys_thread.signal:
++    integration_platforms:
++      - native_sim
++      - qemu_x86_64
++      - qemu_cortex_a53
++      - qemu_cortex_m3
++      - qemu_riscv32
++      - qemu_riscv64
++    extra_configs:
++      - CONFIG_POLL=y
++      - CONFIG_SIGNAL=y
++      # a real-time signal, so that every one queued takes a slot of its own
++      - CONFIG_SIGNAL_SET_SIZE=40
++      - CONFIG_SIGNAL_QUEUE_SIZE=4
