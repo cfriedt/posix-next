@@ -15,6 +15,9 @@
   <a href="https://github.com/cfriedt/posix-next/actions/workflows/docs.yml">
     <img src="https://github.com/cfriedt/posix-next/actions/workflows/docs.yml/badge.svg" alt="Documentation">
   </a>
+  <a href="https://github.com/cfriedt/posix-next/actions/workflows/cpp.yml">
+    <img src="https://github.com/cfriedt/posix-next/actions/workflows/cpp.yml/badge.svg" alt="C++">
+  </a>
   <a href="https://app.codecov.io/gh/cfriedt/posix-next">
     <img src="https://codecov.io/gh/cfriedt/posix-next/branch/main/graph/badge.svg" alt="Coverage">
   </a>

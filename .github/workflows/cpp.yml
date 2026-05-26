@@ -1,0 +1,76 @@
+name: C++
+
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp-prep:
+    runs-on: ubuntu-24.04
+    outputs:
+      skip_nightly: ${{ steps.skip.outputs.skip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+
+      - name: Check if scheduled nightly should run
+        id: skip
+        uses: ./.github/actions/skip-unchanged-nightly
+        with:
+          artifact: cpp-twister
+
+  cpp:
+    needs: cpp-prep
+    if: needs.cpp-prep.outputs.skip_nightly != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up workspace
+        id: workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          toolchains: aarch64-zephyr-elf:arm-zephyr-eabi:riscv64-zephyr-elf:x86_64-zephyr-elf
+          ccache-key-prefix: cpp
+
+      - name: Run Tests with Twister (C++)
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_CONFIG_PROFILE: twister_cpp
+        run: |
+          set -euo pipefail
+          ccache --zero-stats
+          "${{ github.workspace }}/${{ env.MANIFEST_PATH }}/scripts/ci/runci.sh" -i
+          ccache --show-stats
+
+      - name: Upload twister report
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpp-twister
+          path: |
+            ${{ github.workspace }}/twister-out/twister.json
+            ${{ github.workspace }}/twister-out/twister.xml
+          if-no-files-found: error
+
+      - name: Save workspace ccache
+        if: always() && !cancelled()
+        uses: ./.github/actions/save-workspace-ccache
+        with:
+          cache-primary-key: ${{ steps.workspace.outputs.ccache-primary-key }}
+          save: true
