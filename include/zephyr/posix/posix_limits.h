@@ -167,7 +167,8 @@
 #define MQ_OPEN_MAX \
 	COND_CODE_1(CONFIG_POSIX_MESSAGE_PASSING, (CONFIG_POSIX_MQ_OPEN_MAX), (0))
 #undef MQ_PRIO_MAX
-#define MQ_PRIO_MAX                   _POSIX_MQ_PRIO_MAX
+#define MQ_PRIO_MAX \
+	COND_CODE_1(CONFIG_POSIX_MESSAGE_PASSING, (CONFIG_POSIX_MQ_PRIO_MAX), (_POSIX_MQ_PRIO_MAX))
 #undef OPEN_MAX
 /* the descriptor table: per process when sized, else the system-wide one CMake sizes */
 #if defined(CONFIG_ZVFS_PROC_OPEN_MAX) && (CONFIG_ZVFS_PROC_OPEN_MAX > 0)
