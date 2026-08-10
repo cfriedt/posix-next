@@ -1,0 +1,53 @@
+diff --git a/include/zephyr/kernel/thread.h b/include/zephyr/kernel/thread.h
+--- a/include/zephyr/kernel/thread.h
++++ b/include/zephyr/kernel/thread.h
+@@ -298,14 +298,6 @@ struct k_thread {
+ 	/** threads waiting in k_thread_join() */
+ 	_wait_q_t join_queue;
+ 
+-#if defined(CONFIG_USERSPACE)
+-	/**
+-	 * The futex this thread is waiting on.
+-	 * Value may be stale if inspected while thread is not waiting on a futex.
+-	 */
+-	void *futex_pointer;
+-#endif /* CONFIG_USERSPACE */
+-
+ #if defined(CONFIG_POLL)
+ 	struct z_poller poller;
+ #endif /* CONFIG_POLL */
+diff --git a/kernel/userspace/futex.c b/kernel/userspace/futex.c
+--- a/kernel/userspace/futex.c
++++ b/kernel/userspace/futex.c
+@@ -101,7 +101,7 @@ static int futex_wake_one_walk_op(struct k_thread *thread, void *data)
+ 	struct futex_walk_data *walk_data = data;
+ 
+ 	/* Ignore threads waiting on different futexes */
+-	if (thread->futex_pointer == walk_data->futex) {
++	if (thread->base.swap_data == (void *)walk_data->futex) {
+ 		/* Find the highest priority thread */
+ 		if (walk_data->head == NULL ||
+ 		    z_is_prio_higher(thread->base.prio, walk_data->head->base.prio)) {
+@@ -121,7 +121,7 @@ static int futex_wake_all_walk_op(struct k_thread *thread, void *data)
+ 	struct futex_walk_data *walk_data = data;
+ 
+ 	/* Ignore threads waiting on different futexes */
+-	if (thread->futex_pointer == walk_data->futex) {
++	if (thread->base.swap_data == (void *)walk_data->futex) {
+ #ifndef CONFIG_WAITQ_SCALABLE
+ 		/*
+ 		 * Note: z_sched_wake_thread_locked() is safe
+@@ -203,10 +203,10 @@ int z_impl_k_futex_wait(struct k_futex *futex, int expected, k_timeout_t timeout
+ 	}
+ 
+ 	/*
+-	 * Store futex pointer we are waiting on, so that it can be used to filter
+-	 * futexes when walking the wait queue
++	 * Record the futex we are waiting on in swap_data, so that it can be used
++	 * to filter futexes when walking the wait queue
+ 	 */
+-	_current->futex_pointer = futex;
++	_current->base.swap_data = futex;
+ #ifdef CONFIG_WAITQ_SCALABLE
+ 	_current->next_wake_link = NULL;
+ #endif /* CONFIG_WAITQ_SCALABLE */
