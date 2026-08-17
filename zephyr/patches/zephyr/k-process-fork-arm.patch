@@ -1,0 +1,374 @@
+diff --git a/arch/arm64/core/Kconfig b/arch/arm64/core/Kconfig
+index 038e62e0b78..abbaff43ea8 100644
+--- a/arch/arm64/core/Kconfig
++++ b/arch/arm64/core/Kconfig
+@@ -246,6 +246,8 @@ config ARMV8_A
+ 	select ATOMIC_OPERATIONS_BUILTIN
+ 	select CPU_HAS_MMU
+ 	select ARCH_HAS_USERSPACE if ARM_MMU
++	select ARCH_HAS_PROCESS_VM if ARM_MMU
++	select ARCH_HAS_FORK_RESUME if ARM_MMU
+ 	select ARCH_HAS_NOCACHE_MEMORY_SUPPORT if ARM_MMU
+ 	help
+ 	  This option signifies the use of an ARMv8-A processor
+@@ -267,6 +269,8 @@ config ARMV9_A
+ 	select ATOMIC_OPERATIONS_BUILTIN
+ 	select CPU_HAS_MMU
+ 	select ARCH_HAS_USERSPACE if ARM_MMU
++	select ARCH_HAS_PROCESS_VM if ARM_MMU
++	select ARCH_HAS_FORK_RESUME if ARM_MMU
+ 	select ARCH_HAS_NOCACHE_MEMORY_SUPPORT if ARM_MMU
+ 	imply ARM64_SVE if FPU_SHARING
+ 	help
+diff --git a/arch/arm64/core/mmu.c b/arch/arm64/core/mmu.c
+index 41258ce852a..8336da45fcf 100644
+--- a/arch/arm64/core/mmu.c
++++ b/arch/arm64/core/mmu.c
+@@ -639,6 +639,10 @@ static void globalize_block_range(uint64_t *table, uint64_t block_desc, uintptr_
+  * permissions, and false when the caller wants to strip private mappings
+  * and revert the range to the global entries (see reset_map()).
+  */
++/* a source with nothing mapped, for a range the kernel has no table for anymore */
++static const uint64_t empty_xlat_table[Ln_XLAT_NUM_ENTRIES]
++	__aligned(Ln_XLAT_NUM_ENTRIES * sizeof(uint64_t));
++
+ static int globalize_table(uint64_t *dst_table, uint64_t *src_table, uintptr_t virt, size_t size,
+ 			   unsigned int level, bool preserve_private)
+ {
+@@ -662,7 +666,14 @@ static int globalize_table(uint64_t *dst_table, uint64_t *src_table, uintptr_t v
+ 		    is_table_desc(dst_table[i], level)) {
+ 			uint64_t *subtable = pte_desc_table(dst_table[i]);
+ 
+-			if (!del_mapping(subtable, virt, step, level + 1)) {
++			if (preserve_private) {
++				/* leaf by leaf: the domain's own pages stay (below) */
++				ret = globalize_table(subtable, (uint64_t *)empty_xlat_table, virt,
++						      step, level + 1, true);
++				if (ret) {
++					return ret;
++				}
++			} else if (!del_mapping(subtable, virt, step, level + 1)) {
+ 				return -ENOMEM;
+ 			}
+ 			if (is_table_unused(subtable)) {
+@@ -714,6 +725,12 @@ static int globalize_table(uint64_t *dst_table, uint64_t *src_table, uintptr_t v
+ 		 * writable; a genuinely read-only private mapping keeps its
+ 		 * RO bit even after the kernel dirties the global entry.
+ 		 */
++		/* a page the domain points at a frame of its own is not the kernel's to change */
++		if (preserve_private && !is_free_desc(dst_table[i]) &&
++		    !is_table_desc(dst_table[i], level) && ((dst_table[i] & PTE_SW_OWN) != 0U)) {
++			continue;
++		}
++
+ 		uint64_t mask = PTE_PRIVATE_ATTRS_MASK;
+ 
+ 		if ((dst_table[i] & PTE_SW_WRITABLE) == 0) {
+@@ -795,6 +812,7 @@ static uint64_t get_region_desc(uint32_t attrs)
+ 
+ 	/* NS bit for security memory access from secure state */
+ 	desc |= (attrs & MT_NS) ? PTE_BLOCK_DESC_NS : 0;
++	desc |= (attrs & MT_OWN) ? PTE_SW_OWN : 0;
+ 
+ 	/*
+ 	 * AP bits for EL0 / ELh Data access permission
+@@ -1398,25 +1416,31 @@ int arch_mem_unmap(void *addr, size_t size)
+ 	return ret;
+ }
+ 
++/* the kernel's view: a domain's private remaps of a kernel address are not */
+ int arch_page_phys_get(void *virt, uintptr_t *phys)
+ {
+-	uint64_t par;
+-	int key;
++	uintptr_t va = (uintptr_t)virt;
++	uint64_t *table = kernel_ptables.base_xlat_table;
+ 
+-	key = arch_irq_lock();
+-	__asm__ volatile ("at S1E1R, %0" : : "r" (virt));
+-	barrier_isync_fence_full();
+-	par = read_par_el1();
+-	arch_irq_unlock(key);
++	for (unsigned int level = BASE_XLAT_LEVEL; level <= XLAT_LAST_LEVEL; level++) {
++		uint64_t desc = table[XLAT_TABLE_VA_IDX(va, level)];
+ 
+-	if (par & BIT(0)) {
+-		return -EFAULT;
+-	}
++		if (is_table_desc(desc, level)) {
++			table = pte_desc_table(desc);
++			continue;
++		}
++		if ((desc & PTE_DESC_TYPE_MASK) == PTE_INVALID_DESC) {
++			return -EFAULT;
++		}
++		if (phys != NULL) {
++			uintptr_t level_mask = BIT64(LEVEL_TO_VA_SIZE_SHIFT(level)) - 1U;
+ 
+-	if (phys) {
+-		*phys = par & GENMASK64(47, 12);
++			*phys = (desc & PTE_PHYSADDR_MASK & ~level_mask) | (va & level_mask);
++		}
++		return 0;
+ 	}
+-	return 0;
++
++	return -EFAULT;
+ }
+ 
+ size_t arch_virt_region_align(uintptr_t phys, size_t size)
+@@ -1561,9 +1585,10 @@ static int private_map(struct arm_mmu_ptables *ptables, const char *name,
+ 	int ret;
+ 
+ 	ret = privatize_page_range(ptables, &kernel_ptables, virt, size, name);
+-	__ASSERT(ret == 0, "privatize_page_range() returned %d", ret);
++	if (ret != 0) {
++		return ret;
++	}
+ 	ret = add_map(ptables, name, phys, virt, size, attrs | MT_NG);
+-	__ASSERT(ret == 0, "add_map() returned %d", ret);
+ 	invalidate_tlb_all();
+ 
+ 	return ret;
+@@ -1575,12 +1600,33 @@ static int reset_map(struct arm_mmu_ptables *ptables, const char *name,
+ 	int ret;
+ 
+ 	ret = globalize_page_range(ptables, &kernel_ptables, addr, size, name, false);
+-	__ASSERT(ret == 0, "globalize_page_range() returned %d", ret);
+ 	invalidate_tlb_all();
+ 
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_PROCESS_VM
++/*
++ * Repoint the mappings of [virt, virt+size) in @a domain at fresh physical
++ * memory starting at @a phys, as writable user memory. private_map()
++ * privatizes the leaf translation tables first, so the remap is local to
++ * this domain (unlike a raw entry rewrite). The domain is not live on any
++ * CPU when this runs (a forking child before its first start).
++ */
++int z_mem_domain_clone_remap(struct k_mem_domain *domain, void *virt, size_t size, uintptr_t phys)
++{
++	struct arm_mmu_ptables *ptables = &domain->arch.ptables;
++
++	if ((((uintptr_t)virt | size | phys) % CONFIG_MMU_PAGE_SIZE) != 0U) {
++		return -EINVAL;
++	}
++
++	/* private_map() takes xlat_lock internally (add_map / privatize_page_range) */
++	return private_map(ptables, "vm-clone", phys, (uintptr_t)virt, size,
++			   MT_P_RW_U_RW | MT_NORMAL | MT_OWN);
++}
++#endif /* CONFIG_PROCESS_VM */
++
+ int arch_mem_domain_partition_add(struct k_mem_domain *domain,
+ 				  uint32_t partition_id)
+ {
+diff --git a/arch/arm64/core/mmu.h b/arch/arm64/core/mmu.h
+index 4bc8bdc2f4d..6b8d96e87b5 100644
+--- a/arch/arm64/core/mmu.h
++++ b/arch/arm64/core/mmu.h
+@@ -195,6 +195,8 @@ static ALWAYS_INLINE bool mmu_is_enabled(void)
+  * for dirty page tracking. Bit 55 indicates if memory is actually writable.
+  */
+ #define PTE_SW_WRITABLE			(1ULL << 55)
++/* the domain's own frame, not the kernel's (MT_OWN) */
++#define PTE_SW_OWN			(1ULL << 56)
+ 
+ /*
+  * TCR definitions.
+diff --git a/arch/arm64/core/offsets/offsets.c b/arch/arm64/core/offsets/offsets.c
+index ed942fa32ff..88e5a3c5422 100644
+--- a/arch/arm64/core/offsets/offsets.c
++++ b/arch/arm64/core/offsets/offsets.c
+@@ -33,6 +33,10 @@
+ 
+ GEN_OFFSET_SYM(_thread_arch_t, exception_depth);
+ 
++#ifdef CONFIG_PROCESS_VM
++GEN_ABSOLUTE_SYM(__thread_fork_x_OFFSET, offsetof(struct k_thread, arch.fork_x));
++#endif
++
+ #if defined(CONFIG_SYSCALL_RETURN_HOOK) && defined(CONFIG_USERSPACE)
+ GEN_ABSOLUTE_SYM(__thread_sig_user_x_OFFSET,
+ 		 offsetof(struct k_thread, base.sig.user.x));
+diff --git a/arch/arm64/core/switch.S b/arch/arm64/core/switch.S
+index 7401f0c180c..e1e98a62f7f 100644
+--- a/arch/arm64/core/switch.S
++++ b/arch/arm64/core/switch.S
+@@ -89,6 +89,25 @@ SECTION_FUNC(TEXT, z_arm64_context_switch)
+ 	ldp	x0, x1, [sp], #16
+ #endif
+ 
++#if defined(CONFIG_USERSPACE) || defined(CONFIG_ARM64_STACK_PROTECTION)
++	/*
++	 * Switch page tables before touching the incoming thread's stack: a
++	 * domain may map a stack page at a frame of its own (a fork child's
++	 * copy of its parent's), so nothing is stored through the outgoing
++	 * tables to be loaded back through the incoming ones. The outgoing
++	 * thread's callee-saved registers are saved already: three of them
++	 * carry what the call clobbers. The call runs on the outgoing
++	 * thread's stack, so it comes before old->switch_handle is updated.
++	 */
++	mov	x19, lr
++	mov	x20, x0
++	mov	x21, x1
++	bl	z_arm64_swap_mem_domains
++	mov	x0, x20
++	mov	x1, x21
++	mov	lr, x19
++#endif
++
+ #ifdef CONFIG_SMP
+ 	/* Write barrier: ensure all preceding writes are executed
+ 	* before writing the switch handle
+@@ -140,11 +159,6 @@ SECTION_FUNC(TEXT, z_arm64_context_switch)
+ 	str	x2, [x4, #_cpu_offset_to_current_stack_limit]
+ #endif
+ 
+-#if defined(CONFIG_USERSPACE) || defined(CONFIG_ARM64_STACK_PROTECTION)
+-	str     lr, [sp, #-16]!
+-	bl      z_arm64_swap_mem_domains
+-	ldr     lr, [sp], #16
+-#endif
+ 
+ #ifdef CONFIG_INSTRUMENT_THREAD_SWITCHING
+ 	str	lr, [sp, #-16]!
+diff --git a/arch/arm64/core/thread.c b/arch/arm64/core/thread.c
+index bf928083097..f6a92ee9d0f 100644
+--- a/arch/arm64/core/thread.c
++++ b/arch/arm64/core/thread.c
+@@ -224,3 +224,58 @@ int arch_coprocessors_disable(struct k_thread *thread)
+ 	return -ENOTSUP;
+ #endif
+ }
++
++#ifdef CONFIG_PROCESS_VM
++/*
++ * A forked child resumes through the same path every arm64 thread is born
++ * on: the context switch restores callee_saved (including sp_el0 and the
++ * captured x19..x28) and "returns" to z_arm64_exit_exc, which pops the
++ * child's initial ESF - a copy of the parent's syscall frame with x0 zeroed
++ * (the child's fork return) and an EL0 SPSR - and erets straight into user
++ * mode at the fork call site. No dedicated resume stub is needed.
++ */
++void *arch_fork_frame_init(struct k_thread *child, void *parent_ssf)
++{
++	/*
++	 * The birth frame sits at the top of the whole stack, where a user
++	 * thread would only run it until arch_user_mode_enter() moves SP_EL1
++	 * to the privileged portion. The child skips that step, so its frame
++	 * goes on the privileged portion right away.
++	 */
++	uintptr_t stack_el1 = (uintptr_t)child->stack_obj + ARCH_THREAD_STACK_RESERVED;
++	struct arch_esf *esf = Z_STACK_PTR_TO_FRAME(struct arch_esf, stack_el1);
++	const struct arch_esf *pesf = parent_ssf;
++
++	*esf = *pesf;
++	esf->x0 = 0;
++	child->callee_saved.sp_elx = (uint64_t)esf;
++
++	(void)memcpy(&child->callee_saved.x19, _current->arch.fork_x,
++		     sizeof(_current->arch.fork_x));
++#ifdef CONFIG_ARM64_SAFE_EXCEPTION_STACK
++	child->callee_saved.sp_el0 = pesf->sp;
++#else
++	child->callee_saved.sp_el0 = read_sysreg(sp_el0);
++#endif /* CONFIG_ARM64_SAFE_EXCEPTION_STACK */
++
++	return esf;
++}
++
++uintptr_t arch_syscall_frame_sp(const void *ssf)
++{
++#ifdef CONFIG_ARM64_SAFE_EXCEPTION_STACK
++	return ((const struct arch_esf *)ssf)->sp;
++#else
++	ARG_UNUSED(ssf);
++	return read_sysreg(sp_el0);
++#endif /* CONFIG_ARM64_SAFE_EXCEPTION_STACK */
++}
++
++FUNC_NORETURN void arch_fork_resume(void *frame)
++{
++	/* never reached: the child's birth context IS the resume (see above) */
++	ARG_UNUSED(frame);
++	k_panic();
++	CODE_UNREACHABLE;
++}
++#endif /* CONFIG_PROCESS_VM */
+diff --git a/arch/arm64/core/userspace.S b/arch/arm64/core/userspace.S
+index a0c010ded7d..122e273cfd3 100644
+--- a/arch/arm64/core/userspace.S
++++ b/arch/arm64/core/userspace.S
+@@ -125,6 +125,23 @@ SECTION_FUNC(TEXT, z_arm64_do_syscall)
+ 	/* Use the ESF as SSF */
+ 	mov	x6, sp
+ 
++#ifdef CONFIG_PROCESS_VM
++	/* Callee-saved registers still hold the caller's values here (the C
++	 * convention preserves them through the kernel, so the exit path
++	 * never restores them); capture them so fork() can seed the child's
++	 * resume context with the caller's complete register state.
++	 */
++	get_cpu	x9
++	ldr	x9, [x9, #___cpu_t_current_OFFSET]
++	ldr	x10, =__thread_fork_x_OFFSET
++	add	x9, x9, x10
++	stp	x19, x20, [x9, #0]
++	stp	x21, x22, [x9, #16]
++	stp	x23, x24, [x9, #32]
++	stp	x25, x26, [x9, #48]
++	stp	x27, x28, [x9, #64]
++#endif /* CONFIG_PROCESS_VM */
++
+ 	/* Recover the syscall ID */
+ 	ldr	x8, [sp, ___esf_t_x8_x9_OFFSET]
+ 
+diff --git a/include/zephyr/arch/arm64/arm_mmu.h b/include/zephyr/arch/arm64/arm_mmu.h
+index 0a2ae06bb15..eebaeaf9fe7 100644
+--- a/include/zephyr/arch/arm64/arm_mmu.h
++++ b/include/zephyr/arch/arm64/arm_mmu.h
+@@ -58,6 +58,7 @@
+ #define MT_NO_OVERWRITE_SHIFT	8U
+ #define MT_NON_GLOBAL_SHIFT	9U
+ #define MT_PAGED_OUT_SHIFT	10U
++#define MT_OWN_SHIFT		11U
+ 
+ #define MT_RO			(0U << MT_PERM_SHIFT)
+ #define MT_RW			(1U << MT_PERM_SHIFT)
+@@ -80,6 +81,8 @@
+ #define MT_NG			(1U << MT_NON_GLOBAL_SHIFT)
+ 
+ #define MT_PAGED_OUT		(1U << MT_PAGED_OUT_SHIFT)
++/* a domain's own frame, not the kernel's: kept across kernel map changes */
++#define MT_OWN			(1U << MT_OWN_SHIFT)
+ 
+ #define MT_P_RW_U_RW		(MT_RW | MT_RW_AP_ELx | MT_P_EXECUTE_NEVER | MT_U_EXECUTE_NEVER)
+ #define MT_P_RW_U_NA		(MT_RW | MT_RW_AP_EL_HIGHER  | MT_P_EXECUTE_NEVER | MT_U_EXECUTE_NEVER)
+@@ -306,6 +309,9 @@ struct arm_mmu_ptables {
+ /* Execution-allowed attributes */
+ #define K_MEM_PARTITION_P_RX_U_RX ((k_mem_partition_attr_t) \
+ 			{MT_P_RX_U_RX})
++/* True if the partition grants write access (used by CONFIG_PROCESS_VM) */
++#define K_MEM_PARTITION_IS_WRITABLE(attr) (((attr).attrs & MT_RW) != 0)
++
+ /* Typedef for the k_mem_partition attribute */
+ typedef struct { uint32_t attrs; } k_mem_partition_attr_t;
+ 
+diff --git a/include/zephyr/arch/arm64/thread.h b/include/zephyr/arch/arm64/thread.h
+index f60e63c0eee..9c7ecac4b24 100644
+--- a/include/zephyr/arch/arm64/thread.h
++++ b/include/zephyr/arch/arm64/thread.h
+@@ -79,6 +79,10 @@ struct _thread_arch {
+ 	uint64_t stack_limit;
+ #endif
+ 	uint8_t exception_depth;
++#ifdef CONFIG_PROCESS_VM
++	/* caller's x19..x28 captured at syscall entry (fork frame seed) */
++	uint64_t fork_x[10];
++#endif /* CONFIG_PROCESS_VM */
+ 	/* Keep large structures at the end to avoid offset issues */
+ #ifdef CONFIG_FPU_SHARING
+ 	struct z_arm64_fp_context saved_fp_context;
