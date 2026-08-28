@@ -7,6 +7,22 @@
 
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+/* a pipe's ends are FIFOs to fstat() */
+static void fstat_pipe(void)
+{
+	struct stat st;
+	int fd[2];
+
+	zassert_ok(pipe(fd));
+	zexpect_ok(fstat(fd[0], &st));
+	zexpect_true(S_ISFIFO(st.st_mode));
+	zexpect_ok(fstat(fd[1], &st));
+	zexpect_true(S_ISFIFO(st.st_mode));
+	zassert_ok(close(fd[0]));
+	zassert_ok(close(fd[1]));
+}
 
 ZTEST_USER(posix_file_system, test_fstat)
 {
@@ -25,4 +41,6 @@ ZTEST_USER(posix_file_system, test_fstat)
 		zassert_equal(st.st_ino, by_path.st_ino);
 	}
 	zassert_equal(fstat(fs_test_rofd, &st), 0);
+
+	fstat_pipe();
 }
