@@ -15,6 +15,15 @@ int main(int argc, char **argv, char **envp)
 		return 42;
 	}
 
+	if ((argc == 4) && (strcmp(argv[1], "s") == 0)) {
+		/* the interpreter of a #! script: its line's argument, the script's path, its arguments */
+		if ((strcmp(argv[0], "/RAM:/hello.llext") != 0) ||
+		    (strcmp(argv[2], "/RAM:/script.sh") != 0) || (strcmp(argv[3], "y") != 0)) {
+			return 48;
+		}
+		return 47;
+	}
+
 	return 1;
 }
 LL_EXTENSION_SYMBOL(main);

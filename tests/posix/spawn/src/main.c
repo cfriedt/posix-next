@@ -33,6 +33,13 @@ static char *const spawn_envp[] = {NULL};
 /* a directory beside the images: a same-named candidate that is not an executable file */
 #define SPAWN_CWD "/RAM:/wd"
 #define SPAWN_NOEXEC_IMAGE "/RAM:/noexec.llext"
+/* a #! script naming the image as its interpreter, one naming a missing one, and plain text */
+#define SPAWN_SCRIPT "/RAM:/script.sh"
+#define SPAWN_SCRIPT_NOINTERP "/RAM:/nointerp.sh"
+#define SPAWN_TEXT "/RAM:/text.txt"
+static const char spawn_script[] = "#!/RAM:/hello.llext  s \nnot read\n";
+static const char spawn_script_nointerp[] = "#!/RAM:/nope.llext\n";
+static const char spawn_text[] = "hello\n";
 
 static const uint8_t hello_llext[] = {
 #include "hello_ext.inc"
@@ -64,6 +71,10 @@ static void *spawn_suite_setup(void)
 	zassert_ok(fs_mount(&fs_mnt));
 	spawn_image_install(SPAWN_IMAGE, hello_llext, sizeof(hello_llext));
 	spawn_image_install(SPAWN_NOEXEC_IMAGE, noexec_llext, sizeof(noexec_llext));
+	spawn_image_install(SPAWN_SCRIPT, (const uint8_t *)spawn_script, strlen(spawn_script));
+	spawn_image_install(SPAWN_SCRIPT_NOINTERP, (const uint8_t *)spawn_script_nointerp,
+			    strlen(spawn_script_nointerp));
+	spawn_image_install(SPAWN_TEXT, (const uint8_t *)spawn_text, strlen(spawn_text));
 	zassert_ok(fs_mkdir(SPAWN_CWD));
 
 	return NULL;
@@ -118,6 +129,19 @@ static void posix_spawn_image(void)
 	/* a loadable object that is not an executable image */
 	zassert_equal(posix_spawn(&pid, SPAWN_NOEXEC_IMAGE, NULL, NULL, argv, envp), ENOEXEC);
 	zassert_equal(posix_spawn(&pid, "/RAM:/nonesuch.llext", NULL, NULL, argv, envp), ENOENT);
+
+	/* a #! script runs its interpreter with the line's argument, the script's path and its arguments */
+	{
+		char *const script_argv[] = {"script", "y", NULL};
+
+		zassert_ok(posix_spawn(&pid, SPAWN_SCRIPT, NULL, NULL, script_argv, envp));
+		zassert_equal(waitpid(pid, &status, 0), pid);
+		zassert_true(WIFEXITED(status));
+		zassert_equal(WEXITSTATUS(status), 47);
+	}
+	/* a script whose interpreter is missing; a file that is neither an image nor a script */
+	zassert_equal(posix_spawn(&pid, SPAWN_SCRIPT_NOINTERP, NULL, NULL, argv, envp), ENOENT);
+	zassert_equal(posix_spawn(&pid, SPAWN_TEXT, NULL, NULL, argv, envp), ENOEXEC);
 }
 #else
 #define spawn_suite_setup NULL
