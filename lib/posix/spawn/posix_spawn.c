@@ -80,6 +80,26 @@ int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *
 		args.fd_actions_len = file_actions->num;
 	}
 
+	/* a #! script runs its interpreter, with the script's path on the vector */
+	size_t argc = 0;
+
+	while ((argv != NULL) && (argv[argc] != NULL)) {
+		argc++;
+	}
+
+	char script_line[Z_POSIX_EXEC_SCRIPT_LINE];
+	char *script_vec[argc + 4];
+
+	ret = z_posix_exec_script(path, argv, script_line, sizeof(script_line), script_vec,
+				  ARRAY_SIZE(script_vec));
+	if (ret < 0) {
+		return -ret;
+	}
+	if (ret > 0) {
+		path = script_vec[0];
+		argv = script_vec;
+	}
+
 	/* the vectors are copied into the child, which runs in user mode */
 	args.argv = argv;
 	args.envp = envp;
@@ -136,6 +156,8 @@ int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *
 				return ENOMEM;
 			case -ENAMETOOLONG:
 				return ENAMETOOLONG;
+			case -EACCES:
+				return EACCES;
 			default:
 				return ENOENT;
 			}
