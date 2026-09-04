@@ -37,6 +37,25 @@ int main(int argc, char **argv, char **envp)
 		return 4;
 	}
 
+	if ((argc == 4) && (argv[1][0] == 's')) {
+		/* the interpreter of a #! script: its line's argument, the script's path, its arguments */
+		const char *const want[] = {"/RAM:/hello.llext", "s", "/RAM:/script.sh", "y"};
+
+		for (int i = 0; i < 4; i++) {
+			const char *a = argv[i];
+			const char *w = want[i];
+
+			while ((*a != '\0') && (*a == *w)) {
+				a++;
+				w++;
+			}
+			if (*a != *w) {
+				return 48;
+			}
+		}
+		return 47;
+	}
+
 	return 1;
 }
 LL_EXTENSION_SYMBOL(main);
