@@ -28,6 +28,10 @@ EXPORT_SYMBOL(execve);
 #define EXEC_IMAGE "/RAM:/hello.llext"
 #define EXEC_CHAIN_IMAGE "/RAM:/hello2.llext"
 #define EXEC_NOEXEC_IMAGE "/RAM:/noexec.llext"
+/* a #! script naming the image as its interpreter, one naming a missing one, and plain text */
+#define EXEC_SCRIPT "/RAM:/script.sh"
+#define EXEC_SCRIPT_NOINTERP "/RAM:/nointerp.sh"
+#define EXEC_TEXT "/RAM:/text.txt"
 /* a directory beside the image, and a search path reaching the image behind it; PATH is
  * colon-separated, so the FAT mount's name is reached through the working directory
  */
@@ -66,6 +70,11 @@ static struct k_thread exec_extra_threads[EXEC_IMAGE_SLOTS];
 static char *const exec_argv[] = {"hello", "x", NULL};
 static char *const exec_exit_argv[] = {"hello", "e", NULL};
 static char *const exec_chain_argv[] = {"hello", "c", NULL};
+static char *const exec_script_argv[] = {"script", "y", NULL};
+/* the interpreter line: blanks around its argument, a second line that is never read */
+static const char exec_script[] = "#!/RAM:/hello.llext  s \nnot read\n";
+static const char exec_script_nointerp[] = "#!/RAM:/nope.llext\n";
+static const char exec_text[] = "hello\n";
 
 static void exec_child_entry(void *p1, void *p2, void *p3)
 {
@@ -74,6 +83,15 @@ static void exec_child_entry(void *p1, void *p2, void *p3)
 
 	(void)execve(EXEC_IMAGE, p1, NULL);
 	/* a failed exec reports its errno: 128 + errno */
+	_exit(128 + (errno & 0x7f));
+}
+
+static void exec_script_child_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	(void)execve(EXEC_SCRIPT, p1, NULL);
 	_exit(128 + (errno & 0x7f));
 }
 
@@ -218,6 +236,28 @@ static void execve_chain_unloads_prior(void)
 		      WEXITSTATUS(status));
 	zassert_is_null(llext_by_name("hello.llext"), "chain-exec leaked the prior image");
 	zassert_is_null(llext_by_name("hello2.llext"), "successor image not unloaded by reap");
+}
+
+/* a #! script runs its interpreter with the line's argument, the script's path and its arguments */
+static void execve_script(void)
+{
+	char *const argv[] = {"nope", NULL};
+	int status = -1;
+	pid_t pid = exec_spawn_with(exec_script_child_entry, exec_script_argv);
+
+	zassert_true(pid > 0);
+	zassert_equal(waitpid(pid, &status, 0), pid);
+	zassert_true(WIFEXITED(status));
+	zassert_equal(WEXITSTATUS(status), 47, "script interpreter: %d", WEXITSTATUS(status));
+	zassert_is_null(llext_by_name("hello.llext"), "interpreter not unloaded after a normal return");
+
+	/* a script whose interpreter is missing; a file that is neither an image nor a script */
+	errno = 0;
+	zassert_equal(execve(EXEC_SCRIPT_NOINTERP, argv, NULL), -1);
+	zassert_equal(errno, ENOENT);
+	errno = 0;
+	zassert_equal(execve(EXEC_TEXT, argv, NULL), -1);
+	zassert_equal(errno, ENOEXEC);
 }
 
 /* failed resolution and loading report errors without disturbing the caller */
@@ -379,6 +419,7 @@ ZTEST(posix_exec, test_execve)
 	execve_exit_reaps_image();
 	execve_chain_unloads_prior();
 	execve_load_errors();
+	execve_script();
 	execve_args_too_big();
 	execve_zombie_images();
 	execve_sweep_stale_slots();
@@ -413,6 +454,10 @@ static void *exec_setup(void)
 	/* the same image under a second name, for the chain-exec round trip */
 	exec_setup_write(EXEC_CHAIN_IMAGE, hello_llext, sizeof(hello_llext));
 	exec_setup_write(EXEC_NOEXEC_IMAGE, noexec_llext, sizeof(noexec_llext));
+	exec_setup_write(EXEC_SCRIPT, (const uint8_t *)exec_script, strlen(exec_script));
+	exec_setup_write(EXEC_SCRIPT_NOINTERP, (const uint8_t *)exec_script_nointerp,
+			 strlen(exec_script_nointerp));
+	exec_setup_write(EXEC_TEXT, (const uint8_t *)exec_text, strlen(exec_text));
 	zassert_ok(fs_mkdir(EXEC_DIR));
 
 	return NULL;
