@@ -42,6 +42,35 @@
  */
 const char *z_posix_exe_path(const char *file, char *buf, size_t buf_size, int *err);
 
+/* the longest #! line an exec reads */
+#define Z_POSIX_EXEC_SCRIPT_LINE 128
+
+/*
+ * A #! script at @a path: the interpreter its first line names, the line's optional argument,
+ * @a path and argv[1...] become the vector in @a vec (room for the entries of @a argv plus
+ * four), with the line read into @a line.
+ * Returns 1 with vec[0] the interpreter to exec, 0 when the file is not a #! script (or cannot
+ * be read: the loader reports what is there), -ENOEXEC for a line naming no interpreter, or
+ * -E2BIG when the vector does not fit.
+ */
+#ifdef CONFIG_POSIX_EXEC_LLEXT
+int z_posix_exec_script(const char *path, char *const argv[], char *line, size_t line_size,
+			char *vec[], size_t vec_len);
+#else
+static inline int z_posix_exec_script(const char *path, char *const argv[], char *line,
+				      size_t line_size, char *vec[], size_t vec_len)
+{
+	ARG_UNUSED(path);
+	ARG_UNUSED(argv);
+	ARG_UNUSED(line);
+	ARG_UNUSED(line_size);
+	ARG_UNUSED(vec);
+	ARG_UNUSED(vec_len);
+
+	return 0;
+}
+#endif /* CONFIG_POSIX_EXEC_LLEXT */
+
 /*
  * Zephyr is effectively single-process; this is the constant PID reported by
  * getpid() and recognized by kill(). Shared here so that POSIX_SIGNALS does

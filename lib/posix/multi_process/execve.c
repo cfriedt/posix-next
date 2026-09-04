@@ -15,6 +15,7 @@
 
 #include "multi_process_internal.h"
 #include "posix_image.h"
+#include "posix_internal.h"
 
 #ifdef CONFIG_SIGNAL
 static void exec_reset_signals(void)
@@ -57,6 +58,7 @@ int execve(const char *path, char *const argv[], char *const envp[])
 {
 	const struct posix_spawn_image *img;
 	k_thread_entry_t entry = NULL;
+	size_t argc = 0;
 	int ret;
 
 	if (path == NULL) {
@@ -65,6 +67,27 @@ int execve(const char *path, char *const argv[], char *const envp[])
 	}
 	if (exec_args_check(argv, envp) != 0) {
 		return -1;
+	}
+	while ((argv != NULL) && (argv[argc] != NULL)) {
+		argc++;
+	}
+
+	/* a #! script runs its interpreter, with the script's path on the vector */
+	char script_line[Z_POSIX_EXEC_SCRIPT_LINE];
+	char *script_vec[argc + 4];
+
+	ret = z_posix_exec_script(path, argv, script_line, sizeof(script_line), script_vec,
+				  ARRAY_SIZE(script_vec));
+	if (ret < 0) {
+		errno = -ret;
+		return -1;
+	}
+	if (ret > 0) {
+		path = script_vec[0];
+		argv = script_vec;
+		if (exec_args_check(argv, envp) != 0) {
+			return -1;
+		}
 	}
 
 	img = posix_spawn_image_lookup(path);
@@ -83,6 +106,9 @@ int execve(const char *path, char *const argv[], char *const envp[])
 				break;
 			case -ENAMETOOLONG:
 				errno = ENAMETOOLONG;
+				break;
+			case -EACCES:
+				errno = EACCES;
 				break;
 			default:
 				errno = ENOENT;
