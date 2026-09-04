@@ -75,6 +75,7 @@ if(CONFIG_POSIX_SPAWN AND NOT CONFIG_TC_PROVIDES_POSIX_SPAWN)
 endif()
 if(NEED_EXE_RESOLVE)
   zephyr_library_sources(exe_path.c)
+  zephyr_library_sources_ifdef(CONFIG_POSIX_EXEC_LLEXT exec_script.c)
 endif()
 
 set(NEED_POSIX_ATFORK FALSE)
