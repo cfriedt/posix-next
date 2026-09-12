@@ -1,0 +1,104 @@
+diff --git a/include/zephyr/kernel.h b/include/zephyr/kernel.h
+--- a/include/zephyr/kernel.h
++++ b/include/zephyr/kernel.h
+@@ -2732,7 +2732,6 @@ __syscall void *k_queue_peek_tail(struct k_queue *queue);
+ 
+ /** @} */
+ 
+-#ifdef CONFIG_USERSPACE
+ /**
+  * @brief futex structure
+  *
+@@ -2740,7 +2739,8 @@ __syscall void *k_queue_peek_tail(struct k_queue *queue);
+  * to minimize kernel involvement. Uncontended operation relies
+  * only on atomic access to shared memory. k_futex live in user
+  * memory so that any address can be used as long as the thread
+- * has access to the underlying memory.
++ * has access to the underlying memory. Futexes do not require
++ * @kconfig{CONFIG_USERSPACE}.
+  */
+ struct k_futex {
+ 	/**
+@@ -2802,7 +2802,6 @@ __syscall int k_futex_wait(struct k_futex *futex, int expected,
+ __syscall int k_futex_wake(struct k_futex *futex, bool wake_all);
+ 
+ /** @} */
+-#endif
+ 
+ /**
+  * @defgroup event_apis Event APIs
+diff --git a/include/zephyr/kernel/thread.h b/include/zephyr/kernel/thread.h
+--- a/include/zephyr/kernel/thread.h
++++ b/include/zephyr/kernel/thread.h
+@@ -302,7 +302,7 @@ struct k_thread {
+ 	struct z_poller poller;
+ #endif /* CONFIG_POLL */
+ 
+-#if defined(CONFIG_WAITQ_SCALABLE) && (defined(CONFIG_EVENTS) || defined(CONFIG_USERSPACE))
++#if defined(CONFIG_WAITQ_SCALABLE)
+ 	/**
+ 	 * Some operations which satisfy wait conditions need to build a list of
+ 	 * threads that should be woken up. This field serves as a link to place
+@@ -312,7 +312,7 @@ struct k_thread {
+ 	 * - k_futex_wake() when rbtree waitqs are used (for the same reason)
+ 	 */
+ 	struct k_thread *next_wake_link;
+-#endif /* CONFIG_WAITQ_SCALABLE && (CONFIG_EVENTS || CONFIG_USERSPACE) */
++#endif /* CONFIG_WAITQ_SCALABLE */
+ 
+ #if defined(CONFIG_EVENTS)
+ 	uint32_t   events; /* dual purpose - wait on and then received */
+diff --git a/kernel/CMakeLists.txt b/kernel/CMakeLists.txt
+--- a/kernel/CMakeLists.txt
++++ b/kernel/CMakeLists.txt
+@@ -171,6 +171,7 @@ else()
+ 
+   kernel_sources_ifdef(CONFIG_MULTITHREADING
+     idle.c
++    userspace/futex.c
+     mailbox.c
+     msg_q.c
+     mutex.c
+diff --git a/kernel/userspace/CMakeLists.txt b/kernel/userspace/CMakeLists.txt
+--- a/kernel/userspace/CMakeLists.txt
++++ b/kernel/userspace/CMakeLists.txt
+@@ -4,7 +4,6 @@
+ # above these 2 files.
+ target_sources(
+   kernel PRIVATE
+-  futex.c
+   mem_domain.c
+   userspace_handler.c
+   userspace.c
+diff --git a/kernel/userspace/futex.c b/kernel/userspace/futex.c
+--- a/kernel/userspace/futex.c
++++ b/kernel/userspace/futex.c
+@@ -176,6 +176,7 @@ int z_impl_k_futex_wake(struct k_futex *futex, bool wake_all)
+ 	return walk_data.woken;
+ }
+ 
++#ifdef CONFIG_USERSPACE
+ static inline int z_vrfy_k_futex_wake(struct k_futex *futex, bool wake_all)
+ {
+ 	if (K_SYSCALL_MEMORY_WRITE(futex, sizeof(struct k_futex)) != 0) {
+@@ -185,6 +186,7 @@ static inline int z_vrfy_k_futex_wake(struct k_futex *futex, bool wake_all)
+ 	return z_impl_k_futex_wake(futex, wake_all);
+ }
+ #include <zephyr/syscalls/k_futex_wake_mrsh.c>
++#endif
+ 
+ int z_impl_k_futex_wait(struct k_futex *futex, int expected, k_timeout_t timeout)
+ {
+@@ -220,6 +222,7 @@ int z_impl_k_futex_wait(struct k_futex *futex, int expected, k_timeout_t timeout
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_USERSPACE
+ static inline int z_vrfy_k_futex_wait(struct k_futex *futex, int expected, k_timeout_t timeout)
+ {
+ 	if (K_SYSCALL_MEMORY_WRITE(futex, sizeof(struct k_futex)) != 0) {
+@@ -229,3 +232,4 @@ static inline int z_vrfy_k_futex_wait(struct k_futex *futex, int expected, k_tim
+ 	return z_impl_k_futex_wait(futex, expected, timeout);
+ }
+ #include <zephyr/syscalls/k_futex_wait_mrsh.c>
++#endif
