@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <zephyr/llext/symbol.h>
 
 /* a descriptor number from its decimal argument */
@@ -60,6 +61,20 @@ int main(int argc, char **argv, char **envp)
 			return 48;
 		}
 		return 47;
+	}
+
+	if ((argc == 2) && (strcmp(argv[1], "cwd") == 0)) {
+		/* the parent's directory at spawn; changing it here leaves the parent's alone */
+		char buf[16];
+
+		if ((getcwd(buf, sizeof(buf)) == NULL) || (strcmp(buf, "/RAM:/wd") != 0)) {
+			return 4;
+		}
+		if ((chdir("/") != 0) || (getcwd(buf, sizeof(buf)) == NULL) ||
+		    (strcmp(buf, "/") != 0)) {
+			return 5;
+		}
+		return 44;
 	}
 
 	if ((argc == 4) && (strcmp(argv[1], "fds") == 0)) {
