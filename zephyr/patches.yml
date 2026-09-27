@@ -3340,3 +3340,39 @@ patches:
       arch_mem_domain_apply_current() rewrites the user view and
       re-activates the kernel entries at once.
 
+  - path: zephyr/zvfs-mmap.patch
+    sha256sum: 75a73861cd753758f62db2403748b00ed6066250149326c1a3f765c9da9c179a
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-09-26
+    upstreamable: true
+    comments: |
+      Rebased onto v4.5.0-rc1: the ZVFS documentation joins upstream's service grid next to portability,
+      and the stale *_sched_locked declarations are gone with upstream's heap rework.
+      zvfs: memory mappings of file descriptors and anonymous memory behind
+      CONFIG_ZVFS_MMAP: zvfs_mmap(), zvfs_munmap(), zvfs_msync() and
+      zvfs_mprotect() system calls over a mapping registry. A mapping owns
+      page storage (k_mem_map() pages with an MMU, a kernel-heap block at a
+      64-byte granule without) and counts as a reference on its open file
+      object next to the descriptors. File-backed mappings are filled at
+      creation and, when
+      shared and writable, written back on msync, unmap and owner exit,
+      clipped to the file size. ZFD_IOCTL_MMAP becomes "address of the
+      object's own pages", so shm objects are mapped in place and alias.
+      User threads reach a mapping through a memory-domain partition on
+      its pages, added to the caller's domain; the kernel view of owned
+      pages follows the protection. Mappings belong to the creating thread
+      and are moved to a graveyard by the halt path, released by the next
+      mapping operation. Whole-mapping munmap/mprotect only. With
+      CONFIG_ZVFS_MMAP_DIRTY_TRACK (MMU + write-fault hook) the pages of a
+      shared writable file mapping start write-protected; the first write
+      to a page faults into z_mem_write_fault(), which marks it dirty and
+      makes it writable, and msync writes back only the dirty pages and
+      protects them again.
+
+      zvfs_munmap() and zvfs_mprotect() of part of a mapping split it into
+      pieces that share the original's storage; a mapping granted whole to user
+      mode without an MMU keeps its shape (EINVAL). munmap() walks the list again
+      after every release and passes over ownerless mappings: a storage root
+      parked for its pieces has no owner.
