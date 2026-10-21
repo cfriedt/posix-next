@@ -1,0 +1,159 @@
+diff --git a/include/zephyr/kernel/thread.h b/include/zephyr/kernel/thread.h
+index 81e53a426f6..d8047272558 100644
+--- a/include/zephyr/kernel/thread.h
++++ b/include/zephyr/kernel/thread.h
+@@ -366,10 +366,7 @@ struct k_thread {
+ 	struct _thread_stack_info stack_info;
+ #endif /* CONFIG_THREAD_STACK_INFO */
+ 
+-#if defined(CONFIG_USERSPACE)
+-	/** memory domain info of the thread */
+-	struct _mem_domain_info mem_domain_info;
+-
++#if defined(CONFIG_USERSPACE) || defined(CONFIG_DYNAMIC_THREAD)
+ 	/**
+ 	 * Base address of thread stack.
+ 	 *
+@@ -377,6 +374,11 @@ struct k_thread {
+ 	 * is enabled, this is the physical address of the stack.
+ 	 */
+ 	k_thread_stack_t *stack_obj;
++#endif /* CONFIG_USERSPACE || CONFIG_DYNAMIC_THREAD */
++
++#if defined(CONFIG_USERSPACE)
++	/** memory domain info of the thread */
++	struct _mem_domain_info mem_domain_info;
+ 
+ 	/** current syscall frame pointer */
+ 	void *syscall_frame;
+diff --git a/kernel/dynamic.c b/kernel/dynamic.c
+index efdf5d7c8d8..0ae3de31e68 100644
+--- a/kernel/dynamic.c
++++ b/kernel/dynamic.c
+@@ -113,9 +113,13 @@ static void dyn_cb(const struct k_thread *thread, void *user_data)
+ {
+ 	struct dyn_cb_data *const data = (struct dyn_cb_data *)user_data;
+ 
+-	if (data->stack == (k_thread_stack_t *)thread->stack_info.start) {
++	/* Compare the stack object itself: stack_info.start is the start of the
++	 * thread-writable area, which is past any reserved area or guard, and is
++	 * a virtual address with memory mapped stacks.
++	 */
++	if (data->stack == thread->stack_obj) {
+ 		__ASSERT(data->tid == NULL, "stack %p is associated with more than one thread!",
+-			 (void *)thread->stack_info.start);
++			 (void *)data->stack);
+ 		data->tid = (k_tid_t)thread;
+ 	}
+ }
+diff --git a/kernel/thread.c b/kernel/thread.c
+index c86c8d2d09c..7552c869b6e 100644
+--- a/kernel/thread.c
++++ b/kernel/thread.c
+@@ -711,7 +711,6 @@ static inline void init_thread_userspace(struct k_thread *thread,
+ 		 "user thread %p with kernel-only stack %p", thread, stack);
+ 	k_object_init(thread);
+ 	k_object_init(stack);
+-	thread->stack_obj = stack;
+ 	thread->syscall_frame = NULL;
+ 
+ 	/* Any given thread has access to itself */
+@@ -914,6 +913,9 @@ char *z_setup_new_thread(struct k_thread *new_thread,
+ 
+ 	thread_abort_cleanup_check_reuse(new_thread);
+ 	init_thread_obj_core(new_thread);
++#if defined(CONFIG_USERSPACE) || defined(CONFIG_DYNAMIC_THREAD)
++	new_thread->stack_obj = stack;
++#endif /* CONFIG_USERSPACE || CONFIG_DYNAMIC_THREAD */
+ 	init_thread_userspace(new_thread, stack, options);
+ 
+ 	z_waitq_init(&new_thread->join_queue);
+diff --git a/tests/kernel/threads/dynamic_thread_stack/src/main.c b/tests/kernel/threads/dynamic_thread_stack/src/main.c
+index fef8e7f8fa2..7a2dee96a3e 100644
+--- a/tests/kernel/threads/dynamic_thread_stack/src/main.c
++++ b/tests/kernel/threads/dynamic_thread_stack/src/main.c
+@@ -244,6 +244,63 @@ ZTEST(dynamic_thread_stack, test_dynamic_thread_stack_alloc)
+ 	}
+ }
+ 
++K_SEM_DEFINE(in_use_sem, 0, 1);
++
++static void in_use_func(void *arg1, void *arg2, void *arg3)
++{
++	ARG_UNUSED(arg2);
++	ARG_UNUSED(arg3);
++
++	k_sem_take((struct k_sem *)arg1, K_FOREVER);
++}
++
++/**
++ * @brief Verify that a stack used by a live thread cannot be freed.
++ *
++ * @ingroup kernel_thread_tests
++ *
++ * @details
++ * k_thread_stack_free() must refuse to free a stack while a thread that is
++ * not dead still runs on it. With a stack guard or memory mapped stacks the
++ * thread-writable area does not start at the stack object, so the check has
++ * to match the stack object itself. Skipped when no dynamic stack can be
++ * allocated.
++ *
++ * Test steps:
++ * - Allocate a stack and start a thread on it that blocks on a semaphore.
++ * - Try to free the stack while the thread is blocked.
++ * - Release the thread, join it and free the stack.
++ *
++ * Expected result:
++ * - Freeing the stack of the live thread fails with -EBUSY, and freeing it
++ *   after the thread has exited succeeds.
++ *
++ * @see k_thread_stack_free()
++ * @see k_thread_stack_alloc()
++ */
++ZTEST(dynamic_thread_stack, test_dynamic_thread_stack_free_in_use)
++{
++	static struct k_thread th;
++	k_thread_stack_t *stack;
++	k_tid_t tid;
++
++	stack = k_thread_stack_alloc(CONFIG_DYNAMIC_THREAD_STACK_SIZE,
++				     IS_ENABLED(CONFIG_USERSPACE) ? K_USER : 0);
++	if (stack == NULL) {
++		ztest_test_skip();
++	}
++
++	tid = k_thread_create(&th, stack, CONFIG_DYNAMIC_THREAD_STACK_SIZE, in_use_func,
++			      &in_use_sem, NULL, NULL, 0, 0, K_NO_WAIT);
++
++	zassert_equal(k_thread_stack_free(stack), -EBUSY, "stack %p of a live thread was freed",
++		      stack);
++
++	k_sem_give(&in_use_sem);
++	zassert_ok(k_thread_join(tid, K_MSEC(TIMEOUT_MS)));
++	zassert_ok(k_thread_stack_free(stack));
++}
++
+ /** @brief Reject dynamically allocated kernel stacks with overflowing sizes. */
+ ZTEST(dynamic_thread_stack, test_dynamic_thread_stack_size_overflow)
+ {
+diff --git a/tests/kernel/threads/dynamic_thread_stack/tests.yaml b/tests/kernel/threads/dynamic_thread_stack/tests.yaml
+index f91a96df386..868354e60f2 100644
+--- a/tests/kernel/threads/dynamic_thread_stack/tests.yaml
++++ b/tests/kernel/threads/dynamic_thread_stack/tests.yaml
+@@ -76,6 +76,16 @@ tests:
+       - CONFIG_DYNAMIC_THREAD_POOL_SIZE=2
+       - CONFIG_DYNAMIC_THREAD_ALLOC=y
+       - CONFIG_USERSPACE=n
++  kernel.threads.dynamic_thread.stack.pool.alloc.no_user.hw_stack_protection:
++    # With a stack guard, the thread-writable area does not start at the
++    # stack object. test_dynamic_thread_stack_free_in_use covers that case.
++    filter: CONFIG_ARCH_HAS_STACK_PROTECTION
++    extra_configs:
++      - CONFIG_DYNAMIC_THREAD_PREFER_ALLOC=y
++      - CONFIG_DYNAMIC_THREAD_POOL_SIZE=2
++      - CONFIG_DYNAMIC_THREAD_ALLOC=y
++      - CONFIG_USERSPACE=n
++      - CONFIG_HW_STACK_PROTECTION=y
+   kernel.threads.dynamic_thread.stack.pool.alloc.user:
+     tags: userspace
+     # See kernel.threads.dynamic_thread.stack.no_pool.no_alloc.user above.
