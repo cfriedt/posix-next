@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -75,12 +76,27 @@ static void clock_nanosleep_execution(void)
 				 ts.tv_sec + 2, 1001);
 }
 
-static void clock_nanosleep_errors_errno(void)
+static void clock_nanosleep_errors(void)
 {
 	struct timespec rem = {};
 	struct timespec req = {};
 
 	common_errors(SELECT_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, TIMER_ABSTIME);
+
+	/* the error number is returned; errno is left alone */
+	errno = 0;
+	req = (struct timespec){.tv_sec = 0, .tv_nsec = -1};
+	zassert_equal(clock_nanosleep(CLOCK_MONOTONIC, 0, &req, NULL), EINVAL);
+	zassert_equal(errno, 0, "clock_nanosleep() set errno to %d", errno);
+	req = (struct timespec){.tv_sec = 0, .tv_nsec = 1};
+	zassert_equal(clock_nanosleep(42, 0, &req, NULL), EINVAL);
+	zassert_equal(errno, 0, "clock_nanosleep() set errno to %d", errno);
+	IF_NOT_NATIVE_LIBC({
+		zassert_equal(clock_nanosleep(CLOCK_MONOTONIC, ~TIMER_ABSTIME, &req, NULL), EINVAL);
+		zassert_equal(errno, 0, "clock_nanosleep() set errno to %d", errno);
+		zassert_equal(clock_nanosleep(CLOCK_MONOTONIC, 0, NULL, NULL), EINVAL);
+		zassert_equal(errno, 0, "clock_nanosleep() set errno to %d", errno);
+	})
 
 	/* Absolute timeout in the past. */
 	clock_gettime(CLOCK_MONOTONIC, &req);
@@ -156,7 +172,7 @@ static void clock_nanosleep_abstime_premature_wakeup(void)
 
 ZTEST(posix_clock_selection, test_clock_nanosleep)
 {
-	clock_nanosleep_errors_errno();
+	clock_nanosleep_errors();
 	clock_nanosleep_execution();
 	clock_nanosleep_abstime_accuracy();
 #ifndef CONFIG_NATIVE_LIBC
