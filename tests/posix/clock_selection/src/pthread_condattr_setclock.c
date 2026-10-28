@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -29,7 +30,9 @@ ZTEST_USER(posix_clock_selection, test_pthread_condattr_setclock)
 
 	/* degenerate cases */
 	IF_NOT_NATIVE_LIBC({
-		zassert_equal(pthread_condattr_setclock(&att, 42), -EINVAL,
+		zassert_equal(pthread_condattr_setclock(&att, 42), EINVAL,
+			      "pthread_condattr_setclock did not return EINVAL");
+		zassert_equal(pthread_condattr_setclock(NULL, CLOCK_MONOTONIC), EINVAL,
 			      "pthread_condattr_setclock did not return EINVAL");
 	})
 
