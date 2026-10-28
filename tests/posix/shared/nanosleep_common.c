@@ -33,19 +33,15 @@ int select_nanosleep(int selection, clockid_t clock_id, int flags, const struct 
 		return nanosleep(rqtp, rmtp);
 	}
 
-	if (IS_ENABLED(CONFIG_NATIVE_LIBC)) {
-		/* the host libc returns the error number instead of setting errno */
-		int ret = clock_nanosleep(clock_id, flags, rqtp, rmtp);
+	/* clock_nanosleep() returns the error number and leaves errno alone */
+	int ret = clock_nanosleep(clock_id, flags, rqtp, rmtp);
 
-		if (ret != 0) {
-			errno = ret;
-			return -1;
-		}
-
-		return 0;
+	if (ret != 0) {
+		errno = ret;
+		return -1;
 	}
 
-	return clock_nanosleep(clock_id, flags, rqtp, rmtp);
+	return 0;
 }
 
 /*
@@ -153,6 +149,8 @@ void common_errors(int selection, clockid_t clock_id, int flags)
 {
 	struct timespec rem = {};
 	struct timespec req = {};
+	/* a null request: EFAULT from nanosleep(), EINVAL (an invalid request) from clock_nanosleep() */
+	__maybe_unused const int null_err = (selection == SELECT_NANOSLEEP) ? EFAULT : EINVAL;
 
 	/*
 	 * invalid parameters (undefined behaviour with the host libc, which
@@ -160,12 +158,12 @@ void common_errors(int selection, clockid_t clock_id, int flags)
 	 */
 	IF_NOT_NATIVE_LIBC({
 		zassert_equal(select_nanosleep(selection, clock_id, flags, NULL, NULL), -1);
-		zassert_equal(errno, EFAULT);
+		zassert_equal(errno, null_err);
 
 		/* NULL request */
 		errno = 0;
 		zassert_equal(select_nanosleep(selection, clock_id, flags, NULL, &rem), -1);
-		zassert_equal(errno, EFAULT);
+		zassert_equal(errno, null_err);
 		/* Expect rem to be the same when function returns */
 		zassert_equal(rem.tv_sec, 0, "actual: %d expected: %d", (int)rem.tv_sec, 0);
 		zassert_equal(rem.tv_nsec, 0, "actual: %d expected: %d", (int)rem.tv_nsec, 0);

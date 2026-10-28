@@ -13,7 +13,7 @@ int pthread_condattr_setclock(pthread_condattr_t *att, clockid_t clock_id)
 	struct posix_condattr *const attr = (struct posix_condattr *)att;
 
 	if (clock_id != CLOCK_REALTIME && clock_id != CLOCK_MONOTONIC) {
-		return -EINVAL;
+		return EINVAL;
 	}
 
 	if ((attr == NULL) || !attr->initialized) {
