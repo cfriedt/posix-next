@@ -1,0 +1,35 @@
+diff --git a/subsys/net/lib/sockets/sockets_inet.c b/subsys/net/lib/sockets/sockets_inet.c
+index 75deb8c299e..fd812403894 100644
+--- a/subsys/net/lib/sockets/sockets_inet.c
++++ b/subsys/net/lib/sockets/sockets_inet.c
+@@ -3627,6 +3627,12 @@ static int sock_ioctl_vmeth(void *obj, unsigned int request, va_list args)
+ 	case ZFD_IOCTL_FIONREAD: {
+ 		int *avail = va_arg(args, int *);
+ 
++		/* a listening socket queues connections there, not data */
++		if (net_context_get_state(obj) == NET_CONTEXT_LISTENING) {
++			errno = EINVAL;
++			return -1;
++		}
++
+ 		*avail = zsock_fionread_ctx(obj);
+ 		return 0;
+ 	}
+diff --git a/tests/net/socket/tcp/src/main.c b/tests/net/socket/tcp/src/main.c
+index 1ea84302ae2..90352001c1d 100644
+--- a/tests/net/socket/tcp/src/main.c
++++ b/tests/net/socket/tcp/src/main.c
+@@ -2833,6 +2833,13 @@ static void test_ioctl_fionread_common(int af)
+ 
+ 	test_ioctl_fionread_setup(af, fd);
+ 
++	/* a listening socket has connections to accept, not bytes to read */
++	avail = 42;
++	errno = 0;
++	zassert_equal(-1, zsock_ioctl(fd[ACCEPT], ZFD_IOCTL_FIONREAD, &avail));
++	zassert_equal(EINVAL, errno, "errno: %d", errno);
++	zassert_equal(42, avail);
++
+ 	/* both ends should have zero bytes available after being newly created */
+ 	for (enum fde i = SERVER; i <= CLIENT; ++i) {
+ 		avail = 42;
