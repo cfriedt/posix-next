@@ -1,0 +1,111 @@
+diff --git a/include/zephyr/kernel/process.h b/include/zephyr/kernel/process.h
+index c31033823b3..2cd74ec16e8 100644
+--- a/include/zephyr/kernel/process.h
++++ b/include/zephyr/kernel/process.h
+@@ -326,6 +326,10 @@ struct k_process {
+ 	/** Argument block staged for the leader (system layer), until consumed */
+ 	void *args;
+ #endif /* CONFIG_SYS_PROCESS */
++#ifdef CONFIG_KCL
++	/** Compatibility-layer state of the process (system layer), or NULL */
++	void *compat;
++#endif /* CONFIG_KCL */
+ #ifdef CONFIG_LLEXT_DL
+ 	/** Shared objects loaded into the process (system layer), or NULL */
+ 	void *dl;
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+index b2c329cfdaf..ae14cdd7749 100644
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -317,6 +317,30 @@ struct z_llext_dl_exec {
+ void z_process_thread_foreach(struct k_process *proc, void (*fn)(struct k_thread *thread, void *data),
+ 			      void *data);
+ 
++struct sys_process_start;
++
++#ifdef CONFIG_KCL
++/* load a foreign-format image into a paused, argument-staged child (compatibility layer) */
++int z_kcl_exec_load(struct k_process *proc, k_tid_t leader, const char *path,
++		    struct sys_process_start *start);
++/* release the compatibility-layer state of a process being reaped */
++void z_kcl_process_drop(struct k_process *proc);
++#else
++static inline int z_kcl_exec_load(struct k_process *proc, k_tid_t leader, const char *path,
++				  struct sys_process_start *start)
++{
++	ARG_UNUSED(proc);
++	ARG_UNUSED(leader);
++	ARG_UNUSED(path);
++	ARG_UNUSED(start);
++	return -ENOEXEC;
++}
++static inline void z_kcl_process_drop(struct k_process *proc)
++{
++	ARG_UNUSED(proc);
++}
++#endif /* CONFIG_KCL */
++
+ #ifdef CONFIG_LLEXT_DL
+ /* the shared objects of a process being reaped: buried, unmapped before the next open */
+ void z_llext_dl_release(struct k_process *proc);
+diff --git a/kernel/process.c b/kernel/process.c
+index e0ee0af8058..6c6c1230888 100644
+--- a/kernel/process.c
++++ b/kernel/process.c
+@@ -406,6 +406,7 @@ static void process_free_locked(struct k_process *proc, bool sched_locked)
+ 	z_process_args_drop(proc);
+ 	z_process_image_drop(proc);
+ 	z_llext_dl_release(proc);
++	z_kcl_process_drop(proc);
+ 	z_process_domain_drop(proc);
+ 	z_process_fds_drop(proc);
+ 	proc->state = K_PROCESS_UNUSED;
+diff --git a/lib/os/process.c b/lib/os/process.c
+index 6dd75276470..50ec0738119 100644
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -2294,7 +2294,7 @@ static struct k_mem_domain *process_next_domain(struct k_process *proc, bool own
+ }
+ #endif /* CONFIG_USERSPACE */
+ 
+-#ifdef CONFIG_LLEXT_DL
++#if defined(CONFIG_KCL) || defined(CONFIG_LLEXT_DL)
+ /* the ELF type of an image file, or a negative error */
+ static int exec_image_type(const char *path)
+ {
+@@ -2319,7 +2319,7 @@ static int exec_image_type(const char *path)
+ 
+ 	return ehdr.e_type;
+ }
+-#endif /* CONFIG_LLEXT_DL */
++#endif /* CONFIG_KCL || CONFIG_LLEXT_DL */
+ 
+ #ifdef CONFIG_LLEXT_DL
+ /* what the leader needs to enter the image's program interpreter, if it has one */
+@@ -2420,18 +2420,25 @@ static int exec_load(k_tid_t child, struct k_process *proc, struct clone_argbloc
+ 	/* images of already-reaped processes give their memory back first */
+ 	image_graveyard_drain();
+ 
+-#ifdef CONFIG_LLEXT_DL
++#if defined(CONFIG_KCL) || defined(CONFIG_LLEXT_DL)
+ 	ret = exec_image_type(path);
+ 	if (ret < 0) {
+ 		return (ret == -ENOEXEC) ? -ENOEXEC : -ENOENT;
+ 	}
++#ifdef CONFIG_LLEXT_DL
+ 	if (ret == ET_DYN) {
+ 		ret = exec_load_dynamic(proc, child, path, blk);
+ 		if (ret != -ENOEXEC) {
+ 			return ret;
+ 		}
++		ret = ET_DYN;
+ 	}
+ #endif /* CONFIG_LLEXT_DL */
++	if (ret != ET_REL) {
++		/* an executable of another kernel's format: only into a fresh child for now */
++		return (blk == NULL) ? -ENOEXEC : z_kcl_exec_load(proc, child, path, &blk->start);
++	}
++#endif /* CONFIG_KCL || CONFIG_LLEXT_DL */
+ 
+ #if defined(CONFIG_USERSPACE) && (CONFIG_SYS_PROCESS_STATE_AREA > 0)
+ 	if ((child->base.user_options & K_USER) != 0U) {
