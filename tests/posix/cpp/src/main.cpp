@@ -8,8 +8,10 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <ftw.h>
 #include <glob.h>
 #include <grp.h>
+#include <libgen.h>
 #include <limits.h>
 #include <monetary.h>
 #include <mqueue.h>
