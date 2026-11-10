@@ -1,0 +1,555 @@
+diff --git a/include/zephyr/fs/fs.h b/include/zephyr/fs/fs.h
+--- a/include/zephyr/fs/fs.h
++++ b/include/zephyr/fs/fs.h
+@@ -514,6 +514,40 @@ off_t fs_tell(struct fs_file_t *zfp);
+  */
+ int fs_truncate(struct fs_file_t *zfp, off_t length);
+ 
++#if defined(CONFIG_FILE_SYSTEM_PAGE_LENDING) || defined(__DOXYGEN__)
++/**
++ * @brief The file system's own page that holds a byte of an open file
++ *
++ * For a cache of mapped files to map in place. The page stays the file's
++ * while the file is open and at least @p off + 1 bytes long.
++ *
++ * @kconfig_dep{CONFIG_FILE_SYSTEM_PAGE_LENDING}
++ *
++ * @param zfp Pointer to the file object
++ * @param off Offset in the file, a multiple of the MMU page size
++ * @param create Allocate a page of zeros where the file has a hole
++ * @param page The page's address
++ *
++ * @retval 0 on success;
++ * @retval -EBADF when invoked on zfp that represents unopened/closed file;
++ * @retval -ENOENT when the file has a hole at @p off and @p create is false;
++ * @retval -ENXIO when @p off is at or past the end of the file;
++ * @retval -ENOTSUP when the file system keeps no pages of its own;
++ * @retval <0 an other negative errno code on error.
++ */
++int fs_page(struct fs_file_t *zfp, off_t off, bool create, void **page);
++#else
++static inline int fs_page(struct fs_file_t *zfp, off_t off, bool create, void **page)
++{
++	ARG_UNUSED(zfp);
++	ARG_UNUSED(off);
++	ARG_UNUSED(create);
++	ARG_UNUSED(page);
++
++	return -ENOTSUP;
++}
++#endif /* CONFIG_FILE_SYSTEM_PAGE_LENDING */
++
+ /**
+  * @brief Flush cached write data buffers of an open file
+  *
+diff --git a/include/zephyr/fs/fs_sys.h b/include/zephyr/fs/fs_sys.h
+--- a/include/zephyr/fs/fs_sys.h
++++ b/include/zephyr/fs/fs_sys.h
+@@ -260,6 +260,19 @@ struct fs_file_system_t {
+ 	 */
+ 	int (*utime)(struct fs_mount_t *mountp, const char *name,
+ 					const struct timespec times[2]);
++#if defined(CONFIG_FILE_SYSTEM_PAGE_LENDING) || defined(__DOXYGEN__)
++	/**
++	 * The file system's own page that holds a byte of an open file.
++	 *
++	 * @param filp File object.
++	 * @param off Offset in the file, a multiple of the MMU page size.
++	 * @param create Allocate a page of zeros where the file has a hole.
++	 * @param page The page's address, the file's while it is open and at
++	 *        least @p off + 1 bytes long.
++	 * @return 0 on success, negative errno code on fail.
++	 */
++	int (*page)(struct fs_file_t *filp, off_t off, bool create, void **page);
++#endif
+ #if defined(CONFIG_FILE_SYSTEM_GC) || defined(__DOXYGEN__)
+ 	/**
+ 	 * Attempt to proactively clean file system
+diff --git a/include/zephyr/sys/fdtable.h b/include/zephyr/sys/fdtable.h
+--- a/include/zephyr/sys/fdtable.h
++++ b/include/zephyr/sys/fdtable.h
+@@ -416,6 +416,8 @@ enum {
+ 	/** Set the access and modification times: (const struct timespec times[2]) */
+ 	ZFD_IOCTL_UTIME,
+ 	ZFD_IOCTL_MMAP,
++	/** The file system's page that holds a byte of the file: (off_t off, int create, void **page) */
++	ZFD_IOCTL_PAGE,
+ 	ZFD_IOCTL_STATVFS,
+ 	ZFD_IOCTL_READDIR,
+ 	ZFD_IOCTL_REWINDDIR,
+diff --git a/include/zephyr/sys/internal/fdtable_priv.h b/include/zephyr/sys/internal/fdtable_priv.h
+--- a/include/zephyr/sys/internal/fdtable_priv.h
++++ b/include/zephyr/sys/internal/fdtable_priv.h
+@@ -238,6 +238,26 @@ static inline void z_zvfs_mmap_resize(const void *obj, size_t size)
+ }
+ #endif /* CONFIG_MEM_BUS_FAULT_HOOK */
+ 
++#ifdef CONFIG_FILE_SYSTEM_PAGE_LENDING
++/*
++ * The file of @a dev and @a ino is about to be cut to @a size: the pages its file system lent
++ * past it come back first. The mappings stay locked until z_zvfs_mmap_truncate_end().
++ */
++void z_zvfs_mmap_truncate_begin(uint32_t dev, uint64_t ino, size_t size);
++void z_zvfs_mmap_truncate_end(void);
++#else
++static inline void z_zvfs_mmap_truncate_begin(uint32_t dev, uint64_t ino, size_t size)
++{
++	ARG_UNUSED(dev);
++	ARG_UNUSED(ino);
++	ARG_UNUSED(size);
++}
++
++static inline void z_zvfs_mmap_truncate_end(void)
++{
++}
++#endif /* CONFIG_FILE_SYSTEM_PAGE_LENDING */
++
+ void zvfs_fd_offset_set(struct fd_entry *entry, size_t offset);
+ 
+ bool supports_pread_pwrite(uint32_t mode);
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -223,6 +223,7 @@ config ZVFS_PAGE_CACHE
+ 	select MEM_WRITE_FAULT_HOOK
+ 	select ZVFS_MMAP_DIRTY_TRACK
+ 	select MEM_BUS_FAULT_HOOK if SIGNAL_FAULT
++	select FILE_SYSTEM_PAGE_LENDING if FILE_SYSTEM
+ 	help
+ 	  The mappings of a file share its pages: a page is read once into a
+ 	  page frame of its own and mapped into every mapping of it, in every
+diff --git a/lib/os/zvfs/zvfs_fs.c b/lib/os/zvfs/zvfs_fs.c
+--- a/lib/os/zvfs/zvfs_fs.c
++++ b/lib/os/zvfs/zvfs_fs.c
+@@ -488,6 +488,16 @@ static int fs_ioctl_vmeth(void *obj, unsigned int request, va_list args)
+ 		}
+ 		break;
+ 	}
++#ifdef CONFIG_FILE_SYSTEM_PAGE_LENDING
++	case ZFD_IOCTL_PAGE: {
++		off_t off = va_arg(args, off_t);
++		int create = va_arg(args, int);
++		void **page = va_arg(args, void **);
++
++		rc = fs_page(&ptr->file, off, create != 0, page);
++		break;
++	}
++#endif /* CONFIG_FILE_SYSTEM_PAGE_LENDING */
+ 	case ZFD_IOCTL_TRUNCATE: {
+ 		off_t length;
+ 
+diff --git a/lib/os/zvfs/zvfs_ftruncate.c b/lib/os/zvfs/zvfs_ftruncate.c
+--- a/lib/os/zvfs/zvfs_ftruncate.c
++++ b/lib/os/zvfs/zvfs_ftruncate.c
+@@ -26,12 +26,25 @@ static inline int zvfs_ftruncate_wrap(struct fd_entry *entry, int cmd, ...)
+ int z_impl_zvfs_ftruncate(int fd, off_t length)
+ {
+ 	struct fd_entry *entry = zvfs_fd_entry_get(fd);
++	struct zvfs_stat st;
++	bool lent;
++	int res;
+ 
+ 	if (entry == NULL) {
+ 		return -1;
+ 	}
+ 
+-	if (zvfs_ftruncate_wrap(entry, ZFD_IOCTL_TRUNCATE, length) < 0) {
++	/* a file system's pages lent to mappings come back before it cuts them */
++	lent = IS_ENABLED(CONFIG_FILE_SYSTEM_PAGE_LENDING) && (length >= 0) &&
++	       (zvfs_ftruncate_wrap(entry, ZFD_IOCTL_STAT, &st) == 0);
++	if (lent) {
++		z_zvfs_mmap_truncate_begin(st.dev, st.ino, (size_t)length);
++	}
++	res = zvfs_ftruncate_wrap(entry, ZFD_IOCTL_TRUNCATE, length);
++	if (lent) {
++		z_zvfs_mmap_truncate_end();
++	}
++	if (res < 0) {
+ 		return -1;
+ 	}
+ 	if (length >= 0) {
+diff --git a/lib/os/zvfs/zvfs_mmap.c b/lib/os/zvfs/zvfs_mmap.c
+--- a/lib/os/zvfs/zvfs_mmap.c
++++ b/lib/os/zvfs/zvfs_mmap.c
+@@ -204,6 +204,8 @@ struct pc_file {
+ 	size_t retained;
+ 	off_t size;
+ 	struct timespec mtime;
++	/* its file system lends its own pages: mapped in place, never read or written back */
++	bool lends;
+ };
+ 
+ /* a page frame: a page of a file, or the copy a mapping took of one */
+@@ -216,6 +218,8 @@ struct pc_page {
+ 	int refs;
+ 	/* a file page written through a shared mapping, not yet written back */
+ 	bool dirty;
++	/* the file system's own page: the frame is not the cache's */
++	bool lent;
+ };
+ 
+ static sys_dlist_t pc_files = SYS_DLIST_STATIC_INIT(&pc_files);
+@@ -232,6 +236,7 @@ static struct pc_page pc_zero = {
+ };
+ 
+ static void pc_kernel_prot(struct zvfs_mapping *m, int prot);
++static int pc_page_apply(struct zvfs_mapping *m, size_t idx);
+ #if defined(CONFIG_USERSPACE) || defined(CONFIG_MEM_BUS_FAULT_HOOK)
+ static int pc_pages_apply(struct zvfs_mapping *m);
+ #endif
+@@ -274,7 +279,7 @@ static void pc_frame_free(struct k_mem_page_frame *pf)
+ /* whether the pages of @a f may outlive its mappings: a file known by serial number, still named */
+ static inline bool pc_retains(const struct pc_file *f)
+ {
+-	return IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN) && (f->ino != 0) && !f->stale;
++	return IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN) && (f->ino != 0) && !f->stale && !f->lends;
+ }
+ 
+ /* the kept pages of @a f, which has no mapping, and the file; list_lock held */
+@@ -285,7 +290,9 @@ static void pc_file_drop(struct pc_file *f)
+ 
+ 	SYS_DLIST_FOR_EACH_CONTAINER_SAFE(&f->pages, pg, next, node) {
+ 		sys_dlist_remove(&pg->node);
+-		pc_frame_free(pg->pf);
++		if (!pg->lent) {
++			pc_frame_free(pg->pf);
++		}
+ 		k_free(pg);
+ 	}
+ 	sys_dlist_remove(&f->node);
+@@ -360,7 +367,9 @@ static void pc_page_put(struct pc_page *pg)
+ 	if (pg->file != NULL) {
+ 		sys_dlist_remove(&pg->node);
+ 	}
+-	pc_frame_free(pg->pf);
++	if (!pg->lent) {
++		pc_frame_free(pg->pf);
++	}
+ 	k_free(pg);
+ }
+ 
+@@ -451,6 +460,53 @@ static bool pc_file_is(const struct pc_file *f, const struct zvfs_stat *st, cons
+ 	return f->obj == obj;
+ }
+ 
++#ifdef CONFIG_FILE_SYSTEM_PAGE_LENDING
++/* whether the file system behind @a m lends its own pages */
++static bool pc_file_lends(const struct zvfs_mapping *m)
++{
++	void *page;
++
++	if (zvfs_fdtable_call_ioctl(m->vtable, m->obj, ZFD_IOCTL_PAGE, (off_t)0, 0, &page) == 0) {
++		return true;
++	}
++
++	/* a hole, or an empty file */
++	return (errno == ENOENT) || (errno == ENXIO);
++}
++
++/* the file system's own page for @a pg, a hole filled first */
++static int pc_page_lend(const struct zvfs_mapping *m, struct pc_page *pg)
++{
++	void *page;
++	uintptr_t phys;
++
++	if ((zvfs_fdtable_call_ioctl(m->vtable, m->obj, ZFD_IOCTL_PAGE,
++				     (off_t)(pg->index * MMAP_PAGE), 1, &page) != 0) ||
++	    (arch_page_phys_get(page, &phys) != 0)) {
++		return -1;
++	}
++	pg->pf = k_mem_phys_to_page_frame(phys);
++	pg->lent = true;
++
++	return 0;
++}
++#else
++static inline bool pc_file_lends(const struct zvfs_mapping *m)
++{
++	ARG_UNUSED(m);
++
++	return false;
++}
++
++static inline int pc_page_lend(const struct zvfs_mapping *m, struct pc_page *pg)
++{
++	ARG_UNUSED(m);
++	ARG_UNUSED(pg);
++
++	return -1;
++}
++#endif /* CONFIG_FILE_SYSTEM_PAGE_LENDING */
++
+ /* the file behind @a m, joined or created; mmap_lock held */
+ static struct pc_file *pc_file_get(const struct zvfs_mapping *m)
+ {
+@@ -499,6 +555,8 @@ static struct pc_file *pc_file_get(const struct zvfs_mapping *m)
+ 	f->size = known ? st.size : 0;
+ 	f->mtime = known ? st.mtime : (struct timespec){0};
+ 	f->obj = m->obj;
++	/* found again by device and serial number when the file is cut */
++	f->lends = known && pc_file_lends(m);
+ 	sys_dlist_init(&f->pages);
+ 	f->refs = 1;
+ 	K_SPINLOCK(&list_lock) {
+@@ -563,15 +621,23 @@ static struct pc_page *pc_page_get(const struct zvfs_mapping *m, struct pc_file
+ 		errno = ENOMEM;
+ 		return NULL;
+ 	}
++	pg->file = f;
++	pg->index = index;
++	pg->refs = 1;
++	/* within the file, the file system's own page where it lends one; else a copy */
++	if (f->lends && (index * MMAP_PAGE < size) && (pc_page_lend(m, pg) == 0)) {
++		K_SPINLOCK(&list_lock) {
++			sys_dlist_append(&f->pages, &pg->node);
++		}
++
++		return pg;
++	}
+ 	pg->pf = pc_frame_alloc();
+ 	if (pg->pf == NULL) {
+ 		k_free(pg);
+ 		errno = ENOMEM;
+ 		return NULL;
+ 	}
+-	pg->file = f;
+-	pg->index = index;
+-	pg->refs = 1;
+ 	if (pc_page_read(m, pg, size) < 0) {
+ 		pc_frame_free(pg->pf);
+ 		k_free(pg);
+@@ -724,6 +790,113 @@ fail:
+ 	return -1;
+ }
+ 
++#ifdef CONFIG_FILE_SYSTEM_PAGE_LENDING
++/* a page of zeros of the cache's own for page @a index of @a f, or the kernel's */
++static struct pc_page *pc_page_zeroed(struct pc_file *f, size_t index)
++{
++	struct pc_page *pg = k_calloc(1, sizeof(*pg));
++
++	if (pg != NULL) {
++		pg->pf = pc_frame_alloc();
++	}
++	if ((pg == NULL) || (pg->pf == NULL) || (pc_window_map(pc_page_phys(pg)) != 0)) {
++		if ((pg != NULL) && (pg->pf != NULL)) {
++			pc_frame_free(pg->pf);
++		}
++		k_free(pg);
++		return &pc_zero;
++	}
++	memset(pc_window, 0, MMAP_PAGE);
++	pc_window_unmap();
++	pg->file = f;
++	pg->index = index;
++	K_SPINLOCK(&list_lock) {
++		sys_dlist_append(&f->pages, &pg->node);
++	}
++
++	return pg;
++}
++
++/* every view of the lent page @a old, in every mapping of its file, onto @a new; list_lock held */
++static void pc_page_replace(struct pc_page *old, struct pc_page *new)
++{
++	struct zvfs_mapping *r;
++
++	SYS_DLIST_FOR_EACH_CONTAINER(&mappings, r, node) {
++		size_t first = r->off / MMAP_PAGE;
++
++		if (!mapping_cached(r) || (r->pc != old->file)) {
++			continue;
++		}
++		if ((r->kview != NULL) && (r->mem != NULL)) {
++			for (size_t j = 0; j < r->mem_size / MMAP_PAGE; j++) {
++				uint8_t *page = (uint8_t *)r->mem + j * MMAP_PAGE;
++
++				if (r->kview[j] != old) {
++					continue;
++				}
++				(void)arch_mem_unmap(page, MMAP_PAGE);
++				(void)arch_mem_map(page, pc_page_phys(new), MMAP_PAGE,
++						   (new == &pc_zero) ? 0 : K_MEM_PERM_RW);
++				r->kview[j] = new;
++				new->refs++;
++				pc_page_put(old);
++			}
++		}
++		if ((old->index >= first) && (old->index < first + r->len / MMAP_PAGE) &&
++		    (r->pages[old->index - first] == old)) {
++			r->pages[old->index - first] = new;
++			new->refs++;
++			(void)pc_page_apply(r, old->index - first);
++			pc_page_put(old);
++		}
++	}
++}
++
++void z_zvfs_mmap_truncate_begin(uint32_t dev, uint64_t ino, size_t size)
++{
++	/* pages wholly past the new end */
++	size_t first = DIV_ROUND_UP(size, MMAP_PAGE);
++	struct pc_file *f = NULL;
++	struct pc_file *it;
++	struct pc_page *pg;
++	struct pc_page *next;
++
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	if (ino == 0) {
++		return;
++	}
++	K_SPINLOCK(&list_lock) {
++		SYS_DLIST_FOR_EACH_CONTAINER(&pc_files, it, node) {
++			if (it->lends && (it->dev == dev) && (it->ino == ino)) {
++				f = it;
++				break;
++			}
++		}
++	}
++	if (f == NULL) {
++		return;
++	}
++	SYS_DLIST_FOR_EACH_CONTAINER_SAFE(&f->pages, pg, next, node) {
++		struct pc_page *zero;
++
++		if (!pg->lent || (pg->index < first)) {
++			continue;
++		}
++		/* the mappings keep a page there, past the end of the file */
++		zero = pc_page_zeroed(f, pg->index);
++		K_SPINLOCK(&list_lock) {
++			pc_page_replace(pg, zero);
++		}
++	}
++}
++
++void z_zvfs_mmap_truncate_end(void)
++{
++	k_mutex_unlock(&mmap_lock);
++}
++#endif /* CONFIG_FILE_SYSTEM_PAGE_LENDING */
++
+ void z_zvfs_mmap_unlinked(uint32_t dev, uint64_t ino)
+ {
+ 	struct pc_file *f;
+@@ -1078,12 +1251,15 @@ static int pc_page_prot(const struct zvfs_mapping *m, size_t idx)
+ 	const struct pc_page *pg = m->pages[idx];
+ 	int prot = m->prot;
+ 
+-	if (mapping_private(m)) {
++	if (pg == &pc_zero) {
++		/* the kernel's page of zeros */
++		prot &= ~ZVFS_PROT_WRITE;
++	} else if (mapping_private(m)) {
+ 		/* a page the mapping shares: copied on write */
+ 		if (!pc_page_exclusive(pg)) {
+ 			prot &= ~ZVFS_PROT_WRITE;
+ 		}
+-	} else if (m->dirty && !pg->dirty) {
++	} else if (m->dirty && !pg->dirty && !pg->lent) {
+ 		/* a shared mapping's clean page: the first write marks it */
+ 		prot &= ~ZVFS_PROT_WRITE;
+ 	}
+@@ -1210,7 +1386,7 @@ static int pc_refill(struct zvfs_mapping *m, size_t start, size_t end)
+ 	int ret = 0;
+ 
+ 	for (size_t idx = start / MMAP_PAGE; (ret == 0) && (idx * MMAP_PAGE < end); idx++) {
+-		if (m->pages[idx]->file != NULL) {
++		if ((m->pages[idx]->file != NULL) && !m->pages[idx]->lent) {
+ 			ret = pc_page_read(m, m->pages[idx], size);
+ 		}
+ 	}
+@@ -1394,7 +1570,8 @@ static void pc_resize(const void *obj, size_t size)
+ 			SYS_DLIST_FOR_EACH_CONTAINER(&f->pages, pg, node) {
+ 				size_t ps = pg->index * MMAP_PAGE;
+ 
+-				if ((ps + MMAP_PAGE > lo) && (ps < hi)) {
++				/* a lent page is the file's, which zeroed it itself */
++				if (!pg->lent && (ps + MMAP_PAGE > lo) && (ps < hi)) {
+ 					pc_page_zero(pg, MAX(lo, ps) - ps, MIN(hi, ps + MMAP_PAGE) - ps);
+ 				}
+ 			}
+@@ -1626,7 +1803,7 @@ static int mapping_writeback(struct zvfs_mapping *m, size_t start, size_t end)
+ 			struct pc_page *pg = m->pages[idx];
+ 			size_t ps = idx * MMAP_PAGE;
+ 
+-			if (!pg->dirty) {
++			if (!pg->dirty || pg->lent) {
+ 				continue;
+ 			}
+ 			if (mapping_write_range(m, MAX(ps, start), MIN(ps + MMAP_PAGE, end)) < 0) {
+diff --git a/lib/os/zvfs/zvfs_path.c b/lib/os/zvfs/zvfs_path.c
+--- a/lib/os/zvfs/zvfs_path.c
++++ b/lib/os/zvfs/zvfs_path.c
+@@ -531,9 +531,11 @@ int z_impl_zvfs_truncate(const char *path, off_t length)
+ 		return -1;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY) || IS_ENABLED(CONFIG_FILE_SYSTEM_PAGE_LENDING)) {
++		zvfs_fs_identity(r, &st);
++	}
+ 	if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY)) {
+ 		/* not while a process runs the file */
+-		zvfs_fs_identity(r, &st);
+ 		res = z_zvfs_text_write_get(st.dev, st.ino);
+ 		if (res < 0) {
+ 			return zvfs_err(res);
+@@ -560,7 +562,14 @@ int z_impl_zvfs_truncate(const char *path, off_t length)
+ 		return zvfs_err(res);
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_FILE_SYSTEM_PAGE_LENDING)) {
++		/* the file system's pages lent to mappings come back before it cuts them */
++		z_zvfs_mmap_truncate_begin(st.dev, st.ino, (size_t)length);
++	}
+ 	res = fs_truncate(&ptr->file, length);
++	if (IS_ENABLED(CONFIG_FILE_SYSTEM_PAGE_LENDING)) {
++		z_zvfs_mmap_truncate_end();
++	}
+ 	close_res = fs_close(&ptr->file);
+ 	zvfs_fs_desc_free(ptr);
+ 	if (res == 0) {
+diff --git a/subsys/fs/Kconfig b/subsys/fs/Kconfig
+--- a/subsys/fs/Kconfig
++++ b/subsys/fs/Kconfig
+@@ -128,6 +128,15 @@ config FILE_SYSTEM_GC
+ 	help
+ 	  Enables function fs_gc that can be used to proactively run garbage collector.
+ 
++config FILE_SYSTEM_PAGE_LENDING
++	bool
++	depends on MMU
++	help
++	  fs_page() hands out the page a file system keeps a file's bytes in,
++	  so a cache of mapped files maps it in place instead of a copy of it.
++	  File systems that keep their files in memory implement it; for the
++	  others the call reports -ENOTSUP.
++
+ config FUSE_FS_ACCESS
+ 	bool "FUSE based access to file system partitions"
+ 	depends on ARCH_POSIX
+diff --git a/subsys/fs/fs.c b/subsys/fs/fs.c
+--- a/subsys/fs/fs.c
++++ b/subsys/fs/fs.c
+@@ -358,6 +358,21 @@ int fs_truncate(struct fs_file_t *zfp, off_t length)
+ 	return rc;
+ }
+ 
++#ifdef CONFIG_FILE_SYSTEM_PAGE_LENDING
++int fs_page(struct fs_file_t *zfp, off_t off, bool create, void **page)
++{
++	if (zfp->mp == NULL) {
++		return -EBADF;
++	}
++
++	if (zfp->mp->fs->page == NULL) {
++		return -ENOTSUP;
++	}
++
++	return zfp->mp->fs->page(zfp, off, create, page);
++}
++#endif /* CONFIG_FILE_SYSTEM_PAGE_LENDING */
++
+ int fs_sync(struct fs_file_t *zfp)
+ {
+ 	int rc = -EINVAL;
