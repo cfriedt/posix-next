@@ -4911,3 +4911,47 @@ patches:
       (ZFD_IOCTL_CONSOLE_SET_PGRP) and discard the input not yet read. While
       there is a foreground group the poll() poller watches the UART for them
       into a typeahead, and a read waiting for input ends for a signal.
+  - path: zephyr/k-process-stop-continue.patch
+    sha256sum: 1c108481b77196a5a379868f871160fe56a338bf26b7001ecc52039e62a84cc8
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-08-30
+    upstreamable: true
+    comments: |
+      Process stop and continue (CONFIG_PROCESS_STOP): the stop signals
+      gain their POSIX default action, suspending every member thread of
+      the receiving process (the delivery context last); generation of
+      K_SIG_CONT resumes a stopped process regardless of delivery, as
+      does K_SIG_KILL, since a stopped member cannot run its own
+      delivery. k_waitpid() accepts K_PROCESS_WUNTRACED and
+      K_PROCESS_WCONTINUED, reporting K_WSTATUS_STOPPED/CONTINUED
+      transitions without reaping. With stop support enabled the stop
+      and kill signals become unmaskable for kernel-mode callers too
+      (k_sig_mask and clone-time masks), since a process that can mask
+      SIGSTOP defeats job control. Suspension takes a bounded member
+      snapshot outside process_lock: the halt path holds the scheduler
+      lock before process_lock, so scheduler operations under it would
+      invert that order.
+      A wait that a stop signal interrupts goes on once the process is
+      continued.
+
+      Generation of K_SIG_CONT discards the pending stop signals of the
+      process and a stop signal discards a pending K_SIG_CONT, as POSIX
+      requires (z_sig_process_discard()); a stop does not happen while
+      K_SIG_KILL is pending for the stopping thread. The stopping thread
+      pends on the process's stop queue under process_stop_lock instead of
+      suspending itself; a continue bumps a generation count and wakes that
+      queue under the same lock, so a continue cannot be lost between the
+      decision to stop and the stop (the woken stopper redoes resumes that
+      preceded their suspends). tests/kernel/process covers stop and
+      continue reporting, the discard rule and K_SIG_KILL ending a stopped
+      process.
+      On several CPUs the child runs at once: the suspended-member test waits
+      for the leader's suspend before the stop, the discard test's signals meet
+      the child's first delivery point, and the continue-observed test takes
+      the continue's report before its next stop.
+      A stop does not halt a member that is exiting: the exit begins under the
+      scheduler lock, drops the stop marks and withdraws a halt of the exiting
+      thread still in flight (z_thread_halt_cancel()); a member is halted only
+      while its process is active.
