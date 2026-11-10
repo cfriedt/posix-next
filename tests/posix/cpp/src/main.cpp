@@ -61,6 +61,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
+#include <wordexp.h>
 
 int main(void)
 {
