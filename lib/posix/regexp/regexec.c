@@ -69,6 +69,7 @@ static int nope = 0;		/* for use in asserts; shuts lint up */
 #define	SET1(v, n)	((v) |= (unsigned long)1 << (n))
 #define	ISSET(v, n)	(((v) & ((unsigned long)1 << (n))) != 0)
 #define	ASSIGN(d, s)	((d) = (s))
+#define	UNION(d, s)	((d) |= (s))
 #define	EQ(a, b)	((a) == (b))
 #define	STATEVARS	long dummy	/* dummy version */
 #define	STATESETUP(m, n)	/* nothing */
@@ -95,6 +96,7 @@ static int nope = 0;		/* for use in asserts; shuts lint up */
 #undef	SET1
 #undef	ISSET
 #undef	ASSIGN
+#undef	UNION
 #undef	EQ
 #undef	STATEVARS
 #undef	STATESETUP
@@ -116,6 +118,10 @@ static int nope = 0;		/* for use in asserts; shuts lint up */
 #define	SET1(v, n)	((v)[n] = 1)
 #define	ISSET(v, n)	((v)[n])
 #define	ASSIGN(d, s)	memcpy(d, s, m->g->nstates)
+#define	UNION(d, s)	{ sopno i_; \
+				for (i_ = 0; i_ < m->g->nstates; i_++) { \
+					(d)[i_] |= (s)[i_]; \
+				} }
 #define	EQ(a, b)	(memcmp(a, b, m->g->nstates) == 0)
 #define	STATEVARS	long vn; char *space
 #define	STATESETUP(m, nv)	{ (m)->space = malloc((nv)*(m)->g->nstates); \
