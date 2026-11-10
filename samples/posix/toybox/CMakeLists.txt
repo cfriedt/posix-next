@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 cmake_minimum_required(VERSION 3.20.0)
+
+# the services toybox runs on, shared with samples/subsys/kcl/toybox
+list(APPEND EXTRA_CONF_FILE ${CMAKE_CURRENT_LIST_DIR}/common.conf)
+
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(posix_toybox)
 
