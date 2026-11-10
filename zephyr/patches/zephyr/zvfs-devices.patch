@@ -1,0 +1,560 @@
+diff --git a/doc/services/zvfs/index.rst b/doc/services/zvfs/index.rst
+index 22a16b1d527..07651838442 100644
+--- a/doc/services/zvfs/index.rst
++++ b/doc/services/zvfs/index.rst
+@@ -37,6 +37,16 @@ inherited at creation and 022 at boot: ``zvfs_umask()`` sets it, and
+ the mode of every node they create. ZVFS keeps no identity, so it enforces
+ nothing: whether a caller may read, write or run a node is decided above it.
+ 
++With :kconfig:option:`CONFIG_ZVFS_DEVICES`, a character special file reaches a
++device. ``zvfs_mknodat()`` with ``ZVFS_MODE_IFCHR`` creates a node that names a
++device number, ``ZVFS_DEV()`` in Linux's encoding, which the file system keeps
++(:c:func:`fs_mkdev`); opening the node opens the device that number names. ZVFS
++provides null (1, 3), zero (1, 5) and full (1, 7) and, with the console's
++reserved descriptors, tty (5, 0) and console (5, 1); a node whose number no
++device claims fails to open with ``ENXIO``. ``zvfs_mkdevs()`` creates a node for
++each of them in a directory, conventionally :file:`/dev`, readable and writable
++by everyone.
++
+ Memory Mappings
+ ***************
+ 
+diff --git a/include/zephyr/sys/zvfs.h b/include/zephyr/sys/zvfs.h
+index a77a8268f82..8c13cf76fc9 100644
+--- a/include/zephyr/sys/zvfs.h
++++ b/include/zephyr/sys/zvfs.h
+@@ -43,6 +43,8 @@ struct zvfs_stat {
+ 	struct timespec ctime;
+ 	/** Device number: the containing mount's index plus one, 0 elsewhere. */
+ 	uint32_t dev;
++	/** Device number a character special file names (ZVFS_DEV()), 0 for other files. */
++	uint32_t rdev;
+ 	/** Owner, 0 when the backend records none. */
+ 	uint32_t uid;
+ 	/** Group, 0 when the backend records none. */
+diff --git a/include/zephyr/sys/zvfs_fs.h b/include/zephyr/sys/zvfs_fs.h
+index 4ee65483659..994ed9ff6cf 100644
+--- a/include/zephyr/sys/zvfs_fs.h
++++ b/include/zephyr/sys/zvfs_fs.h
+@@ -307,14 +307,14 @@ __syscall ssize_t zvfs_readlinkat(int dirfd, const char *path, char *buf, size_t
+  *
+  * The type bits of @p mode choose the node: ZVFS_MODE_IFIFO names a pipe,
+  * which opening the node connects to, waiting for the other end unless
+- * ZVFS_O_NONBLOCK; ZVFS_MODE_IFREG, or no type at all, is an empty regular
+- * file. No device special files exist to create. The permission bits are
+- * kept for nothing by the file systems.
++ * ZVFS_O_NONBLOCK; ZVFS_MODE_IFCHR names the character device @p dev, which
++ * opening the node opens (CONFIG_ZVFS_DEVICES); ZVFS_MODE_IFREG, or no type
++ * at all, is an empty regular file.
+  *
+  * @param dirfd Directory a relative @p path resolves against, or ZVFS_AT_FDCWD.
+  * @param path Path of the node to create.
+  * @param mode Type and permission bits of the node.
+- * @param dev Device number; ignored, since no device nodes exist.
++ * @param dev Device number of a ZVFS_MODE_IFCHR node (ZVFS_DEV()), ignored otherwise.
+  *
+  * @return 0 on success, -1 with errno set on error.
+  */
+@@ -592,6 +592,31 @@ static inline int zvfs_mknod(const char *path, uint32_t mode, unsigned long dev)
+ 	return zvfs_mknodat(ZVFS_AT_FDCWD, path, mode, dev);
+ }
+ 
++/**
++ * @brief A device number from its major and minor numbers
++ *
++ * Linux's 32-bit encoding, which its ext2 images and the C libraries' makedev()
++ * share: the numbers of the character devices zvfs provides are Linux's.
++ */
++#define ZVFS_DEV(major, minor)                                                                    \
++	((uint32_t)(((minor) & 0xffU) | (((major) & 0xfffU) << 8) | (((minor) & 0xfff00U) << 12)))
++
++/**
++ * @brief Create a node for each character device zvfs provides
++ *
++ * In @p dir, which must exist: null (1, 3), zero (1, 5), full (1, 7) and, with
++ * the console's reserved descriptors, tty (5, 0) and console (5, 1), each
++ * readable and writable by everyone. A node that exists is left as it is. An
++ * open of such a node, wherever it is, reaches the device.
++ *
++ * @kconfig_dep{CONFIG_ZVFS_DEVICES}
++ *
++ * @param dir Directory to create the nodes in, conventionally "/dev".
++ *
++ * @return 0 on success, -1 with errno set on error.
++ */
++int zvfs_mkdevs(const char *dir);
++
+ /** @brief zvfs_accessat() with ZVFS_AT_FDCWD and no flags: the real IDs are checked. */
+ static inline int zvfs_access(const char *path, int amode)
+ {
+diff --git a/lib/os/zvfs/CMakeLists.txt b/lib/os/zvfs/CMakeLists.txt
+index a141c5d6150..d4671f941c2 100644
+--- a/lib/os/zvfs/CMakeLists.txt
++++ b/lib/os/zvfs/CMakeLists.txt
+@@ -25,6 +25,7 @@ zephyr_library_sources_ifdef(CONFIG_ZVFS_FS
+   zvfs_path.c
+   zvfs_record_lock.c
+ )
++zephyr_library_sources_ifdef(CONFIG_ZVFS_DEVICES zvfs_devices.c)
+ zephyr_library_sources_ifdef(CONFIG_ZVFS_EVENTFD zvfs_eventfd.c)
+ zephyr_library_sources_ifdef(CONFIG_ZVFS_MMAP zvfs_mmap.c)
+ zephyr_library_sources_ifdef(CONFIG_ZVFS_SHM zvfs_shm.c)
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+index 8b343a5f0a5..20701b636c8 100644
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -308,6 +308,17 @@ config ZVFS_OPEN_ADD_SIZE_EVENTFD
+ 
+ endif # ZVFS_EVENTFD
+ 
++config ZVFS_DEVICES
++	bool "ZVFS character devices"
++	depends on ZVFS_FS && FILE_SYSTEM_DEVICES
++	default y
++	help
++	  Enable opening character special files: a node the file system
++	  stores (see fs_mkdev()) names a device by its number, and open()
++	  reaches the device's driver. zvfs provides null (1, 3), zero (1, 5)
++	  and full (1, 7) and, with the console's reserved descriptors, tty
++	  (5, 0) and console (5, 1); zvfs_mkdevs() creates their nodes.
++
+ config ZVFS_PIPE
+ 	bool "ZVFS pipe support"
+ 	imply ZVFS_POLL
+diff --git a/lib/os/zvfs/zvfs_devices.c b/lib/os/zvfs/zvfs_devices.c
+new file mode 100644
+index 00000000000..a61e31e6e96
+--- /dev/null
++++ b/lib/os/zvfs/zvfs_devices.c
+@@ -0,0 +1,178 @@
++/*
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/sys/fdtable.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/sys/zvfs.h>
++#include <zephyr/sys/zvfs_fs.h>
++
++#include "zvfs_fs_priv.h"
++
++#define ZVFS_DEVICE_MODE                                                                          \
++	(ZVFS_MODE_IFCHR | ZVFS_S_IRUSR | ZVFS_S_IWUSR | ZVFS_S_IRGRP | ZVFS_S_IWGRP |            \
++	 ZVFS_S_IROTH | ZVFS_S_IWOTH)
++
++/* a character device: what an open of a node with its number reaches */
++struct zvfs_device {
++	const char *name;
++	uint32_t dev;
++	/* the operations of a description of the device, or NULL where open() makes one */
++	const struct fd_op_vtable *vtable;
++	int (*open)(int flags);
++};
++
++static ssize_t null_read(void *obj, void *buf, size_t sz)
++{
++	ARG_UNUSED(obj);
++	ARG_UNUSED(buf);
++	ARG_UNUSED(sz);
++
++	return 0;
++}
++
++static ssize_t zero_read(void *obj, void *buf, size_t sz)
++{
++	ARG_UNUSED(obj);
++
++	memset(buf, 0, sz);
++
++	return (ssize_t)sz;
++}
++
++static ssize_t sink_write(void *obj, const void *buf, size_t sz)
++{
++	ARG_UNUSED(obj);
++	ARG_UNUSED(buf);
++
++	return (ssize_t)sz;
++}
++
++static ssize_t full_write(void *obj, const void *buf, size_t sz)
++{
++	ARG_UNUSED(obj);
++	ARG_UNUSED(buf);
++	ARG_UNUSED(sz);
++
++	errno = ENOSPC;
++
++	return -1;
++}
++
++static int device_close(void *obj)
++{
++	ARG_UNUSED(obj);
++
++	return 0;
++}
++
++static int device_ioctl(void *obj, unsigned int request, va_list args)
++{
++	const struct zvfs_device *d = obj;
++
++	switch (request) {
++	case ZFD_IOCTL_STAT: {
++		struct zvfs_stat *st = va_arg(args, struct zvfs_stat *);
++
++		*st = (struct zvfs_stat){0};
++		st->mode = ZVFS_DEVICE_MODE;
++		st->nlink = 1;
++		st->rdev = d->dev;
++		return 0;
++	}
++	case ZFD_IOCTL_LSEEK:
++		/* every position is the same */
++		return 0;
++	case ZVFS_F_GETFL:
++		return ZVFS_O_RDWR;
++	case ZVFS_F_SETFL:
++		return 0;
++	default:
++		errno = ENOTTY;
++		return -1;
++	}
++}
++
++static const struct fd_op_vtable null_vtable = {
++	.read = null_read,
++	.write = sink_write,
++	.close = device_close,
++	.ioctl = device_ioctl,
++};
++
++static const struct fd_op_vtable zero_vtable = {
++	.read = zero_read,
++	.write = sink_write,
++	.close = device_close,
++	.ioctl = device_ioctl,
++};
++
++static const struct fd_op_vtable full_vtable = {
++	.read = zero_read,
++	.write = full_write,
++	.close = device_close,
++	.ioctl = device_ioctl,
++};
++
++/* Linux's numbers, so that nodes an ext2 image carries name the same devices */
++static const struct zvfs_device devices[] = {
++	{"null", ZVFS_DEV(1, 3), &null_vtable, NULL},
++	{"zero", ZVFS_DEV(1, 5), &zero_vtable, NULL},
++	{"full", ZVFS_DEV(1, 7), &full_vtable, NULL},
++#ifdef CONFIG_ZVFS_RESERVE_STDIO_FDS
++	{"tty", ZVFS_DEV(5, 0), NULL, zvfs_console_open},
++	{"console", ZVFS_DEV(5, 1), NULL, zvfs_console_open},
++#endif
++};
++
++int zvfs_device_open(uint32_t dev, int flags)
++{
++	ARRAY_FOR_EACH_PTR(devices, d) {
++		int fd;
++
++		if (d->dev != dev) {
++			continue;
++		}
++		if (d->open != NULL) {
++			return d->open(flags);
++		}
++		fd = zvfs_reserve_fd();
++		if (fd >= 0) {
++			zvfs_finalize_typed_fd(fd, (void *)d, d->vtable, ZVFS_MODE_IFCHR);
++		}
++		return fd;
++	}
++
++	/* a node with no device behind it */
++	errno = ENXIO;
++
++	return -1;
++}
++
++int zvfs_mkdevs(const char *dir)
++{
++	char path[CONFIG_ZVFS_PATH_MAX];
++
++	ARRAY_FOR_EACH_PTR(devices, d) {
++		if (snprintf(path, sizeof(path), "%s/%s", dir, d->name) >= (int)sizeof(path)) {
++			errno = ENAMETOOLONG;
++			return -1;
++		}
++		if (zvfs_mknod(path, ZVFS_DEVICE_MODE, d->dev) == 0) {
++			/* everyone reads and writes a device, whatever the creation mask */
++			(void)zvfs_chmod(path, ZVFS_DEVICE_MODE & ~ZVFS_MODE_IFMT);
++		} else if (errno != EEXIST) {
++			return -1;
++		}
++	}
++
++	return 0;
++}
+diff --git a/lib/os/zvfs/zvfs_fdtable.c b/lib/os/zvfs/zvfs_fdtable.c
+index 29246adf752..89a31cccbc2 100644
+--- a/lib/os/zvfs/zvfs_fdtable.c
++++ b/lib/os/zvfs/zvfs_fdtable.c
+@@ -40,6 +40,8 @@
+ #include <zephyr/sys/process.h>
+ 
+ #include <kernel_internal.h>
++
++#include "zvfs_fs_priv.h"
+ #endif
+ #ifdef CONFIG_ZVFS_RESERVE_STDIO_FDS
+ static const struct fd_op_vtable stdinout_fd_op_vtable;
+@@ -1328,6 +1330,22 @@ static const struct fd_op_vtable stdinout_fd_op_vtable = {
+ 
+ #endif /* defined(CONFIG_POSIX_DEVICE_IO) || defined(CONFIG_ZVFS_RESERVE_STDIO_FDS) */
+ 
++#if defined(CONFIG_ZVFS_DEVICES) && defined(CONFIG_ZVFS_RESERVE_STDIO_FDS)
++int zvfs_console_open(int flags)
++{
++	int fd = zvfs_reserve_fd();
++
++	ARG_UNUSED(flags);
++
++	if (fd >= 0) {
++		/* a description of its own over the console, as descriptors 0 to 2 have */
++		zvfs_finalize_typed_fd(fd, NULL, &stdinout_fd_op_vtable, ZVFS_MODE_IFCHR);
++	}
++
++	return fd;
++}
++#endif /* CONFIG_ZVFS_DEVICES && CONFIG_ZVFS_RESERVE_STDIO_FDS */
++
+ #if defined(CONFIG_USERSPACE) && defined(CONFIG_ZVFS_RESERVE_STDIO_FDS)
+ static int stdinout_access_init(void)
+ {
+diff --git a/lib/os/zvfs/zvfs_fs.c b/lib/os/zvfs/zvfs_fs.c
+index e2fdc97fa8e..348fccebf10 100644
+--- a/lib/os/zvfs/zvfs_fs.c
++++ b/lib/os/zvfs/zvfs_fs.c
+@@ -123,6 +123,13 @@ int z_impl_zvfs_openat(int dirfd, const char *name, int flags, int mode)
+ 				return -1;
+ 			}
+ 			return zvfs_fifo_open(name, flags);
++		} else if (IS_ENABLED(CONFIG_ZVFS_DEVICES) && type == FS_DIR_ENTRY_CHR) {
++			/* the node names a device: the open reaches its driver */
++			if ((flags & ZVFS_O_CREAT) != 0 && (flags & ZVFS_O_EXCL) != 0) {
++				errno = EEXIST;
++				return -1;
++			}
++			return zvfs_device_open(zvfs_fs_entry_rdev(&entry), flags);
+ 		}
+ 	}
+ 
+diff --git a/lib/os/zvfs/zvfs_fs_priv.h b/lib/os/zvfs/zvfs_fs_priv.h
+index ed2e6d31001..f601d3c8625 100644
+--- a/lib/os/zvfs/zvfs_fs_priv.h
++++ b/lib/os/zvfs/zvfs_fs_priv.h
+@@ -59,6 +59,24 @@ int zvfs_resolve_at(int dirfd, const char *in, char *out, size_t outsz);
+ 
+ /* open the pipe a FIFO node names; the node itself has been found at @p path */
+ int zvfs_fifo_open(const char *path, int flags);
++
++/* a descriptor of the character device numbered dev (ENXIO for a number without one) */
++int zvfs_device_open(uint32_t dev, int flags);
++
++/* a descriptor of the console, as an open of its node makes */
++int zvfs_console_open(int flags);
++
++/* the device number a file system entry names */
++static inline uint32_t zvfs_fs_entry_rdev(const struct fs_dirent *entry)
++{
++#ifdef CONFIG_FILE_SYSTEM_DEVICES
++	return entry->rdev;
++#else
++	ARG_UNUSED(entry);
++
++	return 0;
++#endif
++}
+ #ifdef CONFIG_USERSPACE
+ int zvfs_dirfd_syscall_verify(int dirfd);
+ #endif /* CONFIG_USERSPACE */
+diff --git a/lib/os/zvfs/zvfs_path.c b/lib/os/zvfs/zvfs_path.c
+index 0a8a4a78243..67be5fc3245 100644
+--- a/lib/os/zvfs/zvfs_path.c
++++ b/lib/os/zvfs/zvfs_path.c
+@@ -76,6 +76,10 @@ uint32_t zvfs_synth_mode(enum fs_dir_entry_type type, bool rdonly)
+ 		mode = ZVFS_MODE_IFIFO | ZVFS_S_IRUSR | ZVFS_S_IWUSR | ZVFS_S_IRGRP |
+ 		       ZVFS_S_IWGRP | ZVFS_S_IROTH | ZVFS_S_IWOTH;
+ 		break;
++	case FS_DIR_ENTRY_CHR:
++		mode = ZVFS_MODE_IFCHR | ZVFS_S_IRUSR | ZVFS_S_IWUSR | ZVFS_S_IRGRP |
++		       ZVFS_S_IWGRP | ZVFS_S_IROTH | ZVFS_S_IWOTH;
++		break;
+ 	case FS_DIR_ENTRY_SYMLINK:
+ 		/* symbolic links conventionally report all permissions */
+ 		mode = ZVFS_MODE_IFLNK | ZVFS_S_IRUSR | ZVFS_S_IWUSR | ZVFS_S_IXUSR |
+@@ -278,6 +282,9 @@ int z_impl_zvfs_statat(int dirfd, const char *path, struct zvfs_stat *buf, int f
+ 	buf->size = entry.size;
+ 	buf->mode = zvfs_synth_mode(entry.type, zvfs_mount_rdonly(r));
+ 	buf->nlink = 1;
++#ifdef CONFIG_FILE_SYSTEM_DEVICES
++	buf->rdev = entry.rdev;
++#endif
+ #ifdef CONFIG_FS_DIRENT_EXT
+ 	buf->atime = entry.atime;
+ 	buf->mtime = entry.mtime;
+@@ -486,8 +493,6 @@ int z_impl_zvfs_mknodat(int dirfd, const char *path, uint32_t mode, unsigned lon
+ 	char r[CONFIG_ZVFS_PATH_MAX];
+ 	int rrc = zvfs_resolve_at(dirfd, path, r, sizeof(r));
+ 
+-	ARG_UNUSED(dev);
+-
+ 	if (rrc < 0) {
+ 		errno = -rrc;
+ 		return -1;
+@@ -500,6 +505,13 @@ int z_impl_zvfs_mknodat(int dirfd, const char *path, uint32_t mode, unsigned lon
+ 			zvfs_fs_create_mode(r, mode);
+ 		}
+ 		return zvfs_err(rrc);
++	case ZVFS_MODE_IFCHR:
++		/* the node names the device: opening it reaches the driver of that number */
++		rrc = fs_mkdev(r, (uint32_t)dev);
++		if (rrc == 0) {
++			zvfs_fs_create_mode(r, mode);
++		}
++		return zvfs_err(rrc);
+ 	case 0:
+ 	case ZVFS_MODE_IFREG:
+ 		fd = zvfs_open(r, ZVFS_O_WRONLY | ZVFS_O_CREAT | ZVFS_O_EXCL,
+@@ -509,7 +521,7 @@ int z_impl_zvfs_mknodat(int dirfd, const char *path, uint32_t mode, unsigned lon
+ 		}
+ 		return zvfs_close(fd);
+ 	default:
+-		/* no device special files exist to create */
++		/* no block special files or sockets exist to create */
+ 		errno = EINVAL;
+ 		return -1;
+ 	}
+diff --git a/tests/lib/zvfs_fs/prj.conf b/tests/lib/zvfs_fs/prj.conf
+index 65665421ded..72cfa9c7205 100644
+--- a/tests/lib/zvfs_fs/prj.conf
++++ b/tests/lib/zvfs_fs/prj.conf
+@@ -6,6 +6,7 @@ CONFIG_FILE_SYSTEM_TMPFS=y
+ CONFIG_FS_DIRENT_EXT=y
+ CONFIG_FILE_SYSTEM_ATTRIBUTES=y
+ CONFIG_FILE_SYSTEM_SYMLINKS=y
++CONFIG_FILE_SYSTEM_DEVICES=y
+ CONFIG_HEAP_MEM_POOL_SIZE=16384
+ CONFIG_ZVFS=y
+ CONFIG_ZVFS_DIR_MAX=2
+diff --git a/tests/lib/zvfs_fs/src/main.c b/tests/lib/zvfs_fs/src/main.c
+index e3f9cba251f..cba48222c9a 100644
+--- a/tests/lib/zvfs_fs/src/main.c
++++ b/tests/lib/zvfs_fs/src/main.c
+@@ -33,6 +33,7 @@
+ #define ADIR      AMNT "/ad"
+ #define ALINK     AMNT "/al"
+ #define AFIFO     AMNT "/ap"
++#define ADEV      AMNT "/dev"
+ 
+ #ifdef CONFIG_USERSPACE
+ extern struct k_mem_partition zvfs_dir_partition;
+@@ -72,6 +73,13 @@ static void tree_reset(void)
+ 	(void)zvfs_unlink(AFIFO);
+ 	(void)zvfs_unlink(AFILE);
+ 	(void)zvfs_rmdir(ADIR);
++	(void)zvfs_unlink(ADEV "/null");
++	(void)zvfs_unlink(ADEV "/zero");
++	(void)zvfs_unlink(ADEV "/full");
++	(void)zvfs_unlink(ADEV "/tty");
++	(void)zvfs_unlink(ADEV "/console");
++	(void)zvfs_unlink(ADEV "/none");
++	(void)zvfs_rmdir(ADEV);
+ 	(void)zvfs_umask(022);
+ }
+ 
+@@ -883,6 +891,74 @@ static void utimeat_nofollow(void)
+ 	zassert_equal(errno, EINVAL);
+ }
+ 
++/* a character special file names a device by number, and opening it reaches the driver */
++static void mknodat_device(void)
++{
++	char buf[8];
++	struct zvfs_stat st;
++	int fd;
++
++	zassert_ok(zvfs_mkdirat(ZVFS_AT_FDCWD, ADEV, 0755));
++	zassert_ok(zvfs_mkdevs(ADEV));
++	/* the nodes that exist are left as they are */
++	zassert_ok(zvfs_mkdevs(ADEV));
++	zassert_ok(zvfs_stat(ADEV "/null", &st));
++	zassert_equal(st.mode & ZVFS_MODE_IFMT, ZVFS_MODE_IFCHR, "0%o", st.mode);
++	zassert_equal(st.rdev, ZVFS_DEV(1, 3), "0x%x", st.rdev);
++	/* everyone reads and writes it, whatever the creation mask */
++	zassert_equal(attr_mode(ADEV "/null"), ZVFS_MODE_IFCHR | 0666, "0%o", attr_mode(ADEV "/null"));
++
++	/* null: nothing to read, and every write is taken */
++	fd = zvfs_openat(ZVFS_AT_FDCWD, ADEV "/null", ZVFS_O_RDWR, 0);
++	zassert_true(fd >= 0, "errno %d", errno);
++	zassert_equal(zvfs_read(fd, buf, sizeof(buf)), 0);
++	zassert_equal(zvfs_write(fd, "abc", 3), 3);
++	zassert_ok(zvfs_fstat(fd, &st));
++	zassert_equal(st.mode & ZVFS_MODE_IFMT, ZVFS_MODE_IFCHR, "0%o", st.mode);
++	zassert_equal(st.rdev, ZVFS_DEV(1, 3), "0x%x", st.rdev);
++	zassert_ok(zvfs_close(fd));
++
++	/* zero: zeros to read */
++	fd = zvfs_openat(ZVFS_AT_FDCWD, ADEV "/zero", ZVFS_O_RDONLY, 0);
++	zassert_true(fd >= 0, "errno %d", errno);
++	memset(buf, 0x55, sizeof(buf));
++	zassert_equal(zvfs_read(fd, buf, sizeof(buf)), sizeof(buf));
++	for (size_t i = 0; i < sizeof(buf); i++) {
++		zassert_equal(buf[i], 0);
++	}
++	zassert_ok(zvfs_close(fd));
++
++	/* full: no room for a write */
++	fd = zvfs_openat(ZVFS_AT_FDCWD, ADEV "/full", ZVFS_O_WRONLY, 0);
++	zassert_true(fd >= 0, "errno %d", errno);
++	errno = 0;
++	zassert_equal(zvfs_write(fd, "abc", 3), -1);
++	zassert_equal(errno, ENOSPC);
++	zassert_ok(zvfs_close(fd));
++
++	/* a node whose number no driver has */
++	zassert_ok(zvfs_mknodat(ZVFS_AT_FDCWD, ADEV "/none", ZVFS_MODE_IFCHR | 0666,
++				ZVFS_DEV(240, 0)));
++	errno = 0;
++	zassert_equal(zvfs_openat(ZVFS_AT_FDCWD, ADEV "/none", ZVFS_O_RDONLY, 0), -1);
++	zassert_equal(errno, ENXIO);
++
++#ifdef CONFIG_ZVFS_RESERVE_STDIO_FDS
++	/* the console's node reaches the console: a write goes where one to stdout does */
++	fd = zvfs_openat(ZVFS_AT_FDCWD, ADEV "/console", ZVFS_O_WRONLY, 0);
++	zassert_true(fd >= 0, "errno %d", errno);
++	zassert_equal(zvfs_write(fd, "\n", 1), zvfs_write(1, "\n", 1));
++	zassert_ok(zvfs_close(fd));
++#endif
++}
++
++ZTEST_USER(zvfs_fs, test_zvfs_mknodat)
++{
++	if (IS_ENABLED(CONFIG_ZVFS_DEVICES)) {
++		mknodat_device();
++	}
++}
++
+ ZTEST_USER(zvfs_fs, test_zvfs_umask)
+ {
+ 	/* the boot mask, and the mask is only permission bits */
