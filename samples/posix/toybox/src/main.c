@@ -18,6 +18,7 @@
 #include <zephyr/sys/zvfs_fs.h>
 
 #define TOYBOX_PATH "/bin/toybox"
+#define FAULT_PATH "/bin/fault"
 
 static struct fs_mount_t root_mnt = {
 	.type = FS_EXT2,
@@ -27,6 +28,11 @@ static struct fs_mount_t root_mnt = {
 
 static const uint8_t toybox_image[] __aligned(8) = {
 #include "toybox.inc"
+};
+
+/* a command of our own: a process that takes a CPU fault */
+static const uint8_t fault_image[] __aligned(8) = {
+#include "fault_ext.inc"
 };
 
 /* the commands the image provides: each is a /bin symlink to the binary */
@@ -158,7 +164,8 @@ int main(void)
 	    write_file("/etc/hostname", hostname, strlen(hostname)) < 0 ||
 	    write_file("/etc/hosts", hosts, strlen(hosts)) < 0 ||
 	    write_file("/etc/resolv.conf", resolv_conf, strlen(resolv_conf)) < 0 ||
-	    write_file(TOYBOX_PATH, toybox_image, sizeof(toybox_image)) < 0) {
+	    write_file(TOYBOX_PATH, toybox_image, sizeof(toybox_image)) < 0 ||
+	    write_file(FAULT_PATH, fault_image, sizeof(fault_image)) < 0) {
 		return -1;
 	}
 	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_PROC_CONFIG)) {
@@ -169,8 +176,8 @@ int main(void)
 		}
 	}
 	/* a file created by the file system API has no execute permission */
-	if (chmod(TOYBOX_PATH, 0755) != 0) {
-		printf("chmod %s failed: %d\n", TOYBOX_PATH, errno);
+	if (chmod(TOYBOX_PATH, 0755) != 0 || chmod(FAULT_PATH, 0755) != 0) {
+		printf("chmod failed: %d\n", errno);
 		return -1;
 	}
 
@@ -242,6 +249,14 @@ int main(void)
 	RUN("sh", "-c",
 	    "i=0; while [ $i -lt 20 ]; do x=$(echo $i); [ \"$x\" = \"$i\" ] || break; "
 	    "i=$((i+1)); done; echo cmdsub loop $i");
+#endif
+#ifdef CONFIG_USERSPACE
+	/* a user-mode process that faults is killed by the signal; the shell
+	 * that ran it reports the death and goes on. In kernel mode the fault
+	 * is the kernel's.
+	 */
+	run(FAULT_PATH, (char *const[]){"fault", NULL});
+	RUN("sh", "-c", "fault; echo fault exited with $?");
 #endif
 #ifdef CONFIG_NET_CONFIG_SETTINGS
 	/* a real interface is configured: reach past the loopback */
