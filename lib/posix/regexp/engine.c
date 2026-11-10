@@ -761,6 +761,7 @@ fast(
 	int flagch;
 	int i;
 	char *coldp;		/* last p after which no match was underway */
+	int cold = 1;		/* no match underway into p */
 
 	CLEAR(st);
 	SET1(st, startst);
@@ -772,7 +773,7 @@ fast(
 		/* next character */
 		lastc = c;
 		c = (p == m->endp) ? OUT : *p;
-		if (EQ(st, fresh))
+		if (cold)
 			coldp = p;
 
 		/* is there an EOL and/or BOL between lastc and c? */
@@ -814,9 +815,11 @@ fast(
 
 		/* no, we must deal with this character */
 		ASSIGN(tmp, st);
-		ASSIGN(st, fresh);
+		CLEAR(st);
 		assert(c != OUT);
 		st = step(m->g, startst, stopst, tmp, c, st);
+		cold = EQ(st, m->empty);
+		UNION(st, fresh);
 		SP("aft", st, c);
 		assert(EQ(step(m->g, startst, stopst, st, NOTHING, st), st));
 		p++;
