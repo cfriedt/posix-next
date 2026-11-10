@@ -25,7 +25,8 @@ qemu targets), ``CONFIG_SAMPLE_TOYBOX_FORK`` is on by default and toysh :c:func:
 command runs in a forked child without loading the image again, subshells, command substitution
 and ``timeout`` work, and a command that misbehaves dies alone. The ``spawn`` scenario builds the
 sample without it, as a platform without :c:func:`fork` would. ``/bin/fault``, a small image built
-beside toybox, stores through a null pointer; the shell reports the signal and goes on:
+beside toybox, stores through a null pointer; the shell reports the signal and goes on. The shell
+leads the console's foreground process group, so Ctrl-C interrupts the command it runs:
 
 .. code-block:: console
 
