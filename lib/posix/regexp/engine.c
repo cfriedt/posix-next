@@ -551,6 +551,7 @@ backref(
 	int hard;
 	sop s;
 	regoff_t offsave;
+	char *possave;
 	cset *cs;
 
 	AT("back", start, stop, startst, stopst);
@@ -664,15 +665,20 @@ backref(
 	case OPLUS_:
 		assert(m->lastpos != NULL);
 		assert(lev+1 <= m->g->nplus);
+		possave = m->lastpos[lev+1];
 		m->lastpos[lev+1] = sp;
-		return(backref(m, sp, stop, ss+1, stopst, lev+1));
+		dp = backref(m, sp, stop, ss+1, stopst, lev+1);
+		m->lastpos[lev+1] = possave;
+		return dp;
 		break;
 	case O_PLUS:
 		if (sp == m->lastpos[lev])	/* last pass matched null */
 			return(backref(m, sp, stop, ss+1, stopst, lev-1));
 		/* try another pass */
+		possave = m->lastpos[lev];
 		m->lastpos[lev] = sp;
 		dp = backref(m, sp, stop, ss-OPND(s)+1, stopst, lev);
+		m->lastpos[lev] = possave;
 		if (dp == NULL)
 			return(backref(m, sp, stop, ss+1, stopst, lev-1));
 		else
