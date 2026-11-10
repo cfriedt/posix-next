@@ -39,9 +39,10 @@ leads the console's foreground process group, so Ctrl-C interrupts the command i
 The image is on qemu's user-mode network, which needs no setup on the host: the virtual
 gateway reaches the host's network and its DNS forwarders ask the host's resolver, so
 ``ping``, ``wget`` and ``nc`` work by name from the shell wherever the host can resolve and
-reach the name. The in-browser bundle runs the same image on a QEMU without a network
-backend, so there the network is up but reaches nothing: names do not resolve and pings past
-loopback time out.
+reach the name. The services the image runs on, this network included, are in
+``common.conf``, which the Linux toybox sample (``samples/subsys/kcl/toybox``) builds on too.
+The in-browser bundle runs the same image on a QEMU without a network backend, so there the
+network is up but reaches nothing: names do not resolve and pings past loopback time out.
 
 Building and Running
 ********************
