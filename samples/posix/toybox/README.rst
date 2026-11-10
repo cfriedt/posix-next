@@ -39,7 +39,9 @@ leads the console's foreground process group, so Ctrl-C interrupts the command i
 The image is on qemu's user-mode network, which needs no setup on the host: the virtual
 gateway reaches the host's network and its DNS forwarders ask the host's resolver, so
 ``ping``, ``wget`` and ``nc`` work by name from the shell wherever the host can resolve and
-reach the name.
+reach the name. The in-browser bundle runs the same image on a QEMU without a network
+backend, so there the network is up but reaches nothing: names do not resolve and pings past
+loopback time out.
 
 Building and Running
 ********************
@@ -49,5 +51,17 @@ Building and Running
    :board: qemu_riscv64
    :goals: run
    :compact:
+
+Try it in your browser
+**********************
+
+.. web-demo::
+   :button: Run toybox on Zephyr in your browser
+
+   The ``qemu_riscv64`` build of this sample with :kconfig:option:`CONFIG_SAMPLE_TOYBOX_TOUR`
+   disabled, so that it boots straight into the shell, running under `QEMU compiled to
+   WebAssembly <https://github.com/ktock/qemu-wasm>`_. Everything runs in your browser; the
+   download is about 6 MB. ``scripts/web-demo`` in the posix-next repository builds the bundle
+   from this sample's build directory.
 
 .. _toybox: https://landley.net/toybox/
