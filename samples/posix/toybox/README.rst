@@ -15,6 +15,21 @@ standard POSIX process API: :c:func:`posix_spawn` and :c:func:`waitpid`. Toybox 
 the name it was invoked by, so each command is available under its own name. Every command
 runs as a user-mode process in a memory domain of its own, with C library state of its own.
 
+Where the architecture duplicates address spaces (``CONFIG_ARCH_HAS_PROCESS_VM``: the 64-bit
+qemu targets), ``CONFIG_SAMPLE_TOYBOX_FORK`` is on by default and toysh :c:func:`fork`\ s: every
+command runs in a forked child without loading the image again, subshells, command substitution
+and ``timeout`` work, and a command that misbehaves dies alone. The ``spawn`` scenario builds the
+sample without it, as a platform without :c:func:`fork` would. ``/bin/fault``, a small image built
+beside toybox, stores through a null pointer; the shell reports the signal and goes on:
+
+.. code-block:: console
+
+   $ fault; echo $?
+   fault: storing through a null pointer
+   139
+   $ timeout -s SEGV 1 sleep 10; echo $?
+   124
+
 Networking is loopback-only by default. The ``gateway`` scenario (``qemu_cortex_a53``) puts the
 image on qemu's user-mode network instead: it pings the virtual gateway over IPv4 and IPv6 and
 resolves a name through Zephyr's DNS resolver, configured with Google's public servers, so
