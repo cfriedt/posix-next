@@ -1,0 +1,287 @@
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 4d27719e1da..aafccf517eb 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -253,4 +253,8 @@ config ARCH_HAS_SIGNAL_FAULT
+ 	bool
+ 	default y if USERSPACE && ARMV7_M_ARMV8_M_MAINLINE && !USE_SWITCH
+ 
++config ARCH_HAS_SIGNAL_ALTSTACK
++	bool
++	default y if USERSPACE && ARMV7_M_ARMV8_M_MAINLINE && !USE_SWITCH
++
+ endmenu
+diff --git a/arch/arm/core/cortex_m/fault.c b/arch/arm/core/cortex_m/fault.c
+index 74e3ecb3fbb..253cc1edcc1 100644
+--- a/arch/arm/core/cortex_m/fault.c
++++ b/arch/arm/core/cortex_m/fault.c
+@@ -1087,10 +1087,91 @@ static bool user_fault_is_bkpt(const struct arch_esf *esf)
+ 	return (*(const uint16_t *)pc & 0xFF00U) == 0xBE00U;
+ }
+ 
++#ifdef CONFIG_SIGNAL_ALTSTACK
++/*
++ * A stacking error (or, on ARMv8-M, a stack-limit violation) leaves no exception frame to
++ * resume, and the z_sig_fault_entry() stub cannot run on that stack either: its system call
++ * would stack a frame there too. When the thread's SIGSEGV handler runs on its alternate stack,
++ * give the stub a frame at the top of that stack instead, which is where the handler would start
++ * on an architecture that does not stack in user memory. The interrupted context is lost, as the
++ * frame that held it was never written: the handler can leave by a non-local jump, and its
++ * return ends the process. Without such a handler, the fatal-error path remains.
++ */
++static bool user_fault_signal_altstack(uint32_t cfsr, uint32_t hfsr, uint32_t exc_return)
++{
++	uint32_t stacking = SCB_CFSR_MSTKERR_Msk | SCB_CFSR_STKERR_Msk;
++	struct __basic_sf *frame;
++	void *addr = NULL;
++	uintptr_t top;
++
++#if defined(CONFIG_ARMV8_M_MAINLINE)
++	stacking |= SCB_CFSR_STKOF_Msk;
++#endif /* CONFIG_ARMV8_M_MAINLINE */
++
++	/*
++	 * Unstacking errors happen on the way back to a context that exists, and a lazy
++	 * floating-point state error is not about the stack pointer; the stub is entered with a
++	 * standard frame.
++	 */
++	if (((cfsr & stacking) == 0U) ||
++	    ((cfsr & (SCB_CFSR_MUNSTKERR_Msk | SCB_CFSR_UNSTKERR_Msk)) != 0U) ||
++	    ((exc_return & EXC_RETURN_STACK_FRAME_TYPE_Msk) ==
++	     EXC_RETURN_STACK_FRAME_TYPE_EXTENDED)) {
++		return false;
++	}
++#if defined(CONFIG_ARMV7_M_ARMV8_M_FP)
++	if ((cfsr & (SCB_CFSR_MLSPERR_Msk | SCB_CFSR_LSPERR_Msk)) != 0U) {
++		return false;
++	}
++#endif /* CONFIG_ARMV7_M_ARMV8_M_FP */
++
++	top = z_sig_fault_stack(K_SIG_SEGV);
++	if (top == 0U) {
++		return false;
++	}
++
++	/* the frame is written with privileges: only where the thread may write itself */
++	frame = (struct __basic_sf *)(top - sizeof(*frame));
++	if (arch_buffer_validate(frame, sizeof(*frame), 1) != 0) {
++		return false;
++	}
++
++	/* the access that started it, when the fault recorded one */
++	if ((cfsr & SCB_CFSR_MMARVALID_Msk) != 0U) {
++		addr = (void *)SCB->MMFAR;
++	} else if ((cfsr & SCB_CFSR_BFARVALID_Msk) != 0U) {
++		addr = (void *)SCB->BFAR;
++	}
++
++	if (!z_sig_fault(K_SIG_SEGV, K_SEGV_ACCERR, addr)) {
++		return false;
++	}
++
++	/* the status bits are write-one-to-clear */
++	SCB->CFSR = cfsr;
++	SCB->HFSR = hfsr;
++	SCB->DFSR = SCB->DFSR;
++
++	/* resume in Thumb state at the stub, on the alternate stack */
++	*frame = (struct __basic_sf){
++		.pc = (uint32_t)z_sig_fault_entry & ~1U,
++		.xpsr = BIT(24),
++	};
++#if defined(CONFIG_BUILTIN_STACK_GUARD)
++	/* the limit guards the thread's own stack, below which the alternate stack may lie */
++	__set_PSPLIM(0);
++#endif /* CONFIG_BUILTIN_STACK_GUARD */
++	__set_PSP((uint32_t)frame);
++
++	return true;
++}
++#endif /* CONFIG_SIGNAL_ALTSTACK */
++
+ /*
+  * A fault an unprivileged thread takes generates the signal Linux generates for it. The thread
+  * resumes in the z_sig_fault_entry() stub, whose system call runs the handler or ends the
+- * thread. A fault with no valid exception frame (a stacking error) keeps the fatal-error path.
++ * thread. A fault with no valid exception frame (a stacking error) keeps the fatal-error path,
++ * unless the thread's SIGSEGV handler runs on its alternate stack.
+  */
+ static bool user_fault_signal(struct arch_esf *esf, uint32_t exc_return, bool nested_exc)
+ {
+@@ -1110,8 +1191,16 @@ static bool user_fault_signal(struct arch_esf *esf, uint32_t exc_return, bool ne
+ #endif /* CONFIG_ARMV8_M_MAINLINE */
+ 
+ 	if (nested_exc || ((exc_return & EXC_RETURN_SPSEL_Msk) != EXC_RETURN_SPSEL_PROCESS) ||
+-	    ((__get_CONTROL() & CONTROL_nPRIV_Msk) == 0U) || ((cfsr & stack_errors) != 0U)) {
++	    ((__get_CONTROL() & CONTROL_nPRIV_Msk) == 0U)) {
++		return false;
++	}
++
++	if ((cfsr & stack_errors) != 0U) {
++#ifdef CONFIG_SIGNAL_ALTSTACK
++		return user_fault_signal_altstack(cfsr, hfsr, exc_return);
++#else
+ 		return false;
++#endif /* CONFIG_SIGNAL_ALTSTACK */
+ 	}
+ 
+ 	if ((cfsr & SCB_CFSR_DACCVIOL_Msk) != 0U) {
+diff --git a/arch/arm/core/offsets/offsets_aarch32.c b/arch/arm/core/offsets/offsets_aarch32.c
+index d1cf96e538d..bb050fcee96 100644
+--- a/arch/arm/core/offsets/offsets_aarch32.c
++++ b/arch/arm/core/offsets/offsets_aarch32.c
+@@ -68,6 +68,11 @@ GEN_ABSOLUTE_SYM(__thread_sig_user_redispatch_OFFSET,
+ #if defined(CONFIG_SIGNAL)
+ GEN_ABSOLUTE_SYM(__thread_sig_killed_OFFSET, offsetof(struct k_thread, base.sig.killed));
+ #endif
++#if defined(CONFIG_SIGNAL_ALTSTACK)
++GEN_ABSOLUTE_SYM(__thread_sig_altstack_OFFSET, offsetof(struct k_thread, base.sig.altstack));
++GEN_ABSOLUTE_SYM(__k_sig_stack_sp_OFFSET, offsetof(struct k_sig_stack, sp));
++GEN_ABSOLUTE_SYM(__k_sig_stack_size_OFFSET, offsetof(struct k_sig_stack, size));
++#endif
+ 
+ #if defined(CONFIG_CPU_AARCH32_CORTEX_R)
+ GEN_OFFSET_SYM(_thread_arch_t, sp_usr);
+diff --git a/arch/arm/core/signal.c b/arch/arm/core/signal.c
+index 57ba7f7eac8..fa7fd557ad0 100644
+--- a/arch/arm/core/signal.c
++++ b/arch/arm/core/signal.c
+@@ -7,6 +7,7 @@
+ #include <string.h>
+ 
+ #include <zephyr/kernel.h>
++#include <kernel_internal.h>
+ 
+ void arch_sig_pre(struct k_thread *thread, void *arg)
+ {
+@@ -28,6 +29,9 @@ void arch_sig_pre(struct k_thread *thread, void *arg)
+ 	backup->restart = backup->redispatch;
+ 	backup->redispatch = 0;
+ 
++	/* The handler starts on the alternate stack when its action asks for it */
++	psf->sp = z_sig_stack(thread, psf->sp);
++
+ 	/* Overwrite PC (return address) to resume execution in arch_sig_trampoline() */
+ 	psf->pc = (unsigned long)arch_sig_trampoline;
+ }
+diff --git a/arch/arm/core/userspace.S b/arch/arm/core/userspace.S
+index 98f3136eb88..a4fdf3cec1d 100644
+--- a/arch/arm/core/userspace.S
++++ b/arch/arm/core/userspace.S
+@@ -582,11 +582,39 @@ dispatch_syscall:
+     isb
+ #endif
+ 
++#if defined(CONFIG_SIGNAL_ALTSTACK)
++    /*
++     * Set PSPLIM to guard the stack the thread returns to: its user stack, or its alternate
++     * signal stack when the user stack pointer is on that one (a handler arch_sig_pre() started
++     * there, or one still running there). The alternate stack may lie below the user stack,
++     * where the user stack's limit would fault the handler's first push.
++     */
++    push {r1, r2}
++    ldr r3, =_kernel
++    ldr r3, [r3, #_kernel_offset_to_current]
++    ldr r1, [r3, #_thread_offset_to_stack_info_start]    /* stack_info.start */
++    ldr ip, [sp, #8]                                       /* user SP, above r1 and r2 */
++    ldr r2, =__thread_sig_altstack_OFFSET
++    adds r3, r3, r2                                        /* &_current->base.sig.altstack */
++    ldr r2, [r3, #__k_sig_stack_size_OFFSET]
++    cbz r2, .L_psplim_altstack_done                        /* no alternate stack */
++    ldr r3, [r3, #__k_sig_stack_sp_OFFSET]                 /* its lowest address */
++    cmp ip, r3
++    bls .L_psplim_altstack_done                            /* not on it */
++    adds r2, r2, r3
++    cmp ip, r2
++    it ls
++    movls r1, r3                                           /* on it: guard it */
++.L_psplim_altstack_done:
++    msr PSPLIM, r1
++    pop {r1, r2}
++#else
+     /* Set PSPLIM to guard the thread's user stack. */
+     ldr r3, =_kernel
+     ldr r3, [r3, #_kernel_offset_to_current]
+     ldr r3, [r3, #_thread_offset_to_stack_info_start]    /* stack_info.start */
+     msr PSPLIM, r3
++#endif /* CONFIG_SIGNAL_ALTSTACK */
+ #endif
+ 
+ #if defined(CONFIG_ARMV6_M_ARMV8_M_BASELINE)
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+index b2c329cfdaf..614d7a1a634 100644
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -904,6 +904,15 @@ int z_sig_claim(struct k_thread *tid);
+ bool z_sig_fault(int signo, int code, void *addr);
+ /* a pending fault signal becomes the action being handled; 1 when claimed */
+ int z_sig_fault_claim(struct k_thread *tid);
++#ifdef CONFIG_SIGNAL_ALTSTACK
++/*
++ * From the arch fault handler, interrupts locked, for an arch that needs room on the user stack
++ * to reach z_sig_fault_entry() (Cortex-M stacks its exception frame there) when the faulting
++ * stack has none: the top of the current thread's alternate stack when the action of @a signo
++ * runs on it and the thread is not on it already, else 0.
++ */
++uintptr_t z_sig_fault_stack(int signo);
++#endif /* CONFIG_SIGNAL_ALTSTACK */
+ #endif /* CONFIG_SIGNAL_FAULT */
+ #ifdef CONFIG_USERSPACE
+ /* user-mode code a faulting or killed thread resumes in: k_sig_fault(), forever */
+diff --git a/kernel/signal.c b/kernel/signal.c
+index baaad4e5dea..48e404a6824 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -1478,7 +1478,11 @@ uintptr_t z_sig_stack(struct k_thread *tid, uintptr_t sp)
+ 		return sp;
+ 	}
+ 	if ((sp > base) && (sp <= (base + ctx->altstack.size))) {
+-		/* a handler that left by a non-local jump without k_sig_abandon(): still on it */
++		/*
++		 * Already on it: a handler that left by a non-local jump without k_sig_abandon(),
++		 * or a fault whose exception frame the arch had to place there.
++		 */
++		ctx->onstack = true;
+ 		return sp;
+ 	}
+ 	ctx->onstack = true;
+@@ -1787,6 +1791,26 @@ bool z_sig_fault(int signo, int code, void *addr)
+ 	return true;
+ }
+ 
++#ifdef CONFIG_SIGNAL_ALTSTACK
++uintptr_t z_sig_fault_stack(int signo)
++{
++	k_tid_t const tid = _current;
++	struct k_sig_ctx *const ctx = &tid->base.sig;
++	struct k_sig_action act;
++
++	if ((ctx->altstack.size == 0U) || ctx->onstack) {
++		return 0;
++	}
++
++	(void)z_sig_action(signo, NULL, &act, tid);
++	if ((act.flags & K_SIG_SA_ONSTACK) == 0) {
++		return 0;
++	}
++
++	return ROUND_DOWN((uintptr_t)ctx->altstack.sp + ctx->altstack.size, ARCH_STACK_PTR_ALIGN);
++}
++#endif /* CONFIG_SIGNAL_ALTSTACK */
++
+ int z_sig_fault_claim(struct k_thread *tid)
+ {
+ 	struct k_sig_ctx *const ctx = &tid->base.sig;
+diff --git a/tests/kernel/signal/src/main.c b/tests/kernel/signal/src/main.c
+index 0751e8451d7..0f24fa58458 100644
+--- a/tests/kernel/signal/src/main.c
++++ b/tests/kernel/signal/src/main.c
+@@ -1323,6 +1323,8 @@ static void altstack_bad_sp(void)
+ 	__asm__ volatile("mov x9, #16; mov sp, x9; str xzr, [sp]" ::: "x9", "memory");
+ #elif defined(CONFIG_RISCV)
+ 	__asm__ volatile("li sp, 16; sw zero, 0(sp)" ::: "memory");
++#elif defined(CONFIG_ARM)
++	__asm__ volatile("movs r0, #16; mov sp, r0; str r0, [sp]" ::: "r0", "memory");
+ #elif defined(CONFIG_X86_64)
+ 	__asm__ volatile("mov $16, %%rsp; movq $0, (%%rsp)" ::: "memory");
+ #else
