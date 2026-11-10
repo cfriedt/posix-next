@@ -41,6 +41,9 @@ int tcsetpgrp(int fildes, pid_t pgid_id)
 		return -1;
 	}
 
+	if (posix_tty_set_pgrp(fildes, pgid_id) < 0) {
+		return -1;
+	}
 	posix_tty.fg_pgrp = pgid_id;
 
 	return 0;
