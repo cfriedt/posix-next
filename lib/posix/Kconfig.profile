@@ -127,14 +127,15 @@ config POSIX_AEP_CHOICE_PSE54
 	  PSE54 includes POSIX Base Definitions, PSE51, PSE52, and PSE53, plus PSE54 delta:
 	  option groups POSIX_C_LANG_WIDE_CHAR, POSIX_DEVICE_SPECIFIC, POSIX_DEVICE_SPECIFIC_R,
 	  POSIX_FIFO, POSIX_FILE_ATTRIBUTES, POSIX_FILE_SYSTEM_EXT, POSIX_FILE_SYSTEM_GLOB,
-	  POSIX_JOB_CONTROL, POSIX_REGEXP, POSIX_SYMBOLIC_LINKS, POSIX_SYSTEM_DATABASE,
+	  POSIX_JOB_CONTROL, POSIX_REGEXP, POSIX_SHELL_FUNC (where the configured file system
+	  and llext support allow it), POSIX_SYMBOLIC_LINKS, POSIX_SYSTEM_DATABASE,
 	  POSIX_SYSTEM_DATABASE_R, POSIX_USER_GROUPS, POSIX_USER_GROUPS_R,
 	  XSI_SYSTEM_LOGGING; and options
 	  _POSIX_ADVISORY_INFO and _POSIX_THREAD_PROCESS_SHARED.
 
-	  PSE54 also requires POSIX_DYNAMIC_LINKING, POSIX_SHELL_FUNC, _POSIX_SAVED_IDS and the
-	  Shell and Utilities volume (_POSIX2_*), none of which Zephyr provides, so the profile
-	  enables every constituent it can but _POSIX_AEP_REALTIME_MULTI is not advertised.
+	  PSE54 also requires POSIX_DYNAMIC_LINKING, _POSIX_SAVED_IDS and the Shell and
+	  Utilities volume (_POSIX2_*), none of which Zephyr provides, so the profile enables
+	  every constituent it can but _POSIX_AEP_REALTIME_MULTI is not advertised.
 
 endchoice # POSIX_AEP_CHOICE
 
@@ -262,7 +263,7 @@ config POSIX_AEP_REALTIME_MULTI
 	imply POSIX_FILE_SYSTEM_GLOB
 	imply POSIX_JOB_CONTROL
 	imply POSIX_REGEXP
-	# POSIX_SHELL_FUNC is not supported
+	imply POSIX_SHELL_FUNC
 	imply POSIX_SYMBOLIC_LINKS
 	imply POSIX_SYSTEM_DATABASE
 	imply POSIX_SYSTEM_DATABASE_R
@@ -274,7 +275,7 @@ config POSIX_AEP_REALTIME_MULTI
 	imply POSIX_ADVISORY_INFO
 	imply POSIX_THREAD_PROCESS_SHARED
 	# _POSIX_CHOWN_RESTRICTED and _POSIX_VDISABLE are always defined
-	# _POSIX_JOB_CONTROL follows from the option groups above
+	# _POSIX_JOB_CONTROL and _POSIX_SHELL follow from the option groups above
 	# _POSIX_SAVED_IDS and the Shell and Utilities volume are not supported
 	help
 	  Internal PSE54 profile (POSIX_AEP_CHOICE_PSE54). Inherits PSE53 and adds the
