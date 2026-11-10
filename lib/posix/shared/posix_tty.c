@@ -55,8 +55,14 @@ int posix_tty_set_mode(int fd, const struct termios *attrs)
 	mode |= ((attrs->c_lflag & ICANON) != 0) ? ZVFS_CONSOLE_ICANON : 0;
 	mode |= ((attrs->c_lflag & ECHO) != 0) ? ZVFS_CONSOLE_ECHO : 0;
 	mode |= ((attrs->c_iflag & ICRNL) != 0) ? ZVFS_CONSOLE_ICRNL : 0;
+	mode |= ((attrs->c_lflag & ISIG) != 0) ? ZVFS_CONSOLE_ISIG : 0;
 
 	return posix_tty_ioctl(fd, ZFD_IOCTL_CONSOLE_SET_MODE, mode);
+}
+
+int posix_tty_set_pgrp(int fd, pid_t pgrp)
+{
+	return posix_tty_ioctl(fd, ZFD_IOCTL_CONSOLE_SET_PGRP, (int)pgrp);
 }
 
 int posix_tty_check(int fd)
