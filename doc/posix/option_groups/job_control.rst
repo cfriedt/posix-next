@@ -10,7 +10,10 @@ Process groups and sessions come with
 foreground process group of the console, the one terminal, and the stop and continue
 semantics of the job-control signals: the stop signals suspend a process, ``SIGCONT``
 resumes it, and :c:func:`waitpid` reports the transitions with ``WUNTRACED`` and
-``WCONTINUED``. See also the :ref:`_POSIX_JOB_CONTROL <posix_option_job_control>` Option.
+``WCONTINUED``. The console's signal characters reach its foreground process group: Ctrl-C,
+Ctrl-\\ and Ctrl-Z signal the group :c:func:`tcsetpgrp` names, and a read of the console that
+waits for input ends for a signal. See also the
+:ref:`_POSIX_JOB_CONTROL <posix_option_job_control>` Option.
 
 .. csv-table:: POSIX_JOB_CONTROL
    :header: API, Supported
