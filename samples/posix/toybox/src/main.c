@@ -82,17 +82,11 @@ static int write_file(const char *path, const void *data, size_t len)
 	return (ret < 0) ? ret : 0;
 }
 
-static int run(const char *path, char *const argv[])
+static int spawn_wait(const char *path, char *const argv[])
 {
 	pid_t pid;
 	int status = 0;
 	int ret;
-
-	printf("\n$ %s", argv[0]);
-	for (int i = 1; argv[i] != NULL; i++) {
-		printf(" %s", argv[i]);
-	}
-	printf("\n");
 
 	ret = posix_spawn(&pid, path, NULL, NULL, argv, spawn_env);
 	if (ret != 0) {
@@ -114,100 +108,31 @@ static int run(const char *path, char *const argv[])
 	return status;
 }
 
+/* echo the command line the way a shell would, then run it */
+static int run(const char *path, char *const argv[])
+{
+	printf("\n$ %s", argv[0]);
+	for (int i = 1; argv[i] != NULL; i++) {
+		printf(" %s", argv[i]);
+	}
+	printf("\n");
+
+	return spawn_wait(path, argv);
+}
+
 /* toybox dispatches on argv[0]: "toybox CMD ..." or the command name itself */
-#define RUN(...) run(TOYBOX_PATH, (char *const[]){"toybox", __VA_ARGS__, NULL})
+#define RUN(...)          run(TOYBOX_PATH, (char *const[]){"toybox", __VA_ARGS__, NULL})
 #define RUN_AS(name, ...) run("/bin/" name, (char *const[]){name, __VA_ARGS__, NULL})
 
-int main(void)
+/* the scripted tour: what the command set and the shell can do */
+static void tour(void)
 {
-#ifdef CONFIG_USERSPACE
-	/* what toybox's processes touch of the system's shared state: directory streams
-	 * and the user and group databases
-	 */
-	extern struct k_mem_partition zvfs_dir_partition;
-	extern struct k_mem_partition posix_system_database_partition;
-
-	(void)k_mem_domain_add_partition(&k_mem_domain_default, &zvfs_dir_partition);
-	(void)k_mem_domain_add_partition(&k_mem_domain_default, &posix_system_database_partition);
-#endif /* CONFIG_USERSPACE */
-	static const char passwd[] = "root:x:0:0:root:/root:/bin/sh\n";
-	static const char group[] = "root:x:0:\n";
-	static const char motd[] = "Hello from toybox on Zephyr!\n";
-	static const char hostname[] = "zephyr\n";
-	static const char hosts[] = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n";
-	static const char resolv_conf[] = "nameserver 8.8.8.8\nnameserver 2001:4860:4860::8888\n";
-	const struct timespec built = {.tv_sec = SAMPLE_BUILD_TIME};
-	int ret;
-
-	/* the clock starts at the time the image was built, which the files made here take */
-	(void)clock_settime(CLOCK_REALTIME, &built);
-
-	ret = fs_mkfs(FS_EXT2, (uintptr_t)"RAM", NULL, 0);
-	if (ret < 0) {
-		printf("mkfs failed: %d\n", ret);
-		return ret;
-	}
-
-	ret = fs_mount(&root_mnt);
-	if (ret < 0) {
-		printf("mount failed: %d\n", ret);
-		return ret;
-	}
-
-	(void)fs_mkdir("/bin");
-	(void)fs_mkdir("/dev");
-	(void)fs_mkdir("/etc");
-
-	if (write_file("/etc/passwd", passwd, strlen(passwd)) < 0 ||
-	    write_file("/etc/group", group, strlen(group)) < 0 ||
-	    write_file("/etc/motd", motd, strlen(motd)) < 0 ||
-	    write_file("/etc/hostname", hostname, strlen(hostname)) < 0 ||
-	    write_file("/etc/hosts", hosts, strlen(hosts)) < 0 ||
-	    write_file("/etc/resolv.conf", resolv_conf, strlen(resolv_conf)) < 0 ||
-	    write_file(TOYBOX_PATH, toybox_image, sizeof(toybox_image)) < 0 ||
-	    write_file(FAULT_PATH, fault_image, sizeof(fault_image)) < 0) {
-		return -1;
-	}
-	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_PROC_CONFIG)) {
-		/* zcat /proc/config.gz prints the configuration the image was built with */
-		(void)fs_mkdir("/proc");
-		if (write_file("/proc/config.gz", config_gz, sizeof(config_gz)) < 0) {
-			return -1;
-		}
-	}
-	/* a file created by the file system API has no execute permission */
-	if (chmod(TOYBOX_PATH, 0755) != 0 || chmod(FAULT_PATH, 0755) != 0) {
-		printf("chmod failed: %d\n", errno);
-		return -1;
-	}
-
-	/* the usual install: each command is a /bin symlink to the binary,
-	 * exec follows the link, and toybox dispatches on argv[0]
-	 */
-	for (size_t i = 0; i < ARRAY_SIZE(toybox_commands); i++) {
-		char link[32];
-
-		snprintf(link, sizeof(link), "/bin/%s", toybox_commands[i]);
-		ret = fs_symlink("toybox", link);
-		if (ret < 0) {
-			printf("linking %s failed: %d\n", link, ret);
-			return ret;
-		}
-	}
-	printf("%zu commands linked in /bin\n", ARRAY_SIZE(toybox_commands));
-
-	/* null, zero, full, tty and console: an open of a node reaches its device */
-	if (zvfs_mkdevs("/dev") != 0) {
-		printf("making the device nodes failed: %d\n", errno);
-		return -1;
-	}
-
 	/* no arguments: list the available commands */
 	run(TOYBOX_PATH, (char *const[]){"toybox", NULL});
 	RUN("uname", "-a");
 	RUN("echo", "hello", "world");
 	RUN("cat", "/etc/motd");
-	RUN("mkdir", "/tmp");
+	RUN("mkdir", "/tmp/scratch");
 	RUN("pwd");
 	RUN("ls", "--color", "-l", "/etc");
 	RUN("printf", "hex of %d is %x\\n", "42", "42");
@@ -272,10 +197,128 @@ int main(void)
 #endif
 
 	printf("\ntoybox sample complete\n");
+	printf("\nstarting an interactive shell\n");
+}
+
+/*
+ * The interactive shell leads a process group of its own, the console's foreground group:
+ * Ctrl-C interrupts and Ctrl-\\ quits the command it runs.
+ */
+static void run_shell(void)
+{
+	char *const argv[] = {"toybox", "sh", NULL};
+	posix_spawnattr_t attr;
+	pid_t pid;
+	int status;
+
+	if ((posix_spawnattr_init(&attr) != 0) ||
+	    (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP) != 0) ||
+	    (posix_spawnattr_setpgroup(&attr, 0) != 0) ||
+	    (posix_spawn(&pid, TOYBOX_PATH, NULL, &attr, argv, spawn_env) != 0)) {
+		printf("starting the shell failed\n");
+		return;
+	}
+	(void)posix_spawnattr_destroy(&attr);
+	if (tcsetpgrp(STDIN_FILENO, pid) != 0) {
+		printf("tcsetpgrp() failed: %d\n", errno);
+	}
+	if (waitpid(pid, &status, 0) < 0) {
+		printf("waitpid() failed: %d\n", errno);
+	}
+}
+
+int main(void)
+{
+#ifdef CONFIG_USERSPACE
+	/* what toybox's processes touch of the system's shared state: directory streams
+	 * and the user and group databases
+	 */
+	extern struct k_mem_partition zvfs_dir_partition;
+	extern struct k_mem_partition posix_system_database_partition;
+
+	(void)k_mem_domain_add_partition(&k_mem_domain_default, &zvfs_dir_partition);
+	(void)k_mem_domain_add_partition(&k_mem_domain_default, &posix_system_database_partition);
+#endif /* CONFIG_USERSPACE */
+	static const char passwd[] = "root:x:0:0:root:/root:/bin/sh\n";
+	static const char group[] = "root:x:0:\n";
+	static const char motd[] = "Hello from toybox on Zephyr!\n";
+	static const char hostname[] = "zephyr\n";
+	static const char hosts[] = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n";
+	static const char resolv_conf[] = "nameserver 8.8.8.8\nnameserver 2001:4860:4860::8888\n";
+	const struct timespec built = {.tv_sec = SAMPLE_BUILD_TIME};
+	int ret;
+
+	/* the clock starts at the time the image was built, which the files made here take */
+	(void)clock_settime(CLOCK_REALTIME, &built);
+
+	ret = fs_mkfs(FS_EXT2, (uintptr_t)"RAM", NULL, 0);
+	if (ret < 0) {
+		printf("mkfs failed: %d\n", ret);
+		return ret;
+	}
+
+	ret = fs_mount(&root_mnt);
+	if (ret < 0) {
+		printf("mount failed: %d\n", ret);
+		return ret;
+	}
+
+	(void)fs_mkdir("/bin");
+	(void)fs_mkdir("/dev");
+	(void)fs_mkdir("/etc");
+	(void)fs_mkdir("/root");
+	(void)fs_mkdir("/tmp");
+
+	if (write_file("/etc/passwd", passwd, strlen(passwd)) < 0 ||
+	    write_file("/etc/group", group, strlen(group)) < 0 ||
+	    write_file("/etc/motd", motd, strlen(motd)) < 0 ||
+	    write_file("/etc/hostname", hostname, strlen(hostname)) < 0 ||
+	    write_file("/etc/hosts", hosts, strlen(hosts)) < 0 ||
+	    write_file("/etc/resolv.conf", resolv_conf, strlen(resolv_conf)) < 0 ||
+	    write_file(TOYBOX_PATH, toybox_image, sizeof(toybox_image)) < 0 ||
+	    write_file(FAULT_PATH, fault_image, sizeof(fault_image)) < 0) {
+		return -1;
+	}
+	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_PROC_CONFIG)) {
+		/* zcat /proc/config.gz prints the configuration the image was built with */
+		(void)fs_mkdir("/proc");
+		if (write_file("/proc/config.gz", config_gz, sizeof(config_gz)) < 0) {
+			return -1;
+		}
+	}
+	/* a file created by the file system API has no execute permission */
+	if (chmod(TOYBOX_PATH, 0755) != 0 || chmod(FAULT_PATH, 0755) != 0) {
+		printf("chmod failed: %d\n", errno);
+		return -1;
+	}
+
+	/* the usual install: each command is a /bin symlink to the binary,
+	 * exec follows the link, and toybox dispatches on argv[0]
+	 */
+	for (size_t i = 0; i < ARRAY_SIZE(toybox_commands); i++) {
+		char link[32];
+
+		snprintf(link, sizeof(link), "/bin/%s", toybox_commands[i]);
+		ret = fs_symlink("toybox", link);
+		if (ret < 0) {
+			printf("linking %s failed: %d\n", link, ret);
+			return ret;
+		}
+	}
+	printf("%zu commands linked in /bin\n", ARRAY_SIZE(toybox_commands));
+
+	/* null, zero, full, tty and console: an open of a node reaches its device */
+	if (zvfs_mkdevs("/dev") != 0) {
+		printf("making the device nodes failed: %d\n", errno);
+		return -1;
+	}
+
+	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_TOUR)) {
+		tour();
+	}
 
 	/* and finally: a shell on the console. Ctrl-D or 'exit' leaves it. */
-	printf("\nstarting an interactive shell\n");
-	RUN("sh");
+	run_shell();
 	printf("goodbye\n");
 
 	return 0;
