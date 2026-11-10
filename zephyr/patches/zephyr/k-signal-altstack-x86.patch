@@ -1,0 +1,61 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -120,6 +120,7 @@ config SPARC
+ config X86
+ 	bool
+ 	select ARCH_HAS_SIGNAL_FAULT if USERSPACE
++	select ARCH_HAS_SIGNAL_ALTSTACK if USERSPACE
+ 	select ARCH_HAS_SIGNAL_RESTART if USERSPACE
+ 	select ARCH_HAS_SIGNAL_KILL if USERSPACE
+ 	select ARCH_IS_SET
+diff --git a/arch/x86/core/ia32/signal.c b/arch/x86/core/ia32/signal.c
+--- a/arch/x86/core/ia32/signal.c
++++ b/arch/x86/core/ia32/signal.c
+@@ -6,6 +6,7 @@
+ 
+ #include <zephyr/kernel.h>
+ #include <zephyr/internal/syscall_handler.h>
++#include <kernel_internal.h>
+ 
+ void arch_sig_pre(struct k_thread *thread, void *arg)
+ {
+@@ -21,9 +22,11 @@ void arch_sig_pre(struct k_thread *thread, void *arg)
+ 
+ 	/* Additional stack frame to facilitate return to original syscall epilogue */
+ 	/* entered like a called function: ESP + 4 is 16-byte aligned */
+-	user_sp = ROUND_DOWN((uintptr_t)sf->esp, 16) - sizeof(uintptr_t);
++	user_sp = ROUND_DOWN(z_sig_stack(thread, sf->esp), 16) - sizeof(uintptr_t);
+ 	/* write original EIP at new top of user stack */
+-	K_OOPS(K_SYSCALL_MEMORY_WRITE(user_sp, sizeof(uintptr_t)));
++	if (arch_buffer_validate((void *)user_sp, sizeof(uintptr_t), 1) != 0) {
++		z_sig_frame_fault();
++	}
+ 	*(uintptr_t *)user_sp = (uintptr_t)backup->eip;
+ 	sf->esp = (unsigned long)user_sp;
+ 
+diff --git a/arch/x86/core/intel64/signal.c b/arch/x86/core/intel64/signal.c
+--- a/arch/x86/core/intel64/signal.c
++++ b/arch/x86/core/intel64/signal.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <zephyr/kernel.h>
++#include <zephyr/internal/syscall_handler.h>
++#include <kernel_internal.h>
+ 
+ void arch_sig_pre(struct k_thread *thread, void *arg)
+ {
+@@ -27,8 +29,11 @@ void arch_sig_pre(struct k_thread *thread, void *arg)
+ 
+ 	/* Additional stack frame to facilitate return to original syscall epilogue */
+ 	/* entered like a called function: RSP + 8 is 16-byte aligned */
+-	user_sp = ROUND_DOWN((uintptr_t)sf->rsp, 16) - sizeof(uintptr_t);
++	user_sp = ROUND_DOWN(z_sig_stack(thread, sf->rsp), 16) - sizeof(uintptr_t);
+ 	/* write original RIP at new top of user stack */
++	if (arch_buffer_validate((void *)user_sp, sizeof(uintptr_t), 1) != 0) {
++		z_sig_frame_fault();
++	}
+ 	*(uintptr_t *)user_sp = (uintptr_t)backup->rip;
+ 	sf->rsp = (unsigned long)user_sp;
+ 
