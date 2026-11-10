@@ -6098,3 +6098,34 @@ patches:
       tmpfs's per-node storage and ext2's reporting; without the option
       the calls are inline stubs reporting -ENOTSUP.
       POSIX_FILE_ATTRIBUTES implies the option.
+  - path: zephyr/zvfs-modes-owners-umask.patch
+    sha256sum: 6ceb3367a7a3ecf4fdf9d75533d72f3c5e78706c1e5404233e838335e4e76ae2
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-11-06
+    upstreamable: true
+    comments: |
+      zvfs: modes, owners and the file mode creation mask. struct zvfs_stat
+      gains uid and gid; stat and fstat report the file system's recorded
+      mode and fall back to the synthesised one only where there is none.
+      New syscalls zvfs_chmodat(), zvfs_fchmod(), zvfs_chownat() and
+      zvfs_fchown() (UINT32_MAX keeps an ID, resolved from the node's
+      owner; ZVFS_AT_SYMLINK_NOFOLLOW changes a link's owner and refuses a
+      link's mode with EOPNOTSUPP) over fs_chmod()/fs_chown()/fs_lchown()
+      and two ioctls on the file and directory objects. zvfs_umask() keeps
+      a per-process creation mask beside the working directory (022 at
+      boot, copied at clone, the boot mask for threads of no process);
+      zvfs_openat(O_CREAT), zvfs_mkdirat() and zvfs_mknodat() withhold it from
+      the requested mode with one fs_chmod() when, and only when, they
+      created the node. ZVFS keeps no identity and enforces nothing. Tests
+      in tests/lib/zvfs_fs over a second, tmpfs mount; kernel and user mode.
+      The recorded mode and owner reach struct zvfs_stat only with
+      CONFIG_FILE_SYSTEM_ATTRIBUTES; the test enables it, and
+      CONFIG_FILE_SYSTEM_SYMLINKS for the links whose owner it changes,
+      on its tmpfs mount.
+      zvfs_chmod(), zvfs_chown() and zvfs_lchown() are the plain inline
+      forms of zvfs_chmodat() and zvfs_chownat().
+      A shared memory object has no node: it records its permission bits,
+      owner and group itself, answers the two ioctls and reports them in
+      zvfs_fstat(). Tested in tests/lib/zvfs_shm.
