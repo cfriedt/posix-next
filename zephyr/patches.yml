@@ -4437,3 +4437,26 @@ patches:
       streams, so flushing them all means flushing the standard output streams,
       which are reached through weak references so that a program that never
       names them does not pull them in.
+  - path: zephyr/libc-picolibc-process-stdio.patch
+    sha256sum: 3a3a944af1377fe167c2e41129f3f02323885afcb6e12f9c158a21d5ecc9ddd5
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-11-20
+    upstreamable: true
+    comments: |
+      The FILE objects behind stdin, stdout and stderr are the image's, shared by
+      every process, and operate on the reserved descriptors 0 to 2 unbuffered. A
+      process that sets the buffering of one with setvbuf() gets a buffered
+      tinystdio stream of its own over the descriptor, kept in its process state,
+      which the shared stream forwards to: a command's full or line buffering is
+      its own. exit() flushes the open streams, as C requires, and the glue
+      defines fflush() for the toolchain's picolibc, whose fflush(NULL)
+      dereferences the null stream (the module build carries the fix).
+      A process's own streams are guarded by owner-less sys_mutex locks in user memory
+      rather than picolibc's kernel-mutex stream lock, which cost two system calls per
+      character in user mode (#159).
+      Their picolibc lock is z_picolibc_lock_none, which the lock hooks acquire and
+      release without doing anything: a kernel mutex would be shared with every
+      forked child, and a child blocked flushing into a full pipe stalled the
+      siblings that set up their own stdout (#162).
