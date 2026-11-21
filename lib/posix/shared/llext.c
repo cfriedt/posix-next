@@ -62,6 +62,7 @@
 #include <sys/times.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <mntent.h>
 #include <syslog.h>
 #include <termios.h>
 #include <time.h>
@@ -450,6 +451,12 @@ EXPORT_SYMBOL(sched_setaffinity);
 EXPORT_SYMBOL(wait3);
 EXPORT_SYMBOL(wait4);
 #endif /* CONFIG_POSIX_MULTI_PROCESS */
+#ifdef CONFIG_POSIX_FILE_SYSTEM
+EXPORT_SYMBOL(endmntent);
+EXPORT_SYMBOL(getmntent);
+EXPORT_SYMBOL(hasmntopt);
+EXPORT_SYMBOL(setmntent);
+#endif /* CONFIG_POSIX_FILE_SYSTEM */
 #endif /* CONFIG_POSIX_NON_PORTABLE */
 
 /* PIPE */
