@@ -1,0 +1,53 @@
+diff --git a/toys/pending/sh.c b/toys/pending/sh.c
+index d19946a2..0083a438 100644
+--- a/toys/pending/sh.c
++++ b/toys/pending/sh.c
+@@ -4065,6 +4065,7 @@ static void run_lines(void)
+ {
+   char *ctl, *s, *ss, **vv;
+   struct sh_process *pplist = 0; // processes piping into current level
++  struct sh_pipeline *subend = 0; // where a forked child's block ends
+   long i, j, k;
+ 
+   // iterate through pipeline segments
+@@ -4197,21 +4198,23 @@ if (DEBUG) dprintf(2, "%d s=%s ss=%s ctl=%s type=%d pl=%p ff=%p\n", getpid(), (T
+ // TODO test background a block: { abc; } &
+ 
+       // If we spawn a subshell, pass data off to child process
+-      if (TT.ff->blk->next->pipe || !strcmp(s, "(") || (ctl && !strcmp(ctl, "&"))) {
+-        if (!(pp->pid = run_subshell(0, -1))) {
+-          // zap forked child's cleanup context and advance to next statement
+-          pplist = 0;
+-          clear_block(TT.ff->blk);
+-          TT.ff->pl = TT.ff->next->pl->next;
+-
+-          continue;
+-        }
++      i = TT.ff->blk->next->pipe || !strcmp(s, "(") || (ctl && !strcmp(ctl, "&"));
++      if (i && (pp->pid = run_subshell(0, -1))) {
+         TT.ff->pl = TT.ff->pl->end;
+         pop_block();
+         dlist_add_nomalloc((void *)&pplist, (void *)pp);
+ 
+       // handle start of block in this process
+       } else {
++        // The forked child has no cleanup context. It starts the block as its
++        // own, so a loop has its state, and exits where the block ends.
++        if (i) {
++          pplist = 0;
++          clear_block(TT.ff->blk);
++          TT.ff->pl = TT.ff->next->pl;
++          subend = TT.ff->pl->end;
++          add_block();
++        }
+         free(pp);
+ 
+         // What flow control statement is this?
+@@ -4423,6 +4426,7 @@ do_then:
+     }
+     if (!TT.ff || !TT.ff->pl) break;
+ advance:
++    if (TT.ff->pl == subend) xexit();
+     // for && and || skip pipeline segment(s) based on return code
+     if (!TT.ff->pl->type || TT.ff->pl->type == 3) {
+       for (;;) {
