@@ -1,0 +1,1360 @@
+diff --git a/zephyr/CMakeLists.txt b/zephyr/CMakeLists.txt
+index a2c83b55..80c7d125 100644
+--- a/zephyr/CMakeLists.txt
++++ b/zephyr/CMakeLists.txt
+@@ -4,9 +4,10 @@
+ # Build toybox as a linkable loadable extension (llext).
+ #
+ # Toybox's own build scripts run once, host-side, at configure time: they
+-# settle the configuration (allnoconfig seeded with zephyr/toybox.frag),
++# settle the configuration (defconfig with zephyr/toybox.frag applied),
+ # generate the derived headers (config.h, newtoys.h, flags.h, globals.h,
+-# tags.h, help.h) and name the sources the configuration compiles. Those
++# tags.h, help.h), list the commands and name the sources the configuration
++# compiles. Those
+ # sources are then built with the Zephyr target flags into a static archive,
+ # and a partial link seeded by the exported main() pulls in only the members
+ # the enabled commands actually reach.
+@@ -48,8 +49,17 @@ file(STRINGS ${tb_src_dir}/toys.h tb_ver_line REGEX "^#define TOYBOX_VERSION \""
+ string(REGEX MATCH "\"([^\"]*)\"" _ "${tb_ver_line}")
+ set(tb_ver "${CMAKE_MATCH_1}")
+ 
++# inline flag filter, as add_llext_target() does it since zephyr 4.5
++list(TRANSFORM LLEXT_REMOVE_FLAGS
++     REPLACE "(.+)" "^\\1$"
++     OUTPUT_VARIABLE llext_remove_flags_regexp
++)
++list(JOIN llext_remove_flags_regexp "|" llext_remove_flags_regexp)
++if("${llext_remove_flags_regexp}" STREQUAL "")
++  set(llext_remove_flags_regexp "^$")
++endif()
+ set(zephyr_flags "$<TARGET_PROPERTY:zephyr_interface,INTERFACE_COMPILE_OPTIONS>")
+-llext_filter_zephyr_flags(LLEXT_REMOVE_FLAGS ${zephyr_flags} zephyr_filtered_flags)
++set(zephyr_filtered_flags "$<FILTER:${zephyr_flags},EXCLUDE,${llext_remove_flags_regexp}>")
+ 
+ add_library(toybox_lib STATIC EXCLUDE_FROM_ALL ${tb_sources})
+ 
+@@ -81,12 +91,14 @@ foreach(tb_tgt toybox_lib toybox_main)
+     -Wno-double-promotion
+     -Wno-deprecated-declarations
+     -Wno-uninitialized
++    -Wno-restrict
+     -Wno-sign-compare
+     -Wno-unused-parameter
+     -Wno-unused-but-set-variable
+     -Wno-misleading-indentation
+     -Wno-format-security
+     -Wno-format-nonliteral
++    -Wno-format-overflow
+   )
+   target_include_directories(${tb_tgt} PRIVATE
+     ${tb_src_dir}/zephyr/include
+@@ -126,5 +138,11 @@ add_custom_command(
+ add_custom_target(toybox_llext DEPENDS ${tb_llext})
+ 
+ set(TOYBOX_LLEXT_FILE ${tb_llext} CACHE INTERNAL "path to the toybox llext binary")
++set(TOYBOX_COMMANDS_FILE ${tb_host_dir}/commands.txt CACHE INTERNAL
++    "the commands the toybox llext provides, one per line")
++
++# the application's side: what the image imports that the POSIX layer does not export
++zephyr_library_named(toybox_exports)
++zephyr_library_sources(${tb_src_dir}/zephyr/exports.c)
+ 
+ endif()
+diff --git a/zephyr/configure.sh b/zephyr/configure.sh
+new file mode 100755
+index 00000000..d71e7777
+--- /dev/null
++++ b/zephyr/configure.sh
+@@ -0,0 +1,54 @@
++#!/bin/sh
++# SPDX-License-Identifier: 0BSD
++# Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++#
++# Configure toybox out of tree and generate its derived headers:
++# defconfig with zephyr/toybox.frag applied first, then scripts/make.sh with
++# NOBUILD=1 (headers and build.sh only, no compile), then the command list.
++# Usage: configure.sh <toybox-srcdir> <builddir>
++
++set -eu
++
++src="$1"
++build="$2"
++
++# toybox's scripts generate into ./generated of the tree they run in, so run
++# them in a mirror of the source tree made of symlinks: the source tree stays
++# untouched and the generated headers land in <builddir>/src/generated
++mirror="$build/src"
++rm -rf "$mirror"
++mkdir -p "$mirror"
++for f in Config.in configure kconfig lib main.c Makefile scripts toys toys.h; do
++	ln -s "$src/$f" "$mirror/$f"
++done
++cd "$mirror"
++
++export KCONFIG_CONFIG="$build/.config"
++export CC="${HOSTCC:-cc}" HOSTCC="${HOSTCC:-cc}"
++unset CROSS_COMPILE CFLAGS LDFLAGS OPTIMIZE GENDIR UNSTRIPPED
++
++KCONFIG_ALLCONFIG="$src/zephyr/toybox.frag" scripts/genconfig.sh -d \
++	>"$build/configure.log" 2>&1
++
++# every fragment symbol must have survived dependency resolution
++while IFS= read -r line; do
++	case "$line" in
++	CONFIG_*=* | '# CONFIG_'*' is not set') ;;
++	*) continue ;;
++	esac
++	if ! grep -q -F -x "$line" "$KCONFIG_CONFIG"; then
++		echo "toybox configure: '$line' lost after defconfig" >&2
++		exit 1
++	fi
++done <"$src/zephyr/toybox.frag"
++
++NOBUILD=1 scripts/make.sh >>"$build/configure.log" 2>&1
++
++# the commands this configuration provides, one per line, from toybox's own
++# host-side lister (what "toybox" prints when run without arguments)
++"${HOSTCC:-cc}" -I . scripts/install.c -o "$build/instlist" >>"$build/configure.log" 2>&1
++"$build/instlist" | sort >"$build/commands.txt"
++
++# the sources this configuration compiles, one per line
++sed -n '/^FILES="/,/^"/p' "$mirror/generated/build.sh" | sed -e 's/^FILES="//' -e '/^"$/d' |
++	tr ' ' '\n' | sed '/^$/d' >"$build/sources.txt"
+diff --git a/zephyr/exports.c b/zephyr/exports.c
+new file mode 100644
+index 00000000..66e41e90
+--- /dev/null
++++ b/zephyr/exports.c
+@@ -0,0 +1,34 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * Built into the application: the C library functions the toybox image
++ * imports that the POSIX layer does not export. Their Option Groups
++ * (XSI_C_LANG_SUPPORT, XSI_WIDE_CHAR, MULTI_CONCURRENT_LOCALES, I18N) are
++ * not claimed by it yet; memmem() and strcasestr() are GNU extensions.
++ */
++
++#define _GNU_SOURCE
++
++#include <langinfo.h>
++#include <locale.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <time.h>
++#include <wchar.h>
++
++#include <zephyr/llext/symbol.h>
++
++EXPORT_SYMBOL(ffs);
++EXPORT_SYMBOL(fmemopen);
++EXPORT_SYMBOL(memmem);
++EXPORT_SYMBOL(newlocale);
++EXPORT_SYMBOL(nl_langinfo);
++EXPORT_SYMBOL(random);
++EXPORT_SYMBOL(srandom);
++EXPORT_SYMBOL(strcasestr);
++EXPORT_SYMBOL(strptime);
++EXPORT_SYMBOL(uselocale);
++EXPORT_SYMBOL(wcwidth);
+diff --git a/zephyr/include/asm/unistd.h b/zephyr/include/asm/unistd.h
+new file mode 100644
+index 00000000..037e29ff
+--- /dev/null
++++ b/zephyr/include/asm/unistd.h
+@@ -0,0 +1,10 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * hwclock includes the Linux system call numbers for a musl workaround it then does not need; there are none here.
++ */
++#ifndef _TOYBOX_ZEPHYR_ASM_UNISTD_H
++#define _TOYBOX_ZEPHYR_ASM_UNISTD_H
++
++#endif /* _TOYBOX_ZEPHYR_ASM_UNISTD_H */
+diff --git a/zephyr/include/grp.h b/zephyr/include/grp.h
+new file mode 100644
+index 00000000..9ebac0bb
+--- /dev/null
++++ b/zephyr/include/grp.h
+@@ -0,0 +1,22 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <grp.h> additions toybox expects (implemented in zephyr/zephyr.c).
++ */
++#ifndef _TOYBOX_ZEPHYR_GRP_H
++#define _TOYBOX_ZEPHYR_GRP_H
++
++#include_next <grp.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_GRP_H */
+diff --git a/zephyr/include/linux/gpio.h b/zephyr/include/linux/gpio.h
+new file mode 100644
+index 00000000..1dd5f454
+--- /dev/null
++++ b/zephyr/include/linux/gpio.h
+@@ -0,0 +1,59 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The Linux GPIO character device ABI (v1) the gpio* commands speak; Zephyr has no such device node.
++ */
++#ifndef _TOYBOX_ZEPHYR_LINUX_GPIO_H
++#define _TOYBOX_ZEPHYR_LINUX_GPIO_H
++
++#include <stdint.h>
++#include <linux/ioctl.h>
++
++struct gpiochip_info {
++	char name[32];
++	char label[32];
++	uint32_t lines;
++};
++
++#define GPIOLINE_FLAG_KERNEL      (1UL << 0)
++#define GPIOLINE_FLAG_IS_OUT      (1UL << 1)
++#define GPIOLINE_FLAG_ACTIVE_LOW  (1UL << 2)
++#define GPIOLINE_FLAG_OPEN_DRAIN  (1UL << 3)
++#define GPIOLINE_FLAG_OPEN_SOURCE (1UL << 4)
++
++struct gpioline_info {
++	uint32_t line_offset;
++	uint32_t flags;
++	char name[32];
++	char consumer[32];
++};
++
++#define GPIOHANDLES_MAX 64
++
++#define GPIOHANDLE_REQUEST_INPUT       (1UL << 0)
++#define GPIOHANDLE_REQUEST_OUTPUT      (1UL << 1)
++#define GPIOHANDLE_REQUEST_ACTIVE_LOW  (1UL << 2)
++#define GPIOHANDLE_REQUEST_OPEN_DRAIN  (1UL << 3)
++#define GPIOHANDLE_REQUEST_OPEN_SOURCE (1UL << 4)
++
++struct gpiohandle_request {
++	uint32_t lineoffsets[GPIOHANDLES_MAX];
++	uint32_t flags;
++	uint8_t default_values[GPIOHANDLES_MAX];
++	char consumer_label[32];
++	uint32_t lines;
++	int fd;
++};
++
++struct gpiohandle_data {
++	uint8_t values[GPIOHANDLES_MAX];
++};
++
++#define GPIO_GET_CHIPINFO_IOCTL          _IOR(0xB4, 0x01, struct gpiochip_info)
++#define GPIO_GET_LINEINFO_IOCTL          _IOWR(0xB4, 0x02, struct gpioline_info)
++#define GPIO_GET_LINEHANDLE_IOCTL        _IOWR(0xB4, 0x03, struct gpiohandle_request)
++#define GPIOHANDLE_GET_LINE_VALUES_IOCTL _IOWR(0xB4, 0x08, struct gpiohandle_data)
++#define GPIOHANDLE_SET_LINE_VALUES_IOCTL _IOWR(0xB4, 0x09, struct gpiohandle_data)
++
++#endif /* _TOYBOX_ZEPHYR_LINUX_GPIO_H */
+diff --git a/zephyr/include/linux/i2c-dev.h b/zephyr/include/linux/i2c-dev.h
+new file mode 100644
+index 00000000..93628d7a
+--- /dev/null
++++ b/zephyr/include/linux/i2c-dev.h
+@@ -0,0 +1,33 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The Linux I2C device node requests the i2c* commands issue; Zephyr has no I2C device node.
++ */
++#ifndef _TOYBOX_ZEPHYR_LINUX_I2C_DEV_H
++#define _TOYBOX_ZEPHYR_LINUX_I2C_DEV_H
++
++#include <stdint.h>
++#include <linux/i2c.h>
++
++#define I2C_SLAVE       0x0703
++#define I2C_FUNCS       0x0705
++#define I2C_SLAVE_FORCE 0x0706
++#define I2C_RDWR        0x0707
++#define I2C_SMBUS       0x0720
++
++#define I2C_RDWR_IOCTL_MAX_MSGS 42
++
++struct i2c_smbus_ioctl_data {
++	uint8_t read_write;
++	uint8_t command;
++	uint32_t size;
++	union i2c_smbus_data *data;
++};
++
++struct i2c_rdwr_ioctl_data {
++	struct i2c_msg *msgs;
++	uint32_t nmsgs;
++};
++
++#endif /* _TOYBOX_ZEPHYR_LINUX_I2C_DEV_H */
+diff --git a/zephyr/include/linux/i2c.h b/zephyr/include/linux/i2c.h
+new file mode 100644
+index 00000000..8d48a586
+--- /dev/null
++++ b/zephyr/include/linux/i2c.h
+@@ -0,0 +1,42 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The Linux I2C message and SMBus shapes the i2c* commands speak; Zephyr has no I2C device node.
++ */
++#ifndef _TOYBOX_ZEPHYR_LINUX_I2C_H
++#define _TOYBOX_ZEPHYR_LINUX_I2C_H
++
++#include <stdint.h>
++
++struct i2c_msg {
++	uint16_t addr;
++	uint16_t flags;
++	uint16_t len;
++	uint8_t *buf;
++};
++
++#define I2C_M_RD  0x0001
++#define I2C_M_TEN 0x0010
++
++#define I2C_FUNC_I2C 0x00000001
++
++#define I2C_SMBUS_BLOCK_MAX 32
++
++union i2c_smbus_data {
++	uint8_t byte;
++	uint16_t word;
++	uint8_t block[I2C_SMBUS_BLOCK_MAX + 2];
++};
++
++#define I2C_SMBUS_READ  1
++#define I2C_SMBUS_WRITE 0
++
++#define I2C_SMBUS_QUICK          0
++#define I2C_SMBUS_BYTE           1
++#define I2C_SMBUS_BYTE_DATA      2
++#define I2C_SMBUS_WORD_DATA      3
++#define I2C_SMBUS_BLOCK_DATA     5
++#define I2C_SMBUS_I2C_BLOCK_DATA 8
++
++#endif /* _TOYBOX_ZEPHYR_LINUX_I2C_H */
+diff --git a/zephyr/include/linux/ioctl.h b/zephyr/include/linux/ioctl.h
+new file mode 100644
+index 00000000..a51cf945
+--- /dev/null
++++ b/zephyr/include/linux/ioctl.h
+@@ -0,0 +1,30 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The Linux ioctl request encoding, for the device requests below.
++ */
++#ifndef _TOYBOX_ZEPHYR_LINUX_IOCTL_H
++#define _TOYBOX_ZEPHYR_LINUX_IOCTL_H
++
++#ifndef _IOC
++#define _IOC_NRBITS   8
++#define _IOC_TYPEBITS 8
++#define _IOC_SIZEBITS 14
++#define _IOC_NRSHIFT   0
++#define _IOC_TYPESHIFT (_IOC_NRSHIFT + _IOC_NRBITS)
++#define _IOC_SIZESHIFT (_IOC_TYPESHIFT + _IOC_TYPEBITS)
++#define _IOC_DIRSHIFT  (_IOC_SIZESHIFT + _IOC_SIZEBITS)
++#define _IOC_NONE  0U
++#define _IOC_WRITE 1U
++#define _IOC_READ  2U
++#define _IOC(dir, type, nr, size)                                                                   \
++	(((dir) << _IOC_DIRSHIFT) | ((type) << _IOC_TYPESHIFT) | ((nr) << _IOC_NRSHIFT) |           \
++	 ((size) << _IOC_SIZESHIFT))
++#define _IO(type, nr)        _IOC(_IOC_NONE, (type), (nr), 0)
++#define _IOR(type, nr, t)    _IOC(_IOC_READ, (type), (nr), sizeof(t))
++#define _IOW(type, nr, t)    _IOC(_IOC_WRITE, (type), (nr), sizeof(t))
++#define _IOWR(type, nr, t)   _IOC(_IOC_READ | _IOC_WRITE, (type), (nr), sizeof(t))
++#endif /* _IOC */
++
++#endif /* _TOYBOX_ZEPHYR_LINUX_IOCTL_H */
+diff --git a/zephyr/include/linux/rtc.h b/zephyr/include/linux/rtc.h
+new file mode 100644
+index 00000000..5b0bc015
+--- /dev/null
++++ b/zephyr/include/linux/rtc.h
+@@ -0,0 +1,27 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The Linux RTC device requests hwclock issues; Zephyr has no RTC device node.
++ */
++#ifndef _TOYBOX_ZEPHYR_LINUX_RTC_H
++#define _TOYBOX_ZEPHYR_LINUX_RTC_H
++
++#include <linux/ioctl.h>
++
++struct rtc_time {
++	int tm_sec;
++	int tm_min;
++	int tm_hour;
++	int tm_mday;
++	int tm_mon;
++	int tm_year;
++	int tm_wday;
++	int tm_yday;
++	int tm_isdst;
++};
++
++#define RTC_RD_TIME  _IOR('p', 0x09, struct rtc_time)
++#define RTC_SET_TIME _IOW('p', 0x0a, struct rtc_time)
++
++#endif /* _TOYBOX_ZEPHYR_LINUX_RTC_H */
+diff --git a/zephyr/include/paths.h b/zephyr/include/paths.h
+new file mode 100644
+index 00000000..db80ac5d
+--- /dev/null
++++ b/zephyr/include/paths.h
+@@ -0,0 +1,28 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <paths.h> entries toybox expects beyond what the libc provides.
++ */
++#ifndef _TOYBOX_ZEPHYR_PATHS_H
++#define _TOYBOX_ZEPHYR_PATHS_H
++
++#include_next <paths.h>
++
++#ifndef _PATH_DEFPATH
++#define _PATH_DEFPATH "/usr/bin:/bin"
++#endif
++#ifndef _PATH_STDPATH
++#define _PATH_STDPATH "/usr/bin:/bin:/usr/sbin:/sbin"
++#endif
++#ifndef _PATH_BSHELL
++#define _PATH_BSHELL "/bin/sh"
++#endif
++#ifndef _PATH_DEVNULL
++#define _PATH_DEVNULL "/dev/null"
++#endif
++#ifndef _PATH_TTY
++#define _PATH_TTY "/dev/tty"
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_PATHS_H */
+diff --git a/zephyr/include/pty.h b/zephyr/include/pty.h
+new file mode 100644
+index 00000000..748fa479
+--- /dev/null
++++ b/zephyr/include/pty.h
+@@ -0,0 +1,28 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <pty.h> for toybox's portability layer; Zephyr has no pseudo-terminals,
++ * so these only declare.
++ */
++#ifndef _TOYBOX_ZEPHYR_PTY_H
++#define _TOYBOX_ZEPHYR_PTY_H
++
++#include <sys/ioctl.h>
++#include <sys/types.h>
++#include <termios.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++int openpty(int *amaster, int *aslave, char *name, const struct termios *termp,
++	    const struct winsize *winp);
++pid_t forkpty(int *amaster, char *name, const struct termios *termp,
++	      const struct winsize *winp);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_PTY_H */
+diff --git a/zephyr/include/signal.h b/zephyr/include/signal.h
+new file mode 100644
+index 00000000..2dbe3c55
+--- /dev/null
++++ b/zephyr/include/signal.h
+@@ -0,0 +1,20 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <signal.h> additions toybox expects.
++ */
++#ifndef _TOYBOX_ZEPHYR_SIGNAL_H
++#define _TOYBOX_ZEPHYR_SIGNAL_H
++
++#include_next <signal.h>
++
++#ifndef NSIG
++#ifdef _NSIG
++#define NSIG _NSIG
++#else
++#define NSIG 32
++#endif
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_SIGNAL_H */
+diff --git a/zephyr/include/stdio.h b/zephyr/include/stdio.h
+new file mode 100644
+index 00000000..8283db5b
+--- /dev/null
++++ b/zephyr/include/stdio.h
+@@ -0,0 +1,23 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <stdio.h> additions toybox expects (implemented in zephyr/zephyr.c when
++ * the libc lacks them).
++ */
++#ifndef _TOYBOX_ZEPHYR_STDIO_H
++#define _TOYBOX_ZEPHYR_STDIO_H
++
++#include_next <stdio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++int dprintf(int fd, const char *format, ...);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_STDIO_H */
+diff --git a/zephyr/include/sys/ioctl.h b/zephyr/include/sys/ioctl.h
+new file mode 100644
+index 00000000..f0f194e2
+--- /dev/null
++++ b/zephyr/include/sys/ioctl.h
+@@ -0,0 +1,34 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <sys/ioctl.h> additions toybox expects: the terminal window size and
++ * controlling terminal requests and the window size structure (Linux ABI
++ * values).
++ */
++#ifndef _TOYBOX_ZEPHYR_SYS_IOCTL_H
++#define _TOYBOX_ZEPHYR_SYS_IOCTL_H
++
++#include_next <sys/ioctl.h>
++
++struct winsize {
++	unsigned short ws_row;
++	unsigned short ws_col;
++	unsigned short ws_xpixel;
++	unsigned short ws_ypixel;
++};
++
++#ifndef TIOCGWINSZ
++#define TIOCGWINSZ 0x5413
++#endif
++#ifndef TIOCSWINSZ
++#define TIOCSWINSZ 0x5414
++#endif
++#ifndef TIOCNOTTY
++#define TIOCNOTTY 0x5422
++#endif
++#ifndef TIOCSCTTY
++#define TIOCSCTTY 0x540e
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_SYS_IOCTL_H */
+diff --git a/zephyr/include/sys/mount.h b/zephyr/include/sys/mount.h
+new file mode 100644
+index 00000000..390cf7bb
+--- /dev/null
++++ b/zephyr/include/sys/mount.h
+@@ -0,0 +1,71 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * Linux <sys/mount.h> and <sys/statfs.h> shapes for toybox's portability
++ * layer: statfs() is implemented in zephyr/zephyr.c over statvfs(), and
++ * mount(), umount() and umount2() fail there, so mount lists the table the
++ * POSIX layer reads and mounts nothing, and umount unmounts nothing.
++ */
++#ifndef _TOYBOX_ZEPHYR_SYS_MOUNT_H
++#define _TOYBOX_ZEPHYR_SYS_MOUNT_H
++
++#include <sys/types.h>
++#include <linux/ioctl.h>
++
++struct statfs {
++	long f_type;
++	long f_bsize;
++	long f_frsize;
++	unsigned long f_blocks;
++	unsigned long f_bfree;
++	unsigned long f_bavail;
++	unsigned long f_files;
++	unsigned long f_ffree;
++	int f_fsid[2];
++	long f_namelen;
++	long f_flags;
++};
++
++#define MS_RDONLY      1
++#define MS_NOSUID      2
++#define MS_NODEV       4
++#define MS_NOEXEC      8
++#define MS_SYNCHRONOUS 16
++#define MS_REMOUNT     32
++#define MS_NOATIME     1024
++#define MS_NODIRATIME  2048
++#define MS_BIND        4096
++#define MS_MOVE        8192
++#define MS_REC         16384
++#define MS_SILENT      32768
++#define MS_UNBINDABLE  (1 << 17)
++#define MS_PRIVATE     (1 << 18)
++#define MS_SLAVE       (1 << 19)
++#define MS_SHARED      (1 << 20)
++#define MS_RELATIME    (1 << 21)
++
++#define MNT_FORCE       1
++#define MNT_DETACH      2
++#define MNT_EXPIRE      4
++#define UMOUNT_NOFOLLOW 8
++
++/* the block device request mount falls back to; there is no block device node */
++#define BLKROSET _IO(0x12, 93)
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++int statfs(const char *path, struct statfs *buf);
++int fstatfs(int fd, struct statfs *buf);
++int mount(const char *source, const char *target, const char *fstype,
++	  unsigned long flags, const void *data);
++int umount(const char *target);
++int umount2(const char *target, int flags);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_SYS_MOUNT_H */
+diff --git a/zephyr/include/sys/reboot.h b/zephyr/include/sys/reboot.h
+new file mode 100644
+index 00000000..2a7aaccc
+--- /dev/null
++++ b/zephyr/include/sys/reboot.h
+@@ -0,0 +1,24 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The reboot() interface the reboot command calls; it fails in zephyr/zephyr.c, a user-mode process does not reset the system.
++ */
++#ifndef _TOYBOX_ZEPHYR_SYS_REBOOT_H
++#define _TOYBOX_ZEPHYR_SYS_REBOOT_H
++
++#define RB_AUTOBOOT    0x01234567
++#define RB_HALT_SYSTEM 0xcdef0123
++#define RB_POWER_OFF   0x4321fedc
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++int reboot(int cmd);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_SYS_REBOOT_H */
+diff --git a/zephyr/include/sys/syscall.h b/zephyr/include/sys/syscall.h
+new file mode 100644
+index 00000000..2d63f43d
+--- /dev/null
++++ b/zephyr/include/sys/syscall.h
+@@ -0,0 +1,22 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <sys/syscall.h>: Zephyr has no raw Linux syscall numbers; toybox only
++ * needs the header and a syscall() that fails.
++ */
++#ifndef _TOYBOX_ZEPHYR_SYS_SYSCALL_H
++#define _TOYBOX_ZEPHYR_SYS_SYSCALL_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* always fails with ENOSYS; toybox only reaches it on Linux */
++long syscall(long number, ...);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_SYS_SYSCALL_H */
+diff --git a/zephyr/include/sys/time.h b/zephyr/include/sys/time.h
+new file mode 100644
+index 00000000..ff3103b2
+--- /dev/null
++++ b/zephyr/include/sys/time.h
+@@ -0,0 +1,17 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The timezone structure hwclock fills; the POSIX layer's <sys/time.h> declares it and defines nothing.
++ */
++#ifndef _TOYBOX_ZEPHYR_SYS_TIME_H
++#define _TOYBOX_ZEPHYR_SYS_TIME_H
++
++#include_next <sys/time.h>
++
++struct timezone {
++	int tz_minuteswest;
++	int tz_dsttime;
++};
++
++#endif /* _TOYBOX_ZEPHYR_SYS_TIME_H */
+diff --git a/zephyr/include/sys/timex.h b/zephyr/include/sys/timex.h
+new file mode 100644
+index 00000000..536cacad
+--- /dev/null
++++ b/zephyr/include/sys/timex.h
+@@ -0,0 +1,28 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The Linux <sys/timex.h> shape sntp -a calls: adjtimex() fails in zephyr/zephyr.c, the clock has
++ * no gradual adjustment. sntp's query, and its -s that sets the clock, need none of it.
++ */
++#ifndef _TOYBOX_ZEPHYR_SYS_TIMEX_H
++#define _TOYBOX_ZEPHYR_SYS_TIMEX_H
++
++#define ADJ_OFFSET_SINGLESHOT 0x8001
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct timex {
++	unsigned int modes;
++	long offset;
++};
++
++int adjtimex(struct timex *buf);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_SYS_TIMEX_H */
+diff --git a/zephyr/include/sys/ttydefaults.h b/zephyr/include/sys/ttydefaults.h
+new file mode 100644
+index 00000000..2430a6ec
+--- /dev/null
++++ b/zephyr/include/sys/ttydefaults.h
+@@ -0,0 +1,32 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * BSD <sys/ttydefaults.h>: the conventional control character values.
++ */
++#ifndef _TOYBOX_ZEPHYR_SYS_TTYDEFAULTS_H
++#define _TOYBOX_ZEPHYR_SYS_TTYDEFAULTS_H
++
++#define CTRL(x) ((x) & 037)
++#define CEOF    CTRL('d')
++#define CEOL    255
++#define CERASE  0177
++#define CINTR   CTRL('c')
++#define CKILL   CTRL('u')
++#define CMIN    1
++#define CQUIT   034
++#define CSUSP   CTRL('z')
++#define CTIME   0
++#define CDSUSP  CTRL('y')
++#define CSTART  CTRL('q')
++#define CSTOP   CTRL('s')
++#define CLNEXT  CTRL('v')
++#define CDISCARD CTRL('o')
++#define CWERASE CTRL('w')
++#define CREPRINT CTRL('r')
++#define CEOT    CEOF
++#define CBRK    CEOL
++#define CRPRNT  CREPRINT
++#define CFLUSH  CDISCARD
++
++#endif /* _TOYBOX_ZEPHYR_SYS_TTYDEFAULTS_H */
+diff --git a/zephyr/include/termios.h b/zephyr/include/termios.h
+new file mode 100644
+index 00000000..431ee097
+--- /dev/null
++++ b/zephyr/include/termios.h
+@@ -0,0 +1,38 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * <termios.h> additions toybox expects: BSD flag bits Zephyr's terminal
++ * layer does not implement (defined as no-ops) and the BSD convenience
++ * functions (implemented in zephyr/zephyr.c).
++ */
++#ifndef _TOYBOX_ZEPHYR_TERMIOS_H
++#define _TOYBOX_ZEPHYR_TERMIOS_H
++
++#include_next <termios.h>
++
++#ifndef IUTF8
++#define IUTF8 0
++#endif
++#ifndef ECHOCTL
++#define ECHOCTL 0
++#endif
++#ifndef ECHOKE
++#define ECHOKE 0
++#endif
++#ifndef IXANY
++#define IXANY 0
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++void cfmakeraw(struct termios *termios_p);
++int cfsetspeed(struct termios *termios_p, speed_t speed);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_TERMIOS_H */
+diff --git a/zephyr/include/time.h b/zephyr/include/time.h
+new file mode 100644
+index 00000000..ec74b86a
+--- /dev/null
++++ b/zephyr/include/time.h
+@@ -0,0 +1,23 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * The XSI tzset() globals hwclock reads; zephyr/zephyr.c defines them as UTC, there is no zone database.
++ */
++#ifndef _TOYBOX_ZEPHYR_TIME_H
++#define _TOYBOX_ZEPHYR_TIME_H
++
++#include_next <time.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++extern long timezone;
++extern int daylight;
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _TOYBOX_ZEPHYR_TIME_H */
+diff --git a/zephyr/llext_main.c b/zephyr/llext_main.c
+new file mode 100644
+index 00000000..39408dcc
+--- /dev/null
++++ b/zephyr/llext_main.c
+@@ -0,0 +1,17 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ */
++
++#include <zephyr/llext/symbol.h>
++
++/*
++ * The exec image ABI: the extension exports main() as its entry point, and
++ * the loader binds the environ it exports to the environment it is entered
++ * with, as a C runtime would.
++ */
++extern int main(int argc, char **argv);
++LL_EXTENSION_SYMBOL(main);
++
++char **environ;
++LL_EXTENSION_SYMBOL(environ);
+diff --git a/zephyr/toybox.frag b/zephyr/toybox.frag
+new file mode 100644
+index 00000000..4d63e0f4
+--- /dev/null
++++ b/zephyr/toybox.frag
+@@ -0,0 +1,83 @@
++# toybox miniconfig for Zephyr, applied over defconfig (KCONFIG_ALLCONFIG):
++# every command toybox builds by default is in unless it is listed here
++# CONFIG_TOYBOX_SUID is not set
++# CONFIG_TOYBOX_ZHELP is not set
++CONFIG_TOYBOX_FLOAT=y
++CONFIG_SH=y
++
++# libcrypt and /etc/shadow
++# CONFIG_MKPASSWD is not set
++# CONFIG_LOGIN is not set
++# CONFIG_SU is not set
++# CONFIG_PASSWD is not set
++# CONFIG_CHSH is not set
++# CONFIG_SULOGIN is not set
++
++# Linux kernel interfaces: block devices, kernel modules, namespaces, swap,
++# watchdog, consoles, sound, loop and network block devices, inotify,
++# extended attributes, rfkill, tun/tap, VLANs, SCSI, the kernel log,
++# ioctl-driven network configuration, the resolver library and serial device
++# nodes. mount, umount, reboot, hwclock, sntp -a and the gpio* and i2c*
++# commands are built against the Linux shapes in zephyr/include and fail at
++# the call or at the device node.
++# CONFIG_BLKDISCARD is not set
++# CONFIG_BLOCKDEV is not set
++# CONFIG_CHATTR is not set
++# CONFIG_CHVT is not set
++# CONFIG_DEALLOCVT is not set
++# CONFIG_DMESG is not set
++# CONFIG_EJECT is not set
++# CONFIG_FREERAMDISK is not set
++# CONFIG_FSFREEZE is not set
++# CONFIG_HOST is not set
++# CONFIG_IFCONFIG is not set
++# CONFIG_INOTIFYD is not set
++# CONFIG_INSMOD is not set
++# CONFIG_IONICE is not set
++# CONFIG_IORENICE is not set
++# CONFIG_LOSETUP is not set
++# CONFIG_LSATTR is not set
++# CONFIG_MICROCOM is not set
++# CONFIG_MIX is not set
++# CONFIG_NBD_CLIENT is not set
++# CONFIG_NETSTAT is not set
++# CONFIG_NSENTER is not set
++# CONFIG_ONEIT is not set
++# CONFIG_OPENVT is not set
++# CONFIG_PARTPROBE is not set
++# CONFIG_PIVOT_ROOT is not set
++# CONFIG_RFKILL is not set
++# CONFIG_RMMOD is not set
++# CONFIG_RTCWAKE is not set
++# CONFIG_SETFATTR is not set
++# CONFIG_SWAPOFF is not set
++# CONFIG_SWAPON is not set
++# CONFIG_TUNCTL is not set
++# CONFIG_UCLAMPSET is not set
++# CONFIG_UNSHARE is not set
++# CONFIG_VCONFIG is not set
++# CONFIG_WATCHDOG is not set
++
++# C library and system interfaces the POSIX layer does not provide: flock(),
++# iconv(), personality(), pivot_root() and readahead(); nice() is declared
++# but not implemented
++# CONFIG_NICE is not set
++# CONFIG_FLOCK is not set
++# CONFIG_ICONV is not set
++# CONFIG_LINUX32 is not set
++# CONFIG_SWITCH_ROOT is not set
++# CONFIG_READAHEAD is not set
++
++# /proc and /sys, the utmp database, sysinfo(), resource limits and process
++# priorities
++# CONFIG_FREE is not set
++# CONFIG_IOTOP is not set
++# CONFIG_PGREP is not set
++# CONFIG_PKILL is not set
++# CONFIG_PS is not set
++# CONFIG_RENICE is not set
++# CONFIG_TOP is not set
++# CONFIG_ULIMIT is not set
++# CONFIG_UPTIME is not set
++# CONFIG_W is not set
++# CONFIG_WHO is not set
+diff --git a/zephyr/zephyr.c b/zephyr/zephyr.c
+new file mode 100644
+index 00000000..3387126d
+--- /dev/null
++++ b/zephyr/zephyr.c
+@@ -0,0 +1,348 @@
++/*
++ * SPDX-License-Identifier: 0BSD
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * Functions toybox relies on that the Zephyr libc and POSIX layer lack.
++ */
++
++#include <errno.h>
++#include <grp.h>
++#include <libgen.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mount.h>
++#include <sys/reboot.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <sys/syscall.h>
++#include <sys/time.h>
++#include <sys/timex.h>
++#include <sys/uio.h>
++#include <termios.h>
++#include <time.h>
++#include <unistd.h>
++
++/* the XSI tzset() globals: UTC, there is no zone database */
++long timezone;
++int daylight;
++
++/* the whole buffer, in as many writes as it takes */
++static ssize_t write_all(int fd, const void *buf, size_t len)
++{
++	const char *p = buf;
++	size_t done = 0;
++
++	while (done < len) {
++		ssize_t n = write(fd, p + done, len - done);
++
++		if (n < 0) {
++			return (done > 0) ? (ssize_t)done : -1;
++		}
++		done += n;
++	}
++
++	return done;
++}
++
++int dprintf(int fd, const char *format, ...)
++{
++	char stack[256];
++	char *buf = stack;
++	va_list ap;
++	va_list aq;
++	ssize_t n;
++	int len;
++
++	va_start(ap, format);
++	va_copy(aq, ap);
++	len = vsnprintf(stack, sizeof(stack), format, ap);
++	va_end(ap);
++	if (len >= (int)sizeof(stack)) {
++		buf = malloc((size_t)len + 1);
++		if (buf == NULL) {
++			va_end(aq);
++			errno = ENOMEM;
++			return -1;
++		}
++		len = vsnprintf(buf, (size_t)len + 1, format, aq);
++	}
++	va_end(aq);
++	if (len < 0) {
++		n = len;
++	} else {
++		n = write_all(fd, buf, len);
++	}
++	if (buf != stack) {
++		free(buf);
++	}
++
++	return (int)n;
++}
++
++void cfmakeraw(struct termios *t)
++{
++	t->c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
++	t->c_oflag &= ~OPOST;
++	t->c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
++	t->c_cflag &= ~(CSIZE | PARENB);
++	t->c_cflag |= CS8;
++	t->c_cc[VMIN] = 1;
++	t->c_cc[VTIME] = 0;
++}
++
++int cfsetspeed(struct termios *t, speed_t speed)
++{
++	int ret = cfsetispeed(t, speed);
++
++	return ret ? ret : cfsetospeed(t, speed);
++}
++
++long syscall(long number, ...)
++{
++	errno = ENOSYS;
++	return -1;
++}
++
++/* one identity, no supplementary groups: the primary group alone */
++int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups)
++{
++	int n = *ngroups;
++
++	*ngroups = 1;
++	if (n < 1) {
++		return -1;
++	}
++	groups[0] = group;
++
++	return 1;
++}
++
++int initgroups(const char *user, gid_t group)
++{
++	return 0;
++}
++
++/*
++ * The XSI vector I/O as one transfer: a gathered or scattered copy of the
++ * elements, so a pipe or datagram sees a single read or write. Without the
++ * memory for the copy the transfer is the first element alone, which is a
++ * short transfer, not a wrong one.
++ */
++static size_t iov_total(const struct iovec *iov, int iovcnt)
++{
++	size_t total = 0;
++
++	for (int i = 0; i < iovcnt; i++) {
++		total += iov[i].iov_len;
++	}
++
++	return total;
++}
++
++ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
++{
++	size_t total;
++	size_t off;
++	ssize_t n;
++	char *buf;
++
++	if (iovcnt < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++	if (iovcnt == 0) {
++		return 0;
++	}
++	total = iov_total(iov, iovcnt);
++	if ((iovcnt == 1) || (total == 0)) {
++		return read(fd, iov[0].iov_base, iov[0].iov_len);
++	}
++	buf = malloc(total);
++	if (buf == NULL) {
++		return read(fd, iov[0].iov_base, iov[0].iov_len);
++	}
++	n = read(fd, buf, total);
++	off = 0;
++	for (int i = 0; (i < iovcnt) && ((ssize_t)off < n); i++) {
++		size_t len = iov[i].iov_len;
++
++		if (len > (size_t)n - off) {
++			len = (size_t)n - off;
++		}
++		memcpy(iov[i].iov_base, buf + off, len);
++		off += len;
++	}
++	free(buf);
++
++	return n;
++}
++
++ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
++{
++	size_t total;
++	size_t off;
++	ssize_t n;
++	char *buf;
++
++	if (iovcnt < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++	if (iovcnt == 0) {
++		return 0;
++	}
++	total = iov_total(iov, iovcnt);
++	if ((iovcnt == 1) || (total == 0)) {
++		return write(fd, iov[0].iov_base, iov[0].iov_len);
++	}
++	buf = malloc(total);
++	if (buf == NULL) {
++		return write(fd, iov[0].iov_base, iov[0].iov_len);
++	}
++	off = 0;
++	for (int i = 0; i < iovcnt; i++) {
++		memcpy(buf + off, iov[i].iov_base, iov[i].iov_len);
++		off += iov[i].iov_len;
++	}
++	n = write(fd, buf, total);
++	free(buf);
++
++	return n;
++}
++
++/* the XSI basename(): <libgen.h> binds this definition to the plain symbol */
++char *basename(char *path)
++{
++	static char dot[] = ".";
++	char *end;
++	char *slash;
++
++	if ((path == NULL) || (*path == '\0')) {
++		return dot;
++	}
++	end = path + strlen(path) - 1;
++	while ((end > path) && (*end == '/')) {
++		*end-- = '\0';
++	}
++	if ((end == path) && (*end == '/')) {
++		return path;
++	}
++	slash = strrchr(path, '/');
++
++	return (slash == NULL) ? path : slash + 1;
++}
++
++char *dirname(char *path)
++{
++	static char dot[] = ".";
++	char *end;
++
++	if ((path == NULL) || (*path == '\0')) {
++		return dot;
++	}
++	/* past the trailing slashes, the last component and the slashes before it */
++	end = path + strlen(path) - 1;
++	while ((end > path) && (*end == '/')) {
++		end--;
++	}
++	while ((end > path) && (*end != '/')) {
++		end--;
++	}
++	if (*end != '/') {
++		return dot;
++	}
++	while ((end > path) && (*end == '/')) {
++		end--;
++	}
++	end[1] = '\0';
++
++	return path;
++}
++
++/* FIFOs are the only special files the file systems hold */
++int mknod(const char *path, mode_t mode, dev_t dev)
++{
++	if ((mode & S_IFMT) == S_IFIFO) {
++		return mkfifo(path, mode & ~S_IFMT);
++	}
++
++	errno = ((mode & S_IFMT) == 0 || (mode & S_IFMT) == S_IFREG) ? EINVAL : EPERM;
++	return -1;
++}
++
++/* the Linux statfs() shape, filled from statvfs() */
++int statfs(const char *path, struct statfs *buf)
++{
++	struct statvfs vfs;
++
++	if (statvfs(path, &vfs) < 0) {
++		return -1;
++	}
++	memset(buf, 0, sizeof(*buf));
++	buf->f_bsize = vfs.f_bsize;
++	buf->f_frsize = vfs.f_frsize;
++	buf->f_blocks = vfs.f_blocks;
++	buf->f_bfree = vfs.f_bfree;
++	buf->f_bavail = vfs.f_bavail;
++	buf->f_files = vfs.f_files;
++	buf->f_ffree = vfs.f_ffree;
++	buf->f_namelen = vfs.f_namemax;
++	buf->f_flags = vfs.f_flag;
++
++	return 0;
++}
++
++/* the host name is the kernel's to set */
++int sethostname(const char *name, size_t len)
++{
++	errno = EPERM;
++	return -1;
++}
++
++int chroot(const char *path)
++{
++	errno = ENOSYS;
++	return -1;
++}
++
++int settimeofday(const struct timeval *tv, const void *tz)
++{
++	errno = ENOSYS;
++	return -1;
++}
++
++/* the clock has no gradual adjustment */
++int adjtimex(struct timex *buf)
++{
++	errno = ENOSYS;
++	return -1;
++}
++
++/* the file systems are mounted by the application; mount lists them */
++int mount(const char *source, const char *target, const char *fstype, unsigned long flags,
++	  const void *data)
++{
++	errno = ENOTSUP;
++	return -1;
++}
++
++int umount(const char *target)
++{
++	errno = ENOTSUP;
++	return -1;
++}
++
++int umount2(const char *target, int flags)
++{
++	errno = ENOTSUP;
++	return -1;
++}
++
++/* a user-mode process does not reset the system */
++int reboot(int cmd)
++{
++	errno = EPERM;
++	return -1;
++}
