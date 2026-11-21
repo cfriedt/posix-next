@@ -16,6 +16,7 @@
 #include <ifaddrs.h>
 #include <libgen.h>
 #include <limits.h>
+#include <mntent.h>
 #include <monetary.h>
 #include <mqueue.h>
 #include <net/if.h>
