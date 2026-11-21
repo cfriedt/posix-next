@@ -4964,6 +4964,30 @@ patches:
       path "/" before looking for a mount there. It now looks, and ZVFS reports
       the file system mounted at the root; the synthetic root remains the
       answer when nothing is.
+  - path: zephyr/zvfs-readmount.patch
+    sha256sum: f8bfc9f275e10cf4692a3c2dc9cb3bf9010b5fce6ffc001f5126d93f86e2459a
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-11-20
+    upstreamable: true
+    comments: |
+      Read the mount table through ZVFS: zvfs_readmount() walks the kernel's
+      list of mounted file systems one entry per call, reporting the mount
+      point, the file system type by its conventional name (vfat, littlefs,
+      ext2, tmpfs, ...) and whether the mount is read-only, over fs_readmount()
+      and a new fs_mount_type() beside fs_mount_flags(). The ZVFS and file
+      system test suites cover both.
+  - path: zephyr/libc-mntent-shim.patch
+    sha256sum: 9d0611a8a6ed633a7674ecb4802b1207025bf3372c97a07aa712f29dd41403b2
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-11-20
+    upstreamable: true
+    comments: |
+      Route <mntent.h> to the module for Picolibc and Newlib, which have no such
+      header, as the other headers the module owns are routed.
   - path: zephyr/libc-libgen-ftw-header-shims.patch
     sha256sum: ba51c624dfb2ff38e9b22598e1665a0b4575b6cb1980bce8409505eb7488d613
     module: zephyr
@@ -5002,215 +5026,6 @@ patches:
       module implements over the native net_if API. Neither toolchain libc
       ships the header; the minimal libc resolves it through the module
       include path directly.
-  - path: stress-ng/stress-ng-zephyr-module.patch
-    sha256sum: 5f8cf161fffc206b7f5929639f9d6979739897f0ae989959997cb7237e9a8db9
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-10-09
-    upstreamable: true
-    comments: |
-      The Zephyr module glue the stress-ng fork does not carry itself (its
-      zephyr branch holds only module.yml and license-only Kconfig and
-      CMakeLists): the umbrella CONFIG_STRESS_NG with the option groups the
-      stress-ng core needs, one generated Kconfig symbol per stressor with
-      hidden STRESS_NG_NEEDS_<group> aggregators that select the POSIX
-      Option Groups the enabled stressors exercise (hundreds of per-stressor
-      selects overflow Kconfig's reverse-dependency recursion), the library
-      build of the core and the selected stressors, a generated config.h
-      whose HAVE_* probes are gated on the CONFIG_POSIX_* symbols and the
-      architecture, and the in-process runner: stress_ng_run() runs one
-      stressor instance on a dedicated thread in place of the forked child,
-      with alarm() plus a kernel timer bounding the run, the stressor's
-      signals unmasked, verify mode on and the OOM wrapper inlined. The
-      runner then waits for the children the stressor left behind, which a
-      forked stressor would have left to init.
-      The runner takes its SIGALRM handler down only after blocking the
-      signal, cancelling the alarm and draining what is queued: an alarm
-      that fired after the stop would otherwise be delivered under the
-      restored default disposition and terminate the test process.
-      The wide-character functions are configured with
-      POSIX_C_LANG_WIDE_CHAR, the eventfd stressor forks and sizes two
-      event file descriptors, vfork/vforkmany are not enabled (Zephyr
-      does not support vfork()), and sched_getaffinity()/sched_setaffinity()
-      come with POSIX_NON_PORTABLE for the affinity and yield stressors.
-      The fault-class stressors that pass once faults generate signals are
-      enabled: sigsegv, sigbus, sigill, sigtrap, sigfpe, misaligned, stack,
-      mprotect, get, vm-segv and fd-abuse, each selecting the groups it uses.
-      Every stressor is classified in zephyr/scripts/requirements.json and the
-      generated Kconfig, cmake and stressor table follow: the enabled set is exactly
-      the set that runs in a scenario. The ones not enabled carry their reason:
-      stress-ng's own "not implemented on this system" stub for Linux-only
-      interfaces or XSI functions posix-next does not have, no /dev/urandom, no hard
-      links on tmpfs, no read-only file system, mappings larger than the targets,
-      PROT_EXEC anonymous memory, cache geometry from /sys, running as root, mseal,
-      rdrand, vfork(), and mmapaddr/mmapfixed for MAP_FIXED, which zvfs does not
-      support yet. Stressors a later option group makes possible are enabled by a patch of
-      their own after it. The runner also waits, bounded, for the processes a
-      stressor daemonizes and init adopts, so a stressor leaves no live child behind.
-  - path: stress-ng/stress-ng-zephyr-platform.patch
-    sha256sum: b6eb6fc8b92e3ea0fbe749332d958cb85898075f7964bafaa3088792a848563c
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-10-09
-    upstreamable: true
-    comments: |
-      Port stress-ng's platform layer to Zephyr, each change upstreamable:
-      guard STRESS_PROCS_MAX and ALWAYS_INLINE, no mlocked_text section, text
-      bounds from the linker's __text_region_start/end, HAVE_GETRUSAGE and
-      HAVE_SETHOSTNAME probes and guards, portability guards for d_reclen,
-      si_value.sival_ptr and struct rlimit, pr_fail_reset() for a
-      process-lifetime failure counter, a CPUID max-leaf check before trusting
-      feature flags, a scratch file in the temp directory in place of /dev/zero
-      and /dev/null (zero, null, dup), the temp path instead of "/" as the
-      probed mount point, ESRCH accepted from kill(-1, 0) when no other
-      process exists, bounded on-stack bookkeeping for pthread and dirdeep,
-      a private name for the RISC-V CBO byte swap, the rdtime probe (which
-      catches SIGILL) left out, and skips rather than failures when stream or
-      mergesort cannot map their buffers, the fork stressor counting the
-      child it forked as the run ended so that it is waited for, the
-      daemon stressor's /dev/null stand-in, and the eventfd stressor built
-      on Zephyr although the C library is not glibc 2.8 or later.
-  - path: stress-ng/stress-ng-metamix-honours-minimize.patch
-    sha256sum: 5730ebf2afdeda88b4159b65609d80745e0b786cc5b313f7380355960e36e0b9
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-05
-    upstreamable: true
-    comments: |
-      The metamix stressor honours --minimize and --maximize for its file
-      size, as bigheap, shm and the other sized stressors do: without an
-      explicit --metamix-bytes it wrote the 1 MiB default in each of its
-      sixteen processes, with fdatasync() after every chunk, and finished no
-      bogo op within the small targets' budget (0 in 30 s on qemu_riscv64
-      under icount, 80 in 32 s on qemu_cortex_a53). With the 512-byte minimum
-      it passes on both.
-  - path: stress-ng/stress-ng-memthrash-sse4-fallback-returns.patch
-    sha256sum: f9867df8ed2c370951d3e1af3f45bba332e4ffbbc53a0d0785fbcc7a27255ac0
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-05
-    upstreamable: true
-    comments: |
-      The memthrash copy128nt method calls the plain copy128 fallback when the
-      CPU has no SSE4.1 but did not return afterwards, so it went on into its
-      movntdqa loop and took an invalid-opcode fault (qemu_x86_64's CPU model
-      has no SSE4.1). The fallback now returns.
-  - path: stress-ng/stress-ng-memthrash-matrix-size-at-build-time.patch
-    sha256sum: 07c4b7a8103fb5bb0411511b8aaf8c5e4b3959ccdb2d0127da7ea07b490e4d8d
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-05
-    upstreamable: true
-    comments: |
-      memthrash's matrix is a compile-time size: 16K x 16K bytes, 256 MiB, which
-      no Zephyr target with a 24 MiB kernel address space (qemu_x86_64) can map;
-      the stressor retried the mmap until its time ran out and "did no work".
-      MATRIX_SIZE_MAX_SHIFT can now be set at build time; the Zephyr glue
-      builds a 4 MiB matrix under STRESS_NG_MINIMIZE (sizes 1 MiB and 4 MiB).
-  - path: stress-ng/stress-ng-wait-enabled.patch
-    sha256sum: 4710c2f1ccefca8eebe6b1a3de47ffddb8c4f64ae83fa3e2c4ca0987c33c38b6
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-03
-    upstreamable: false
-    comments: |
-      wait is enabled: with HAVE_WAIT3 and HAVE_WAIT4 in the glue config the
-      stressor counts its continues the way it does under Linux, through wait4(),
-      instead of only through waitpid(), where whether a continue landed depended on
-      the scheduling phase. Its requirements gain POSIX_NON_PORTABLE for the two
-      calls (and POSIX_THREADS, like session, for the libc it links against).
-  - path: stress-ng/stress-ng-affinity-enabled.patch
-    sha256sum: 2db8b8ba47b90b47e90b9ea6df19ddc563a93ab94506241bb118ea1f6e60a411
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-03
-    upstreamable: false
-    comments: |
-      affinity is enabled: it was compiled out for want of sched_getaffinity() and
-      sched_setaffinity(), which POSIX_NON_PORTABLE now provides (HAVE_SCHED_GETAFFINITY,
-      HAVE_SCHED_SETAFFINITY). It forks and selects POSIX_MULTI_PROCESS.
-  - path: stress-ng/stress-ng-fault-stressors-enabled.patch
-    sha256sum: 139d9458facc5b6986ea92169b2c9cb7621381d41620b3d8645769c6bac33236
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-03
-    upstreamable: false
-    comments: |
-      The fault-class stressors are enabled now that a user-mode fault generates a
-      signal on arm64, riscv and x86: fd-abuse, get, misaligned, mprotect, sigbus,
-      sigfpe, sigill, sigsegv, sigtrap and vm-segv fault on purpose and catch the
-      signal. Each selects the option groups it uses; stack waits for sigaltstack().
-  - path: stress-ng/stress-ng-altstack-stressors-enabled.patch
-    sha256sum: 6dc66a935165eedc68ae8c7b75744dc11f7118b5189feb2014b775c3767b6a16
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-04
-    upstreamable: false
-    comments: |
-      stack and bad-altstack are enabled: with XSI_SIGNALS and alternate signal
-      stacks (HAVE_SIGALTSTACK) the stack stressor handles the overflow of its own
-      stack on the stack it names, and bad-altstack points the alternate stack at
-      memory a handler cannot use and expects its child to die of SIGSEGV. Both
-      select XSI_SIGNALS.
-  - path: stress-ng/stress-ng-lockf-mknod-enabled.patch
-    sha256sum: b8b622222fb4e1d6483c7e970f4790762a1218abae36674a1adade6748c318d7
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-06
-    upstreamable: false
-    comments: |
-      lockf and mknod are enabled: XSI_FILE_SYSTEM provides lockf(), mknod()
-      and sync(), so config.h defines HAVE_LOCKF, HAVE_MKNOD and HAVE_SYNC
-      under CONFIG_XSI_FILE_SYSTEM (lockmix, filerace, fd-abuse and syscall
-      gain those paths where the group is linked), and the two stressors
-      select CONFIG_XSI and CONFIG_XSI_FILE_SYSTEM beside the groups they
-      already needed (lockf forks a contender). stress-mknod.c is built for
-      Linux only upstream; the gate admits __ZEPHYR__, since it uses nothing
-      but POSIX and its /dev scan only skips the device types. Generated glue
-      regenerated: 187 of 390 stressors enabled, 7 left waiting on XSI groups
-      (itimer, sigvtalrm, nice, resched, sigxcpu, sigxfsz, prio-inv).
-  - path: stress-ng/stress-ng-access-umask-enabled.patch
-    sha256sum: fb34080d429fc62fa34f5e86754abdf278d7e6c5bca46006ebe281436f7b92b0
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-06
-    upstreamable: false
-    comments: |
-      access and umask are enabled: the file attributes group stores modes
-      and owners now, access() checks the execute bit and a created file
-      carries the mode less the creation mask, which is what the two
-      stressors verify. access forks two contenders and uses faccessat() and
-      fchmod(), so it selects the FD groups and POSIX_MULTI_PROCESS beside
-      POSIX_FILE_ATTRIBUTES; umask needs the attributes and file system
-      groups. Generated glue regenerated: 189 of 390 stressors enabled.
-  - path: stress-ng/stress-ng-sigstop-pid-before-sigchld.patch
-    sha256sum: 0c934338f9300ea52816d2232cb5b39b693c98e249804b68bf8e84f6fd50f869
-    module: modules/lib/stress-ng
-    author: Chris Friedt
-    email: chris@fr4.co
-    date: 2026-11-08
-    upstreamable: true
-    comments: |
-      The sigstop stressor's child stops itself as soon as it runs, and the
-      parent's SIGCHLD handler only continues a child whose si_pid equals
-      stress_sigstop_pid; when the first CLD_STOPPED arrives before fork() has
-      returned and stored that pid, the handler ignores it, nothing continues
-      the child, and the parent pauses until the stop alarm: 0 bogo ops. On
-      qemu_cortex_a53 this happened deterministically once the kernel's memcpy()
-      got faster (CONFIG_LIBC_SPEED_OPTIMIZED) and the tick landed in that
-      window after a run of sigabrt or bad-altstack children. SIGCHLD is blocked
-      across the fork until the pid is stored.
   - path: zephyr/picolibc-sched-affinity.patch
     sha256sum: 7e3abfbdffe43bf2abf05ceeae04fb92ed60d5a893eefaf649d48c0c27f91fda
     module: zephyr
