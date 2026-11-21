@@ -1,0 +1,57 @@
+diff --git a/arch/riscv/core/asm_macros.inc b/arch/riscv/core/asm_macros.inc
+index 126f13621f6..7b135a32dfe 100644
+--- a/arch/riscv/core/asm_macros.inc
++++ b/arch/riscv/core/asm_macros.inc
+@@ -85,3 +85,15 @@
+ #define RV_E(op...) op
+ #define RV_I(op...) op
+ #endif
++
++/*
++ * The fence after a satp write. A table change is fenced for every ASID that
++ * can hold its translations (mmu.c) and an ASID is never reused, so a switch
++ * alone leaves nothing stale and the TLB keeps both address spaces. Another
++ * hart's table changes are not fenced here yet (mmu.c, SMP TLB shootdown).
++ */
++#ifdef CONFIG_SMP
++#define RISCV_MMU_SWITCH_FENCE sfence.vma
++#else
++#define RISCV_MMU_SWITCH_FENCE
++#endif
+diff --git a/arch/riscv/core/isr.S b/arch/riscv/core/isr.S
+index 4b56b676a20..cc31276e1d5 100644
+--- a/arch/riscv/core/isr.S
++++ b/arch/riscv/core/isr.S
+@@ -213,7 +213,7 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 	la t1, z_riscv_kernel_satp_val
+ 	lr t1, 0(t1)
+ 	csrw satp, t1
+-	sfence.vma
++	RISCV_MMU_SWITCH_FENCE
+ #endif /* CONFIG_RISCV_MMU */
+ 
+ 	/* Make sure tls pointer is sane */
+@@ -990,7 +990,7 @@ fp_trap_exit:
+ 	lr t0, ___cpu_t_current_OFFSET(s0)
+ 	lr t0, _thread_offset_to_satp(t0)
+ 	csrw satp, t0
+-	sfence.vma
++	RISCV_MMU_SWITCH_FENCE
+ #endif /* CONFIG_RISCV_MMU */
+ 
+ 	j 2f
+@@ -1037,12 +1037,12 @@ fp_trap_exit:
+  *                                uintptr_t domain_satp);
+  * Arguments: a0=entry, a1=p1, a2=p2, a3=p3, a4=user_sp, a5=domain_satp
+  *
+- * MUST live in exception.entry so that the csrw+sfence.vma+sret sequence
++ * MUST live in exception.entry so that the csrw satp + sret sequence
+  * executes from a page with PTE_USER=0 in the domain SATP.
+  */
+ SECTION_FUNC(exception.entry, z_riscv_userspace_enter)
+ 	csrw satp, a5
+-	sfence.vma
++	RISCV_MMU_SWITCH_FENCE
+ 	mv sp, a4
+ 	TRAP_RET
+ #endif /* CONFIG_RISCV_MMU */
