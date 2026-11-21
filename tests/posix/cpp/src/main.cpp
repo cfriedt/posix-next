@@ -12,6 +12,7 @@
 #include <ftw.h>
 #include <glob.h>
 #include <grp.h>
+#include <ifaddrs.h>
 #include <libgen.h>
 #include <limits.h>
 #include <monetary.h>
