@@ -1,0 +1,27 @@
+diff --git a/arch/riscv/core/fatal.c b/arch/riscv/core/fatal.c
+index 1e64cc2eae3..52c66510ac8 100644
+--- a/arch/riscv/core/fatal.c
++++ b/arch/riscv/core/fatal.c
+@@ -153,6 +153,22 @@ void z_riscv_fatal_error(unsigned int reason,
+ 
+ static bool bad_stack_pointer(struct arch_esf *esf)
+ {
++#ifdef CONFIG_RISCV_MMU_STACK_GUARD
++	/* a store to the read-only guard page at the bottom of the stack object */
++#ifdef CONFIG_USERSPACE
++	uintptr_t guard = (uintptr_t)_current->stack_obj;
++#else
++	uintptr_t guard = _current->stack_info.start - ARCH_KERNEL_STACK_RESERVED;
++#endif /* CONFIG_USERSPACE */
++	uintptr_t addr = csr_read(stval);
++
++	if (((csr_read(scause) & CONFIG_RISCV_MCAUSE_EXCEPTION_MASK) ==
++	     RISCV_EXC_STORE_PAGE_FAULT) &&
++	    (addr >= guard) && (addr < guard + CONFIG_MMU_PAGE_SIZE)) {
++		return true;
++	}
++#endif /* CONFIG_RISCV_MMU_STACK_GUARD */
++
+ #ifdef CONFIG_PMP_STACK_GUARD
+ 	/*
+ 	 * Check if the kernel stack pointer prior this exception (before
