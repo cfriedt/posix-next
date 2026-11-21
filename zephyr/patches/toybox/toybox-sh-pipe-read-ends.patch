@@ -1,0 +1,70 @@
+diff --git a/toys/pending/sh.c b/toys/pending/sh.c
+index 542b98cd..d19946a2 100644
+--- a/toys/pending/sh.c
++++ b/toys/pending/sh.c
+@@ -1466,7 +1466,22 @@ static void end_fcall(void)
+ // TODO check every caller of run_subshell for error, or syntax_error() here
+ // from pipe() failure
+ 
+-// TODO need CLOFORK? CLOEXEC doesn't help if we don't exec...
++// A forked child drops the read ends of the pipes the parent holds for the
++// next pipeline segments: FD_CLOEXEC does not close them in a child that runs
++// its command without exec, and a writer holding the read end of its own
++// output pipe never sees EPIPE. Only the shell itself ignores SIGPIPE: a child
++// looping over a builtin ends when its reader has left.
++static void close_pouts(void)
++{
++  struct sh_fcall *ff = TT.ff;
++  struct sh_blockstack *blk;
++
++  signal(SIGPIPE, SIG_DFL);
++  do for (blk = ff->blk; blk; blk = blk->next) if (blk->pout != -1) {
++    close(blk->pout);
++    blk->pout = -1;
++  } while ((ff = ff->next) != TT.ff);
++}
+ 
+ // Pass environment and command string to child shell, return PID of child
+ static int run_subshell(char *str, int len)
+@@ -1477,6 +1492,7 @@ if (DEBUG) { dprintf(2, "%d run_subshell %.*s\n", getpid(), len, str); debug_sho
+   if (CFG_TOYBOX_FORK) {
+     if ((pid = fork())<0) perror_msg("fork");
+     else if (!pid) {
++      close_pouts();
+       add_fcall()->pp = (void *)1;
+       if (str) {
+         TT.ff->source = fmemopen(str, len, "r");
+@@ -2916,6 +2932,7 @@ static void sh_exec(char **argv)
+     if (!TT.isexec) {
+       struct sh_fcall *ff;
+ 
++      close_pouts();
+       for (ff = TT.ff; ff!=TT.ff->prev; ff = ff->next)
+         if (ff->source) fclose(ff->source);
+     }
+@@ -3126,7 +3143,10 @@ if (DEBUG) { dprintf(2, "%d run command %p %s\n", getpid(), TT.ff, *pp->arg.v);
+         if (pp->pid != -1) goto done;
+         pp->pid = async = 0;
+       }
+-      if (async) signify(SIGINT, 0);
++      if (async) {
++        signify(SIGINT, 0);
++        close_pouts();
++      }
+ 
+       // This fakes lots of what toybox_main() does.
+       memcpy(&temp, &toys, jj);
+@@ -4393,7 +4413,12 @@ do_then:
+         pplist->job = ++TT.jobcnt;
+         arg_add(&TT.jobs, (void *)pplist);
+         if (dashi()) dprintf(2, "[%u] %u\n", pplist->job,pplist->pid);
+-      } else toys.exitval = wait_pipeline(pplist);
++      } else {
++        // The pipeline's processes have their ends of its pipes: holding the
++        // read end as stdin here would keep a writer from ever seeing EPIPE.
++        unredirect(&TT.ff->blk->urd);
++        toys.exitval = wait_pipeline(pplist);
++      }
+       pplist = 0;
+     }
+     if (!TT.ff || !TT.ff->pl) break;
