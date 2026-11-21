@@ -428,3 +428,23 @@ patches:
       given its lock and when its queue is flushed. Applies to v4.5.0
       unchanged. Taken for zsock_recv_lock(), which the next patch uses as
       the same change does on upstream main.
+  - path: zephyr/net-sockets-inet-wake-under-socket-lock.patch
+    sha256sum: 9ef6cbb99aa0096f5358b23ab6feef5fcc783737b71bee4e42b39715c1412476
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-30
+    upstreamable: true
+    comments: |
+      net: sockets: the accept and connect callbacks wake a waiter under
+      the socket lock. zsock_wait_data() tests the receive queue and waits
+      on the socket's condition variable with the socket lock held, and the
+      receive callback queues and signals under that lock. The accept
+      callback queued the new connection and signalled without it, and the
+      connect callback set its error and signalled without it, so a waiter
+      preempted between its test and its wait missed the signal: accept()
+      slept on with a connection queued, for good when no other arrived.
+      Both callbacks now take the lock with zsock_recv_lock() around the
+      update and the signal, the accept callback before it queues, so that
+      a close of the listening socket never finds a connection whose
+      callback is still running.

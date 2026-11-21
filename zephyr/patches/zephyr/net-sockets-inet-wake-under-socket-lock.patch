@@ -1,0 +1,42 @@
+diff --git a/subsys/net/lib/sockets/sockets_inet.c b/subsys/net/lib/sockets/sockets_inet.c
+--- a/subsys/net/lib/sockets/sockets_inet.c
++++ b/subsys/net/lib/sockets/sockets_inet.c
+@@ -284,9 +284,13 @@ static void zsock_accepted_cb(struct net_context *new_ctx,
+ 			      int status, void *user_data)
+ {
+ 	struct net_context *parent = user_data;
++	struct k_mutex *lock;
+ 
+ 	NET_DBG("parent=%p, ctx=%p, st=%d", parent, new_ctx, status);
+ 
++	/* accept() tests the queue and waits under this lock */
++	lock = zsock_recv_lock(parent);
++
+ 	if (status == 0) {
+ 		/* The callback uses these as soon as it is installed */
+ 		k_fifo_init(&new_ctx->recv_q);
+@@ -314,6 +318,8 @@ static void zsock_accepted_cb(struct net_context *new_ctx,
+ 		k_fifo_cancel_wait(&parent->recv_q);
+ 		(void)k_condvar_signal(&parent->cond.recv);
+ 	}
++
++	(void)k_mutex_unlock(lock);
+ }
+ 
+ static void zsock_received_cb(struct net_context *ctx,
+@@ -444,11 +450,15 @@ int zsock_bind_ctx(struct net_context *ctx, const struct net_sockaddr *addr,
+ static void zsock_connected_cb(struct net_context *ctx, int status, void *user_data)
+ {
+ 	if (status < 0) {
++		struct k_mutex *lock = zsock_recv_lock(ctx);
++
+ 		sock_set_error(ctx, -status);
+ 
+ 		/* Wake pending threads, if any. */
+ 		k_fifo_cancel_wait(&ctx->recv_q);
+ 		(void)k_condvar_signal(&ctx->cond.recv);
++
++		(void)k_mutex_unlock(lock);
+ 	}
+ }
+ 
