@@ -1,0 +1,47 @@
+diff --git a/toys/pending/sh.c b/toys/pending/sh.c
+index 55be137d..542b98cd 100644
+--- a/toys/pending/sh.c
++++ b/toys/pending/sh.c
+@@ -3012,9 +3012,12 @@ static struct sh_process *run_command(int local)
+ {
+   char *s, *ss;
+   struct sh_arg *arg = TT.ff->pl->arg, prefix = {0};
+-  int skiplen = 0, funk, ii, jj;
++  int skiplen = 0, funk, ii, jj, async;
+   struct sh_process *pp = xzalloc(sizeof(*pp));
+ 
++  // Piped to or from another command, or backgrounded: runs alongside the shell
++  async = local || ((s = arg->v[arg->c]) && !strcmp(s, "&"));
++
+   // Setup function and child process contexts
+   // Create new function context after resolving variables (for shift)
+   (add_fcall()->pp = pp)->refcount = 2;
+@@ -3116,6 +3119,15 @@ if (DEBUG) { dprintf(2, "%d run command %p %s\n", getpid(), TT.ff, *pp->arg.v);
+       sigjmp_buf rebound, *prebound = toys.rebound;
+       char temp[jj = offsetof(struct toy_context, rebound)];
+ 
++      // One running alongside the shell runs in a child: in this process the
++      // next pipeline segment would start only after it returned, and & would
++      // wait for it. Without fork() it runs here.
++      if (async && CFG_TOYBOX_FORK && (pp->pid = fork())) {
++        if (pp->pid != -1) goto done;
++        pp->pid = async = 0;
++      }
++      if (async) signify(SIGINT, 0);
++
+       // This fakes lots of what toybox_main() does.
+       memcpy(&temp, &toys, jj);
+       memset(&toys, 0, jj);
+@@ -3137,6 +3149,12 @@ if (DEBUG) { dprintf(2, "%d builtin", getpid()); for (int xx = 0; xx<=pp->arg.c;
+       if (toys.optargs != toys.argv+1) push_arg(&pp->delete, toys.optargs);
+       if (toys.old_umask) umask(toys.old_umask);
+       memcpy(&toys, &temp, jj);
++      // The child exits now, or after the commands the builtin queued (eval,
++      // source) have run, as a subshell's context does.
++      if (async) {
++        if (!TT.ff->source && !TT.ff->pl) _exit(pp->exit);
++        TT.ff->pp = (void *)1;
++      }
+     // Run command in new child process
+     } else if (-1==(pp->pid = xpopen_setup(pp->arg.v, 0, sh_exec))) {
+ #ifdef __ZEPHYR__
