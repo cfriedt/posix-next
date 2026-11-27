@@ -604,6 +604,10 @@ int setuid(uid_t uid);
 /**
  * @brief Suspend execution for at least the specified number of seconds.
  * @ingroup posix_option_group_multi_process
+ * @param seconds Number of seconds to sleep.
+ * @return 0, or the unslept seconds, rounded up, when a signal handler ended the sleep. A
+ *         handler ends it whether or not it was installed with @c SA_RESTART.
+ * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/sleep.html
  */
 unsigned int sleep(unsigned int seconds);
 #if defined(_XOPEN_SOURCE) || defined(__DOXYGEN__)

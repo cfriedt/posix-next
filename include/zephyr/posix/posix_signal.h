@@ -551,7 +551,10 @@ int sigsuspend(const sigset_t *set);
  * @param set     Set of signals to wait for.
  * @param info    Output: information about the accepted signal, or NULL.
  * @param timeout Maximum time to wait.
- * @return Signal number on success, or -1 with errno set on failure.
+ * @return Signal number on success, or -1 with errno set on failure: @c EINTR when the handler
+ *         of a signal outside @p set interrupted the wait. After a handler installed with
+ *         @c SA_RESTART the wait goes on, to its original end, unless @c CONFIG_SIGNAL_TIMEDWAIT_RESTART is
+ *         disabled or @p set is empty.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/sigtimedwait.html
  */
 int sigtimedwait(const sigset_t *ZRESTRICT set, siginfo_t *ZRESTRICT info,
@@ -574,7 +577,10 @@ int sigwait(const sigset_t *ZRESTRICT set, int *ZRESTRICT sig);
  * @ingroup posix_option_group_realtime_signals
  * @param set  Set of signals to wait for.
  * @param info Output: information about the accepted signal, or NULL.
- * @return Signal number on success, or -1 with errno set on failure.
+ * @return Signal number on success, or -1 with errno set on failure: @c EINTR when the handler
+ *         of a signal outside @p set interrupted the wait. After a handler installed with
+ *         @c SA_RESTART the wait goes on, unless @c CONFIG_SIGNAL_TIMEDWAIT_RESTART is
+ *         disabled or @p set is empty.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/sigwaitinfo.html
  */
 int sigwaitinfo(const sigset_t *ZRESTRICT set, siginfo_t *ZRESTRICT info);
