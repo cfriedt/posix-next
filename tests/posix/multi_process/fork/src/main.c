@@ -136,6 +136,56 @@ static void fork_kill(void)
 	zassert_equal(WTERMSIG(status), SIGKILL);
 }
 
+#ifdef CONFIG_PROCESS_STOP
+/*
+ * A stop halts a child wherever it is: spinning in user space, or asleep, whose sleep goes on
+ * through the stop and does not fail when the child is continued.
+ */
+static void fork_stop(void)
+{
+	const struct timespec tick = {.tv_nsec = 100 * NSEC_PER_MSEC};
+	const struct timespec past_sleep = {.tv_sec = 1, .tv_nsec = 200 * NSEC_PER_MSEC};
+	int status = -1;
+	pid_t pid;
+
+	pid = fork();
+	zassert_true(pid >= 0, "fork failed: %d", errno);
+	if (pid == 0) {
+		/* preemptible, so that a parent on the same CPU runs while it spins */
+		k_thread_priority_set(k_current_get(), K_LOWEST_APPLICATION_THREAD_PRIO);
+		while (true) {
+			/* never enters the kernel */
+		}
+	}
+	zassert_ok(nanosleep(&tick, NULL));
+	zassert_ok(kill(pid, SIGSTOP));
+	zassert_equal(waitpid(pid, &status, WUNTRACED), pid);
+	zassert_true(WIFSTOPPED(status), "the spinning child did not stop (status %#x)", status);
+	zassert_equal(WSTOPSIG(status), SIGSTOP);
+	zassert_ok(kill(pid, SIGCONT));
+	zassert_ok(kill(pid, SIGKILL));
+	zassert_equal(waitpid(pid, &status, 0), pid);
+	zassert_true(WIFSIGNALED(status) && (WTERMSIG(status) == SIGKILL), "status %#x", status);
+
+	pid = fork();
+	zassert_true(pid >= 0, "fork failed: %d", errno);
+	if (pid == 0) {
+		/* scalar arguments only in a fork child (see the fork model's deviations) */
+		_exit((sleep(1) == 0) ? 7 : 1);
+	}
+	zassert_ok(nanosleep(&tick, NULL));
+	zassert_ok(kill(pid, SIGSTOP));
+	zassert_equal(waitpid(pid, &status, WUNTRACED), pid);
+	zassert_true(WIFSTOPPED(status), "the sleeping child did not stop (status %#x)", status);
+	/* the sleep ends while the child is stopped */
+	zassert_ok(nanosleep(&past_sleep, NULL));
+	zassert_ok(kill(pid, SIGCONT));
+	zassert_equal(waitpid(pid, &status, 0), pid);
+	zassert_true(WIFEXITED(status), "status %#x", status);
+	zassert_equal(WEXITSTATUS(status), 7, "the sleep failed after the stop");
+}
+#endif /* CONFIG_PROCESS_STOP */
+
 static ZTEST_DMEM volatile unsigned int atfork_stages;
 
 static void atfork_prepare(void)
@@ -305,6 +355,9 @@ ZTEST_USER(posix_fork, test_fork)
 	fork_atfork();
 	fork_kill();
 	fork_kill_exiting();
+#ifdef CONFIG_PROCESS_STOP
+	fork_stop();
+#endif /* CONFIG_PROCESS_STOP */
 }
 
 ZTEST_SUITE(posix_fork, NULL, NULL, NULL, NULL, NULL);
