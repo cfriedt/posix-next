@@ -1,0 +1,528 @@
+diff --git a/include/zephyr/kernel/process.h b/include/zephyr/kernel/process.h
+--- a/include/zephyr/kernel/process.h
++++ b/include/zephyr/kernel/process.h
+@@ -280,12 +280,6 @@ struct k_process {
+ 	int wstatus;
+ 	/** Threads pending in k_waitpid() on this process's children */
+ 	_wait_q_t waitq;
+-#ifdef CONFIG_PROCESS_STOP
+-	/** The member delivering the stop pends here until the process is continued */
+-	_wait_q_t stopq;
+-	/** Count of continues; a stop in progress compares it before pending */
+-	atomic_t stop_gen;
+-#endif /* CONFIG_PROCESS_STOP */
+ 	/** Node in the kernel's registry of live process records */
+ 	sys_dnode_t active_node;
+ #ifdef CONFIG_SCHED_THREAD_USAGE
+@@ -299,6 +293,12 @@ struct k_process {
+ 	atomic_t sig_pending;
+ 	/** The group kill that last queued to this process */
+ 	uint32_t kill_gen;
++#ifdef CONFIG_PROCESS_STOP
++	/** Continues generated so far: a stop signal generated or claimed before the latest is
++	 * void
++	 */
++	uint32_t cont_gen;
++#endif /* CONFIG_PROCESS_STOP */
+ 	/** Disposition of every member thread for signal n at index n - 1; all-zero is the default */
+ 	struct k_sig_action sig_actions[MAX(SIGNAL_SET_SIZE, 1)];
+ #endif /* CONFIG_SIGNAL */
+diff --git a/include/zephyr/kernel/signal.h b/include/zephyr/kernel/signal.h
+--- a/include/zephyr/kernel/signal.h
++++ b/include/zephyr/kernel/signal.h
+@@ -281,6 +281,10 @@ struct k_sig_ctx {
+ 	uint64_t deadline;
+ 	/** A K_SIG_KILL reached the thread: it ends at its next return to user mode */
+ 	bool killed;
++#ifdef CONFIG_PROCESS_STOP
++	/** A stop of the thread's process halted it: a continue resumes it */
++	bool stopped;
++#endif /* CONFIG_PROCESS_STOP */
+ 	struct k_sig_set restore; /**< Signal mask to restore after handling signal */
+ 	/** The mask a system call put in place for its wait: back when the call returns (internal) */
+ 	struct k_sig_set saved;
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -194,7 +194,9 @@ bool z_process_kill(struct k_process *proc);
+ int z_process_record_free(struct k_process *proc);
+ int z_process_id_number(struct k_process *proc);
+ #ifdef CONFIG_PROCESS_STOP
+-void z_process_stop_self(int sig);
++/* stop @a proc with @a sig where each member is, the caller last when it is one */
++/* stop proc for sig, unless a continue was generated since its count was cont_gen */
++void z_process_stop(struct k_process *proc, int sig, uint32_t cont_gen);
+ void z_process_continue(struct k_process *proc);
+ bool z_sig_is_pending(struct k_thread *tid, int signo);
+ void z_sig_process_discard(struct k_process *proc, const struct k_sig_set *set);
+@@ -851,6 +853,12 @@ struct k_sig_wake {
+ 	struct k_process *proc;
+ 	struct k_poll_signal *wait_sig;
+ 	int signo;
++	/* the signal stops tid's process in place: it was not queued */
++	bool stop;
++#ifdef CONFIG_PROCESS_STOP
++	/* the process's continue count when the stop signal was generated */
++	uint32_t cont_gen;
++#endif /* CONFIG_PROCESS_STOP */
+ };
+ 
+ void z_sig_wake(struct k_sig_wake *wake);
+diff --git a/kernel/process.c b/kernel/process.c
+--- a/kernel/process.c
++++ b/kernel/process.c
+@@ -76,8 +76,7 @@ static struct k_session z_session_reserved[RESERVED_NUM];
+ 	.leader = (k_tid_t)&(proc), .threads = SYS_DLIST_STATIC_INIT(&(proc).threads),             \
+ 	.pgrp = &z_pgrp_reserved[i],                                                               \
+ 	.pgrp_node = {.next = &z_pgrp_reserved[i].members, .prev = &z_pgrp_reserved[i].members},   \
+-	.state = K_PROCESS_ACTIVE, .waitq = Z_WAIT_Q_INIT(&(proc).waitq)                           \
+-	IF_ENABLED(CONFIG_PROCESS_STOP, (, .stopq = Z_WAIT_Q_INIT(&(proc).stopq)))
++	.state = K_PROCESS_ACTIVE, .waitq = Z_WAIT_Q_INIT(&(proc).waitq)
+ 
+ static struct k_session z_session_reserved[RESERVED_NUM] = {
+ 	RESERVED_SESSION(RESERVED_IDLE, z_proc_idle),
+@@ -250,10 +249,6 @@ void z_kernel_process_init_one(struct k_process *proc, struct k_process *parent)
+ 	sys_dlist_init(&proc->children);
+ 	sys_dlist_init(&proc->threads);
+ 	z_waitq_init(&proc->waitq);
+-#ifdef CONFIG_PROCESS_STOP
+-	z_waitq_init(&proc->stopq);
+-	atomic_clear(&proc->stop_gen);
+-#endif /* CONFIG_PROCESS_STOP */
+ 	proc->state = K_PROCESS_ACTIVE;
+ #ifdef CONFIG_USERSPACE
+ 	proc->perm_index = z_process_perm_index_alloc();
+@@ -1013,17 +1008,22 @@ static bool sig_is_stop(int signo)
+ 	       (signo == K_SIG_TTOU);
+ }
+ 
+-/* the caller holds process_lock */
++/*
++ * The caller holds process_lock. A stop signal discards the pending continue; a continue, or a
++ * kill, which continues the process, discards the pending stop signals and voids one generated or
++ * claimed before it that has not stopped the process yet.
++ */
+ static void process_kill_discard_locked(struct k_process *proc, int signo)
+ {
+ 	struct k_sig_set set;
+ 
+ 	k_sig_emptyset(&set);
+-	if (signo == K_SIG_CONT) {
++	if ((signo == K_SIG_CONT) || (signo == K_SIG_KILL)) {
+ 		k_sig_addset(&set, K_SIG_STOP);
+ 		k_sig_addset(&set, K_SIG_TSTP);
+ 		k_sig_addset(&set, K_SIG_TTIN);
+ 		k_sig_addset(&set, K_SIG_TTOU);
++		proc->cont_gen++;
+ 	} else if (sig_is_stop(signo)) {
+ 		k_sig_addset(&set, K_SIG_CONT);
+ 	} else {
+@@ -1132,6 +1132,7 @@ static void process_exit_begin(struct k_process *proc, int wstatus)
+ 		}
+ #ifdef CONFIG_PROCESS_STOP
+ 		proc->flags &= ~(K_PROCESS_FLAG_STOPPED | K_PROCESS_FLAG_WSTOP_PENDING);
++		_current->base.sig.stopped = false;
+ #endif /* CONFIG_PROCESS_STOP */
+ 	}
+ 	z_thread_halt_cancel(_current);
+@@ -1208,22 +1209,18 @@ static inline int z_vrfy_k_sig_queue(k_pid_t pid, int signo, union k_sig_val val
+ 
+ #ifdef CONFIG_PROCESS_STOP
+ /*
+- * The stopping thread suspends the other members and resumes them once the
+- * process is continued; a continue only wakes it. Each member is suspended
+- * or resumed under the scheduler lock, where its membership is checked first
+- * (the scheduler lock orders ahead of process_lock, as in the thread halt
+- * path): a member that exited since the snapshot, its struct maybe reused by
+- * a thread of another process, is left alone, as is one the application
+- * suspended itself. The bounded snapshot taken under process_lock can miss a
+- * member racing its own creation; such a thread runs until the next stop
+- * signal, which POSIX permits (stop delivery is asynchronous). The stopping
+- * thread pends under process_stop_lock, which the continue takes to wake it:
+- * a continue cannot be lost between its decision to stop and the stop itself.
++ * A stop halts every member where it is, the thread that applies it last when it is a member;
++ * a continue resumes the members the stop halted. A member blocked in a wait stays pended with
++ * its timeout armed, so its call carries on when it is continued. Each member is suspended or
++ * resumed under the scheduler lock, where its membership is checked first (the scheduler lock
++ * orders ahead of process_lock, as in the thread halt path): a member that exited since the
++ * snapshot, its struct maybe reused by a thread of another process, is left alone, as is one the
++ * application suspended itself. The bounded snapshot taken under process_lock can miss a member
++ * racing its own creation; such a thread runs until the next stop signal, which POSIX permits
++ * (stop delivery is asynchronous).
+  */
+ #define PROCESS_STOP_SNAPSHOT 16
+ 
+-static struct k_spinlock process_stop_lock;
+-
+ /* suspend @a thread while it is a running member of @a proc; true if this did */
+ static bool process_member_suspend(struct k_process *proc, struct k_thread *thread)
+ {
+@@ -1231,13 +1228,15 @@ static bool process_member_suspend(struct k_process *proc, struct k_thread *thre
+ 	k_spinlock_key_t key = z_sched_spinlock_lock();
+ 
+ 	K_SPINLOCK(&process_lock) {
+-		/* not when exiting: a member halted in its exit keeps what the exit takes */
+-		member = (thread->process == proc) && (proc->state == K_PROCESS_ACTIVE);
++		/* not when exiting or continued meanwhile */
++		member = (thread->process == proc) && (proc->state == K_PROCESS_ACTIVE) &&
++			 ((proc->flags & K_PROCESS_FLAG_STOPPED) != 0);
+ 	}
+ 	if (!member || z_is_thread_suspended(thread)) {
+ 		z_sched_spinlock_unlock(key);
+ 		return false;
+ 	}
++	thread->base.sig.stopped = true;
+ 	z_thread_halt(thread, key, false);
+ 
+ 	return true;
+@@ -1252,10 +1251,11 @@ static void process_member_resume(struct k_process *proc, struct k_thread *threa
+ 	K_SPINLOCK(&process_lock) {
+ 		member = (thread->process == proc);
+ 	}
+-	if (!member || !z_is_thread_suspended(thread)) {
++	if (!member || !thread->base.sig.stopped || !z_is_thread_suspended(thread)) {
+ 		z_sched_spinlock_unlock(key);
+ 		return;
+ 	}
++	thread->base.sig.stopped = false;
+ 	z_mark_thread_as_not_suspended(thread);
+ 	z_sched_ready_locked(thread);
+ 	z_reschedule_locked(key);
+@@ -1295,41 +1295,44 @@ static int process_members_snapshot(struct k_process *proc, k_tid_t *snap, int m
+ 	return n;
+ }
+ 
+-void z_process_stop_self(int sig)
++void z_process_stop(struct k_process *proc, int sig, uint32_t cont_gen)
+ {
+ 	k_tid_t snap[PROCESS_STOP_SNAPSHOT];
+-	bool suspended[PROCESS_STOP_SNAPSHOT];
+-	struct k_process *self = NULL;
+ 	struct k_process *parent = NULL;
+-	atomic_val_t gen = 0;
+-	int n = 0;
+-	k_spinlock_key_t key;
+ 	struct k_sig_wake chld = {0};
++	bool self = false;
++	int n = 0;
+ 
+ 	K_SPINLOCK(&process_lock) {
+-		self = _current->process;
+-		if ((self == NULL) || process_is_reserved(self) ||
+-		    ((self->flags & K_PROCESS_FLAG_STOPPED) != 0) ||
+-		    z_sig_is_pending(_current, K_SIG_KILL)) {
+-			self = NULL;
++		if ((proc == NULL) || process_is_reserved(proc) ||
++		    (proc->state != K_PROCESS_ACTIVE) ||
++		    ((proc->flags & K_PROCESS_FLAG_STOPPED) != 0) ||
++		    sys_dlist_is_empty(&proc->threads) || (proc->cont_gen != cont_gen)) {
++			/* nothing to stop, an exit under way, or a continue came since the stop
++			 * signal: it is void
++			 */
++			proc = NULL;
+ 			K_SPINLOCK_BREAK;
+ 		}
+-		self->flags |= K_PROCESS_FLAG_STOPPED | K_PROCESS_FLAG_WSTOP_PENDING;
+-		self->flags &= ~K_PROCESS_FLAG_WCONT_PENDING;
+-		self->stop_sig = (uint8_t)sig;
+-		parent = self->parent;
+-		n = process_members_snapshot(self, snap, ARRAY_SIZE(snap));
+-		gen = atomic_get(&self->stop_gen);
++		proc->flags |= K_PROCESS_FLAG_STOPPED | K_PROCESS_FLAG_WSTOP_PENDING;
++		proc->flags &= ~K_PROCESS_FLAG_WCONT_PENDING;
++		proc->stop_sig = (uint8_t)sig;
++		parent = proc->parent;
++		n = process_members_snapshot(proc, snap, ARRAY_SIZE(snap));
+ 		atomic_inc(&process_wait_gen);
+-		sigchld_job_locked(self, K_WSTATUS_STOPPED(sig), K_SI_CLD_STOPPED, &chld);
++		sigchld_job_locked(proc, K_WSTATUS_STOPPED(sig), K_SI_CLD_STOPPED, &chld);
+ 	}
+ 
+-	if (self == NULL) {
++	if (proc == NULL) {
+ 		return;
+ 	}
+ 
+ 	for (int i = 0; i < n; i++) {
+-		suspended[i] = (snap[i] != _current) && process_member_suspend(self, snap[i]);
++		if (snap[i] == _current) {
++			self = true;
++		} else {
++			(void)process_member_suspend(proc, snap[i]);
++		}
+ 	}
+ 	if (parent != NULL) {
+ 		(void)z_sched_wake_all(&parent->waitq, 0, NULL);
+@@ -1340,27 +1343,19 @@ void z_process_stop_self(int sig)
+ 		z_sig_wake(&chld);
+ 	}
+ 
+-	/* last: the delivery context of the stop signal itself, unless continued meanwhile */
+-	key = k_spin_lock(&process_stop_lock);
+-	if (atomic_get(&self->stop_gen) == gen) {
+-		(void)z_pend_curr(&process_stop_lock, key, &self->stopq, K_FOREVER);
+-	} else {
+-		k_spin_unlock(&process_stop_lock, key);
+-	}
+-
+-	/* continued: the members this stop suspended run again */
+-	for (int i = 0; i < n; i++) {
+-		if (suspended[i]) {
+-			process_member_resume(self, snap[i]);
+-		}
++	if (self) {
++		/* returns once continued */
++		(void)process_member_suspend(proc, _current);
+ 	}
+ }
+ 
+ void z_process_continue(struct k_process *proc)
+ {
++	k_tid_t snap[PROCESS_STOP_SNAPSHOT];
+ 	struct k_process *parent = NULL;
+ 	bool cont = false;
+ 	struct k_sig_wake chld = {0};
++	int n = 0;
+ 
+ 	K_SPINLOCK(&process_lock) {
+ 		if ((proc->flags & K_PROCESS_FLAG_STOPPED) == 0) {
+@@ -1369,6 +1364,7 @@ void z_process_continue(struct k_process *proc)
+ 		proc->flags &= ~(K_PROCESS_FLAG_STOPPED | K_PROCESS_FLAG_WSTOP_PENDING);
+ 		proc->flags |= K_PROCESS_FLAG_WCONT_PENDING;
+ 		parent = proc->parent;
++		n = process_members_snapshot(proc, snap, ARRAY_SIZE(snap));
+ 		atomic_inc(&process_wait_gen);
+ 		cont = true;
+ 		sigchld_job_locked(proc, K_WSTATUS_CONTINUED, K_SI_CLD_CONTINUED, &chld);
+@@ -1381,10 +1377,9 @@ void z_process_continue(struct k_process *proc)
+ 		z_sig_wake(&chld);
+ 	}
+ 
+-	/* the stopping thread resumes the members it suspended */
+-	K_SPINLOCK(&process_stop_lock) {
+-		atomic_inc(&proc->stop_gen);
+-		(void)z_sched_wake_all(&proc->stopq, 0, NULL);
++	/* the members the stop halted run again */
++	for (int i = 0; i < n; i++) {
++		process_member_resume(proc, snap[i]);
+ 	}
+ 	if (parent != NULL) {
+ 		(void)z_sched_wake_all(&parent->waitq, 0, NULL);
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -29,6 +29,10 @@ struct k_sig_fifo_element {
+ #endif /* CONFIG_PROCESS */
+ 	struct k_sig_info info;
+ 	struct k_sig_action action;
++#ifdef CONFIG_PROCESS_STOP
++	/* the process's continue count when the signal was queued */
++	uint32_t cont_gen;
++#endif /* CONFIG_PROCESS_STOP */
+ };
+ 
+ /*
+@@ -329,6 +333,41 @@ void z_sig_thread_drop(struct k_thread *tid)
+ 	tid->base.sig.killed = false;
+ }
+ 
++#ifdef CONFIG_PROCESS_STOP
++/* signo stops tid's process: unblocked, and its action is the default stop */
++/* the continue count of the process a signal to tid, or to proc, is for */
++static uint32_t sig_cont_gen(k_tid_t tid, struct k_process *proc)
++{
++	if (proc == NULL) {
++		proc = tid->process;
++	}
++
++	return (proc != NULL) ? proc->cont_gen : 0U;
++}
++
++static bool sig_stops_in_place(k_tid_t tid, int signo)
++{
++	struct k_sig_action action;
++
++	if ((signo != K_SIG_STOP) && (signo != K_SIG_TSTP) && (signo != K_SIG_TTIN) &&
++	    (signo != K_SIG_TTOU)) {
++		return false;
++	}
++	if (k_sig_ismember(&tid->base.sig.mask, signo) != 0) {
++		/* it pends until unblocked, and stops the process when claimed */
++		return false;
++	}
++	if (z_sig_action(signo, NULL, &action, tid) < 0) {
++		return false;
++	}
++	if (action.handler == K_SIG_DFL) {
++		action.handler = z_sig_resolve(signo);
++	}
++
++	return action.handler == z_sig_handler_stop;
++}
++#endif /* CONFIG_PROCESS_STOP */
++
+ /* tid has signo unblocked and its action, explicit or default, is to ignore it */
+ static bool sig_ignored_unblocked(k_tid_t tid, int signo)
+ {
+@@ -566,6 +605,12 @@ static bool sig_kill_force(k_tid_t tid)
+ 
+ void z_sig_wake(struct k_sig_wake *wake)
+ {
++#ifdef CONFIG_PROCESS_STOP
++	if (wake->stop) {
++		z_process_stop(wake->tid->process, wake->signo, wake->cont_gen);
++		return;
++	}
++#endif /* CONFIG_PROCESS_STOP */
+ 	if ((wake->signo == K_SIG_KILL) && (wake->tid != NULL) && !sig_kill_force(wake->tid)) {
+ 		return;
+ 	}
+@@ -661,6 +706,20 @@ static int z_sig_queue_wake(k_pid_t pid, int signo, union k_sig_val value, int c
+ 		return 0;
+ 	}
+ 
++#ifdef CONFIG_PROCESS_STOP
++	if ((pid != NULL) && sig_stops_in_place(pid, signo)) {
++		/* the sender stops the process where it is: nothing is left to deliver */
++		w.stop = true;
++		w.cont_gen = sig_cont_gen(pid, NULL);
++		if (wake != NULL) {
++			*wake = w;
++		} else {
++			z_sig_wake(&w);
++		}
++		return 0;
++	}
++#endif /* CONFIG_PROCESS_STOP */
++
+ 	if (k_mem_slab_alloc(&k_sig_slab, (void **)&entry, K_NO_WAIT) != 0) {
+ 		LOG_DBG("no more signals to alloc");
+ 		return -EAGAIN;
+@@ -695,6 +754,9 @@ static int z_sig_queue_wake(k_pid_t pid, int signo, union k_sig_val value, int c
+ 				.timer = timer,
+ #endif /* CONFIG_TIMER_SIGNAL */
+ 			},
++#ifdef CONFIG_PROCESS_STOP
++		.cont_gen = sig_cont_gen(pid, proc),
++#endif /* CONFIG_PROCESS_STOP */
+ 	};
+ 	pos = entry - k_sig_array;
+ 
+@@ -1766,7 +1828,7 @@ int z_sig_claim(struct k_thread *tid)
+ 	if (ctx->action.handler == z_sig_handler_stop) {
+ 		/* stops here until continued, for the same reason; nothing is left to deliver */
+ 		ctx->mask = ctx->restore;
+-		ctx->action.handler(ctx->info.signo, &ctx->info, NULL);
++		z_process_stop(tid->process, ctx->info.signo, entry.cont_gen);
+ 		return 0;
+ 	}
+ #endif /* CONFIG_PROCESS_STOP */
+@@ -1788,12 +1850,14 @@ FUNC_NORETURN void z_sig_kill_self(void)
+ }
+ 
+ #ifdef CONFIG_PROCESS_STOP
++/* the default stop action, by identity: the stop is applied where its signal is generated or
++ * claimed
++ */
+ static void z_sig_handler_stop(int sig, struct k_sig_info *info, void *ucontext)
+ {
++	ARG_UNUSED(sig);
+ 	ARG_UNUSED(info);
+ 	ARG_UNUSED(ucontext);
+-
+-	z_process_stop_self(sig);
+ }
+ #endif /* CONFIG_PROCESS_STOP */
+ 
+diff --git a/tests/kernel/process/src/main.c b/tests/kernel/process/src/main.c
+--- a/tests/kernel/process/src/main.c
++++ b/tests/kernel/process/src/main.c
+@@ -1305,6 +1305,24 @@ static void kill_exit_storm(void)
+ 			     (K_WIFSIGNALED(ws) && (K_WTERMSIG(ws) == K_SIG_KILL)),
+ 			     "kill round %d status 0x%x", i, ws);
+ 	}
++	/*
++	 * A stop and a continue before the kill, the parent's delay swept so that on two CPUs
++	 * the stop meets the exit in every phase: a stop that lands on an exiting process halts
++	 * nothing, so the continue has nothing to resume and the exit completes.
++	 */
++	for (int i = 0; i < 64; i++) {
++		int ws = -1;
++
++		zassert_ok(sys_clone(&args, NULL));
++		k_busy_wait(i);
++		(void)k_kill(child, K_SIG_STOP);
++		(void)k_kill(child, K_SIG_CONT);
++		zassert_ok(k_kill(child, K_SIG_KILL));
++		zassert_ok(k_waitpid(child, NULL, &ws, 0, K_SECONDS(5)), "stop round %d", i);
++		zassert_true((K_WIFEXITED(ws) && (K_WEXITSTATUS(ws) == 0)) ||
++			     (K_WIFSIGNALED(ws) && (K_WTERMSIG(ws) == K_SIG_KILL)),
++			     "stop round %d status 0x%x", i, ws);
++	}
+ 	k_thread_priority_set(k_current_get(), prio);
+ }
+ 
+diff --git a/tests/kernel/process/user/prj.conf b/tests/kernel/process/user/prj.conf
+--- a/tests/kernel/process/user/prj.conf
++++ b/tests/kernel/process/user/prj.conf
+@@ -4,3 +4,4 @@ CONFIG_USERSPACE=y
+ CONFIG_PROCESS=y
+ CONFIG_SYS_PROCESS=y
+ CONFIG_SIGNAL=y
++CONFIG_PROCESS_STOP=y
+diff --git a/tests/kernel/process/user/src/main.c b/tests/kernel/process/user/src/main.c
+--- a/tests/kernel/process/user/src/main.c
++++ b/tests/kernel/process/user/src/main.c
+@@ -86,10 +86,52 @@ static void kill_sleeping(void)
+ 	zassert_true(K_WIFSIGNALED(ws) && (K_WTERMSIG(ws) == K_SIG_KILL), "status 0x%x", ws);
+ }
+ 
++/* a stop halts a process spinning in user mode where it is, and K_SIG_CONT resumes it */
++static void kill_stop_spinning(void)
++{
++	int ws = 0;
++	k_pid_t pid = clone_user(spin_entry);
++
++	k_msleep(100);
++	zassert_ok(k_kill(pid, K_SIG_STOP));
++	zassert_ok(k_waitpid(pid, NULL, &ws, K_PROCESS_WUNTRACED, K_SECONDS(5)),
++		   "the spinning child did not stop");
++	zassert_true(K_WIFSTOPPED(ws) && (K_WSTOPSIG(ws) == K_SIG_STOP), "status 0x%x", ws);
++	zassert_ok(k_kill(pid, K_SIG_CONT));
++	zassert_ok(k_waitpid(pid, NULL, &ws, K_PROCESS_WCONTINUED, K_SECONDS(5)));
++	zassert_true(K_WIFCONTINUED(ws), "status 0x%x", ws);
++	zassert_ok(k_kill(pid, K_SIG_KILL));
++	zassert_ok(k_waitpid(pid, NULL, &ws, 0, K_SECONDS(5)));
++	zassert_true(K_WIFSIGNALED(ws) && (K_WTERMSIG(ws) == K_SIG_KILL), "status 0x%x", ws);
++}
++
++/* a stop halts a sleeping process at once; the sleep goes on and completes once it continues */
++static void kill_stop_sleeping(void)
++{
++	int ws = 0;
++	k_pid_t pid = clone_user(sleep_entry);
++
++	k_msleep(100);
++	zassert_ok(k_kill(pid, K_SIG_STOP));
++	zassert_ok(k_waitpid(pid, NULL, &ws, K_PROCESS_WUNTRACED, K_MSEC(500)),
++		   "the sleeping child did not stop while it slept");
++	zassert_true(K_WIFSTOPPED(ws), "status 0x%x", ws);
++	/* the sleep ends while the child is stopped */
++	k_msleep(1200);
++	zassert_ok(k_kill(pid, K_SIG_CONT));
++	zassert_ok(k_waitpid(pid, NULL, &ws, 0, K_SECONDS(5)));
++	zassert_true(K_WIFEXITED(ws), "status 0x%x", ws);
++	zassert_equal(K_WEXITSTATUS(ws), SLEEP_EXIT_CODE, "the sleep failed after the stop");
++}
++
+ ZTEST(kernel_process_user, test_kill)
+ {
+ 	kill_spinning();
+ 	kill_sleeping();
++	if (IS_ENABLED(CONFIG_PROCESS_STOP)) {
++		kill_stop_spinning();
++		kill_stop_sleeping();
++	}
+ }
+ 
+ ZTEST_SUITE(kernel_process_user, NULL, NULL, NULL, NULL, NULL);
