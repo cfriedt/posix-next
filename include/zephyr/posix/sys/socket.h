@@ -236,7 +236,10 @@ int bind(int sock, const struct sockaddr *addr, socklen_t addrlen);
  * @param sock    Socket file descriptor.
  * @param addr    Remote address to connect to.
  * @param addrlen Size of @p addr in bytes.
- * @return 0 on success, or -1 with errno set on failure.
+ * @return 0 on success, or -1 with errno set on failure: @c EINTR when a signal handler
+ *         interrupted the wait for the connection, which is then established asynchronously.
+ *         After a handler installed with @c SA_RESTART the call waits on for its connection
+ *         instead, unless @c CONFIG_NET_SOCKETS_CONNECT_RESTART is disabled.
  * @ingroup posix_option_group_networking
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/connect.html
  */
