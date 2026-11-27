@@ -213,7 +213,10 @@ int creat(const char *path, mode_t mode);
  * @param fildes File descriptor.
  * @param cmd    Control command (F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, …).
  * @param ...    Optional argument (type depends on @p cmd).
- * @return Command-specific value on success, or -1 with errno set on failure.
+ * @return Command-specific value on success, or -1 with errno set on failure: for
+ *         @c F_SETLKW, @c EINTR when a signal handler interrupted the wait for the lock. After a
+ *         handler installed with @c SA_RESTART the wait goes on instead, unless
+ *         @c CONFIG_ZVFS_SETLKW_RESTART is disabled.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/fcntl.html
  */
 int fcntl(int fildes, int cmd, ...);
