@@ -1,0 +1,74 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 07c98c0473f..53035ce062c 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -118,7 +118,7 @@ config X86
+ 	bool
+ 	select ARCH_HAS_SIGNAL_FAULT if USERSPACE
+ 	select ARCH_HAS_SIGNAL_RESTART if USERSPACE
+-	select ARCH_HAS_SIGNAL_KILL if USERSPACE && !X86_64
++	select ARCH_HAS_SIGNAL_KILL if USERSPACE
+ 	select ARCH_IS_SET
+ 	select ATOMIC_OPERATIONS_BUILTIN
+ 	select ARCH_SUPPORTS_COREDUMP
+diff --git a/arch/x86/core/intel64/locore.S b/arch/x86/core/intel64/locore.S
+index 3821dde8c5c..a92c408bc0c 100644
+--- a/arch/x86/core/intel64/locore.S
++++ b/arch/x86/core/intel64/locore.S
+@@ -542,7 +542,19 @@ __sh_stk_done:
+ #else
+ 	pushq $X86_KERNEL_CS			/* CS */
+ #endif
++#if defined(CONFIG_USERSPACE) && defined(CONFIG_SIGNAL)
++	/* a killed thread resuming in user mode resumes in z_sig_fault_entry() */
++	testb $0x3, _thread_offset_to_cs(%rdi)
++	jz 2f
++	cmpb $0, __thread_sig_killed_OFFSET(%rdi)
++	jz 2f
++	leaq z_sig_fault_entry(%rip), %rax
++	pushq %rax				/* RIP */
++	jmp 3f
++2:
++#endif /* CONFIG_USERSPACE && CONFIG_SIGNAL */
+ 	pushq _thread_offset_to_rip(%rdi)	/* RIP */
++3:
+ 
+ #ifdef CONFIG_ASSERT
+ 	/* Poison the old thread's saved RIP pointer with a
+diff --git a/arch/x86/core/intel64/userspace.S b/arch/x86/core/intel64/userspace.S
+index 519a689b88f..ffb50378d2d 100644
+--- a/arch/x86/core/intel64/userspace.S
++++ b/arch/x86/core/intel64/userspace.S
+@@ -414,14 +414,14 @@ z_x86_userspace_enter:
+ 	swapgs
+ 	sysretq
+ 
+-#ifdef CONFIG_SIGNAL_FAULT
++#ifdef CONFIG_SIGNAL
+ /*
+- * A thread that faulted in user mode resumes here, in user mode. Nothing touches the stack: the
+- * fault may have been on it.
++ * A thread that faulted or was killed in user mode resumes here, in user mode. Nothing touches
++ * the stack: the fault may have been on it.
+  */
+ GTEXT(z_sig_fault_entry)
+ SECTION_FUNC(TEXT, z_sig_fault_entry)
+ 	movq	$K_SYSCALL_K_SIG_FAULT, %rax
+ 	syscall
+ 	jmp	z_sig_fault_entry
+-#endif /* CONFIG_SIGNAL_FAULT */
++#endif /* CONFIG_SIGNAL */
+diff --git a/arch/x86/core/offsets/intel64_offsets.c b/arch/x86/core/offsets/intel64_offsets.c
+index be2023c612f..253f9515109 100644
+--- a/arch/x86/core/offsets/intel64_offsets.c
++++ b/arch/x86/core/offsets/intel64_offsets.c
+@@ -75,6 +75,9 @@ GEN_ABSOLUTE_SYM(__thread_sig_work_OFFSET,
+ GEN_ABSOLUTE_SYM(__thread_sig_user_s_OFFSET,
+ 		 offsetof(struct k_thread, base.sig.user.s));
+ #endif /* CONFIG_SYSCALL_RETURN_HOOK */
++#ifdef CONFIG_SIGNAL
++GEN_ABSOLUTE_SYM(__thread_sig_killed_OFFSET, offsetof(struct k_thread, base.sig.killed));
++#endif /* CONFIG_SIGNAL */
+ #endif /* CONFIG_USERSPACE */
+ 
+ #endif /* _X86_OFFSETS_INC_ */
