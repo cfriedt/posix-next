@@ -1,0 +1,129 @@
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -241,4 +241,8 @@ config ARCH_SUPPORTS_USERSPACE_SIGNALS
+ 	bool
+ 	default y
+ 
++config ARCH_HAS_SIGNAL_RESTART
++	bool
++	default y if USERSPACE
++
+ endmenu
+diff --git a/arch/arm/core/offsets/offsets_aarch32.c b/arch/arm/core/offsets/offsets_aarch32.c
+--- a/arch/arm/core/offsets/offsets_aarch32.c
++++ b/arch/arm/core/offsets/offsets_aarch32.c
+@@ -60,6 +60,10 @@ GEN_OFFSET_SYM(_thread_arch_t, priv_stack_end);
+ #if defined(CONFIG_SYSCALL_RETURN_HOOK)
+ GEN_ABSOLUTE_SYM(__thread_sig_user_s_OFFSET,
+ 		 offsetof(struct k_thread, base.sig.user.s));
++GEN_ABSOLUTE_SYM(__thread_sig_user_args_in_OFFSET,
++		 offsetof(struct k_thread, base.sig.user.args_in));
++GEN_ABSOLUTE_SYM(__thread_sig_user_redispatch_OFFSET,
++		 offsetof(struct k_thread, base.sig.user.redispatch));
+ #endif
+ 
+ #if defined(CONFIG_CPU_AARCH32_CORTEX_R)
+diff --git a/arch/arm/core/signal.c b/arch/arm/core/signal.c
+--- a/arch/arm/core/signal.c
++++ b/arch/arm/core/signal.c
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
++#include <string.h>
++
+ #include <zephyr/kernel.h>
+ 
+ void arch_sig_pre(struct k_thread *thread, void *arg)
+@@ -21,6 +23,11 @@ void arch_sig_pre(struct k_thread *thread, void *arg)
+ 	backup->r0 = psf->r0;
+ 	backup->pc = psf->pc;
+ 
++	/* a restart waits for the handler: it leaves with the interrupted context */
++	memcpy(backup->args, backup->args_in, sizeof(backup->args));
++	backup->restart = backup->redispatch;
++	backup->redispatch = 0;
++
+ 	/* Overwrite PC (return address) to resume execution in arch_sig_trampoline() */
+ 	psf->pc = (unsigned long)arch_sig_trampoline;
+ }
+@@ -35,4 +42,18 @@ void arch_sig_post(struct k_thread *thread, void *arg)
+ 	psf->lr = backup->lr;
+ 	psf->r0 = backup->r0;
+ 	psf->pc = backup->pc;
++
++	memcpy(backup->args_in, backup->args, sizeof(backup->args_in));
++	backup->redispatch = backup->restart;
++	backup->restart = 0;
++}
++
++#ifdef CONFIG_SIGNAL
++void arch_sig_restart(struct k_thread *thread, void *arg)
++{
++	ARG_UNUSED(arg);
++
++	/* the system call return path dispatches the call again (userspace.S) */
++	thread->base.sig.user.redispatch = 1;
+ }
++#endif /* CONFIG_SIGNAL */
+diff --git a/arch/arm/core/userspace.S b/arch/arm/core/userspace.S
+--- a/arch/arm/core/userspace.S
++++ b/arch/arm/core/userspace.S
+@@ -357,6 +357,18 @@ SECTION_FUNC(TEXT, z_arm_do_syscall)
+ 
+     UNLOCK(ip)
+ 
++#if defined(CONFIG_SYSCALL_RETURN_HOOK) && defined(CONFIG_SIGNAL)
++    /* the return value and the call's body overwrite r0-r3: kept for a restart */
++    push {r6, r7}
++    ldr r7, =_kernel
++    ldr r7, [r7, #_kernel_offset_to_current]
++    ldr r6, =__thread_sig_user_args_in_OFFSET
++    adds r7, r7, r6
++    stmia r7!, {r0-r3}
++    pop {r6, r7}
++.L_dispatch:
++#endif
++
+     /*
+      * r0-r5 contain arguments
+      * r6 contains call_id
+@@ -520,6 +532,23 @@ dispatch_syscall:
+     /* Restore PC (return address) from privileged stack into R8 */
+     ldr r8, [sp,#12]
+ 
++#ifdef CONFIG_SIGNAL
++    /* a restart (arch_sig_restart()): dispatch the call again as it was entered */
++    ldr r1, =_kernel
++    ldr r1, [r1, #_kernel_offset_to_current]
++    ldr r2, =__thread_sig_user_redispatch_OFFSET
++    ldr r3, [r1, r2]
++    cmp r3, #0
++    beq .L_no_redispatch
++    movs r3, #0
++    str r3, [r1, r2]
++    ldr r2, =__thread_sig_user_args_in_OFFSET
++    adds r1, r1, r2
++    ldmia r1, {r0-r3}
++    b .L_dispatch
++.L_no_redispatch:
++#endif
++
+ .L_skip_k_sig_handle:
+ #endif
+ 
+diff --git a/include/zephyr/arch/arm/exception.h b/include/zephyr/arch/arm/exception.h
+--- a/include/zephyr/arch/arm/exception.h
++++ b/include/zephyr/arch/arm/exception.h
+@@ -42,6 +42,10 @@ struct arch_sig_ctx {
+ 	 * exit path.
+ 	 */
+ 	unsigned long s[8]; /* r4..r11 */
++	unsigned long args[4]; /* r0..r3 the interrupted system call was entered with */
++	unsigned long restart; /* the interrupted system call is dispatched again */
++	unsigned long args_in[4]; /* r0..r3 the system call in progress was entered with */
++	unsigned long redispatch; /* the system call in progress is dispatched again */
+ };
+ 
+ #ifdef __cplusplus
