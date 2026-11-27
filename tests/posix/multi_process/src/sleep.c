@@ -75,6 +75,13 @@ ZTEST(posix_multi_process, test_sleep)
 		k_work_init_delayable(&wake_work.dwork, waker_func);
 		zassert_equal(1, k_work_schedule(&wake_work.dwork, K_SECONDS(sleep_min_s)));
 		zassert_true(sleep(sleep_max_s) >= sleep_rem_s);
+
+		/* and does so under SA_RESTART too */
+		act.sa_flags = SA_RESTART;
+		zassert_ok(sigaction(SIGUSR1, &act, NULL));
+		zassert_equal(1, k_work_schedule(&wake_work.dwork, K_SECONDS(sleep_min_s)));
+		zassert_true(sleep(sleep_max_s) >= sleep_rem_s);
+		act.sa_flags = 0;
 		act.sa_handler = SIG_DFL;
 		zassert_ok(sigaction(SIGUSR1, &act, NULL));
 		zassert_ok(sigprocmask(SIG_BLOCK, &set, NULL));

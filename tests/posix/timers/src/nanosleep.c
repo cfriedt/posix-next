@@ -84,5 +84,6 @@ ZTEST(posix_timers, test_nanosleep)
 	if (IS_ENABLED(CONFIG_TIMER_SIGNAL) && !IS_ENABLED(CONFIG_NATIVE_LIBC)) {
 		nanosleep_interrupted();
 	}
+	common_restart(SELECT_NANOSLEEP, CLOCK_MONOTONIC);
 }
 

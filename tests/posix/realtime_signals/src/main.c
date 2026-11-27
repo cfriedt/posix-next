@@ -26,6 +26,7 @@
 #include <zephyr/ztest.h>
 
 #include "../../shared/linux_compat_test.h"
+#include "../../shared/restart_common.h"
 
 #ifdef CONFIG_USERSPACE
 int pthread_kill(pthread_t thread, int sig);
@@ -237,6 +238,34 @@ static void test_sigqueue(void)
 	}
 }
 
+/*
+ * A wait for SIGUSR2 that SIGUSR1's handler interrupts: under SA_RESTART it goes on to its
+ * original timeout when the configuration says so, and fails with EINTR otherwise.
+ */
+static void sigtimedwait_restart(void)
+{
+	const struct timespec timeout = {.tv_nsec = RESTART_WAIT_MS * NSEC_PER_MSEC};
+	const enum restart_how hows[] = {RESTART_SA_RESTART, RESTART_SA_NONE};
+	sigset_t set;
+
+	zassert_ok(sigemptyset(&set));
+	zassert_ok(sigaddset(&set, SIGUSR2));
+	zassert_ok(pthread_sigmask(SIG_BLOCK, &set, NULL));
+	ARRAY_FOR_EACH(hows, i) {
+		const bool restarts = (hows[i] == RESTART_SA_RESTART) && RESTART_TIMEDWAIT;
+		uint32_t elapsed = now_ms();
+		int ret;
+
+		restart_begin(hows[i], NULL, NULL);
+		ret = sigtimedwait(&set, NULL, &timeout);
+		elapsed = now_ms() - elapsed;
+		zassert_true(restart_end() > 0, "no handler ran");
+		zassert_equal(ret, -1);
+		zassert_equal(errno, restarts ? EAGAIN : EINTR, "errno %d", errno);
+		restart_check_elapsed(restarts, elapsed);
+	}
+}
+
 static void test_sigtimedwait(void)
 {
 	sigset_t set = rt_sigset;
@@ -327,6 +356,8 @@ static void test_sigtimedwait(void)
 		zassert_true(delta_ms >= 100);
 		zassert_true(delta_ms < 200);
 	})
+
+	sigtimedwait_restart();
 }
 
 static void test_sigwaitinfo(void)

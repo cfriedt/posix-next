@@ -163,4 +163,5 @@ ZTEST(posix_clock_selection, test_clock_nanosleep)
 	/* a host-libc sleep cannot be interrupted by k_wakeup() */
 	clock_nanosleep_abstime_premature_wakeup();
 #endif
+	common_restart(SELECT_CLOCK_NANOSLEEP, CLOCK_MONOTONIC);
 }

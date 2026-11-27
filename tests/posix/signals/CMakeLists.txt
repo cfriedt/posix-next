@@ -10,6 +10,8 @@ target_sources(app PRIVATE
   src/test_generate.c
   src/test_sigaction.c
   src/test_wait.c
+  ../shared/msleep.c
+  ../shared/restart_common.c
   ../shared/test_sigmask_common.c
 )
 

@@ -17,6 +17,12 @@
 #include <zephyr/ztest.h>
 
 #include "../../shared/linux_compat_test.h"
+#include "../../shared/restart_common.h"
+
+static void sigwait_send_usr2(void *thread)
+{
+	(void)pthread_kill((pthread_t)(uintptr_t)thread, SIGUSR2);
+}
 
 #ifndef CONFIG_NATIVE_LIBC
 #if defined(CONFIG_POSIX_ASYNCHRONOUS_IO) && defined(CONFIG_POSIX_PIPE)
@@ -165,6 +171,16 @@ ZTEST_USER(posix_signals, test_sigwait)
 	zassert_ok(sigpending(&pending));
 	zassert_equal(1, sigismember(&pending, SIGUSR2),
 		      "sigwait() accepted a signal that was not in set");
+	zassert_ok(sigemptyset(&set));
+	zassert_ok(sigaddset(&set, SIGUSR2));
+	zassert_ok(sigwait(&set, &sig));
+
+	/* the handler of a signal outside set runs, and the wait goes on: never EINTR */
+	restart_begin(RESTART_SA_NONE, sigwait_send_usr2, (void *)(uintptr_t)pthread_self());
+	sig = 0;
+	zassert_ok(sigwait(&set, &sig), "sigwait() must not fail with EINTR");
+	zassert_equal(SIGUSR2, sig);
+	zassert_true(restart_end() > 0, "no handler ran");
 
 	zassert_ok(sigprocmask(SIG_SETMASK, &previous, NULL));
 	test_signals_reset(SIGUSR1);
@@ -205,6 +221,17 @@ ZTEST_USER(posix_signals, test_pause)
 	zassert_equal(SIGUSR1, test_signals_state.signo);
 
 	zassert_ok(pthread_join(waker, NULL));
+
+	/* and returns after a handler installed with SA_RESTART too */
+	test_signals_install(SIGUSR1, test_signals_handler, SA_RESTART);
+	test_signals_record_reset();
+	zassert_ok(pthread_create(&waker, NULL, waker_entry,
+				  (void *)(uintptr_t)pthread_self()));
+	zassert_equal(-1, pause(), "pause() must always return -1");
+	zassert_equal(EINTR, errno);
+	zassert_equal(1, test_signals_state.calls, "pause() returned without running a handler");
+	zassert_ok(pthread_join(waker, NULL));
+
 	test_signals_reset(SIGUSR1);
 }
 
