@@ -8,9 +8,51 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 
 #include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
+
+#include "../../shared/restart_common.h"
+
+ZTEST_BMEM static int restart_pipe[2];
+ZTEST_BMEM static ssize_t restart_pipe_written;
+
+static void restart_pipe_write(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	restart_pipe_written = write(restart_pipe[1], "x", 1);
+}
+
+/*
+ * A read that a handler interrupts goes on to the data written after the interruptions when the
+ * handler was installed with SA_RESTART (@p how), and fails with EINTR otherwise.
+ */
+static void restart_pipe_read(enum restart_how how, bool restarts)
+{
+	char c;
+
+	zassert_ok(pipe(restart_pipe));
+
+	restart_begin(how, restart_pipe_write, NULL);
+	if (restarts) {
+		zassert_equal(read(restart_pipe[0], &c, 1), 1,
+			      "the interrupted read did not restart: errno %d", errno);
+	} else {
+		zassert_equal(read(restart_pipe[0], &c, 1), -1);
+		zassert_equal(errno, EINTR);
+	}
+	zassert_true(restart_end() > 0, "no handler ran");
+	zassert_equal(restart_pipe_written, 1);
+
+	if (!restarts) {
+		/* the byte written after the interruptions */
+		zassert_equal(read(restart_pipe[0], &c, 1), 1);
+	}
+	zassert_ok(close(restart_pipe[0]));
+	zassert_ok(close(restart_pipe[1]));
+}
 
 static void other_handler(int signo)
 {
@@ -270,6 +312,11 @@ ZTEST_USER(posix_signals, test_sigaction)
 
 	test_signals_reset(SIGUSR1);
 	test_signals_reset(SIGUSR2);
+
+	/* SA_RESTART: an interrupted call goes on; without it, the call fails with EINTR */
+	restart_pipe_read(RESTART_SA_RESTART, true);
+	restart_pipe_read(RESTART_SA_NONE, false);
+	test_signals_reset(SIGUSR1);
 }
 
 ZTEST_USER(posix_signals, test_signal)
@@ -342,4 +389,13 @@ ZTEST_USER(posix_signals, test_signal)
 	 */
 
 	test_signals_reset(SIGUSR1);
+
+	/*
+	 * A handler installed by signal() restarts the calls it interrupts. A host C library
+	 * built with strict _POSIX_C_SOURCE installs System V handlers, which do not.
+	 */
+	if (!IS_ENABLED(CONFIG_NATIVE_LIBC)) {
+		restart_pipe_read(RESTART_SIGNAL, true);
+		test_signals_reset(SIGUSR1);
+	}
 }
