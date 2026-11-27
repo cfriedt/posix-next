@@ -1,0 +1,73 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -148,6 +148,7 @@ config RISCV
+ 	bool
+ 	select ARCH_HAS_SIGNAL_FAULT if USERSPACE
+ 	select ARCH_HAS_SIGNAL_RESTART if USERSPACE
++	select ARCH_HAS_SIGNAL_KILL if USERSPACE
+ 	select ARCH_IS_SET
+ 	select ATOMIC_OPERATIONS_C if (!RISCV_ISA_EXT_A && !ATOMIC_OPERATIONS_ARCH)
+ 	select ATOMIC_OPERATIONS_BUILTIN if RISCV_ISA_EXT_A
+diff --git a/arch/riscv/core/isr.S b/arch/riscv/core/isr.S
+--- a/arch/riscv/core/isr.S
++++ b/arch/riscv/core/isr.S
+@@ -1036,6 +1036,22 @@ no_reschedule:
+ fp_trap_exit:
+ #endif
+ 
++#if defined(CONFIG_USERSPACE) && defined(CONFIG_SIGNAL)
++	/* a killed thread returning to user mode resumes in z_sig_fault_entry() */
++	lr t2, __struct_arch_esf_mstatus_OFFSET(sp)
++	li t1, STATUS_PP
++	and t2, t2, t1
++	bnez t2, 3f
++	lr t0, ___cpu_t_current_OFFSET(s0)
++	li t1, __thread_sig_killed_OFFSET
++	add t0, t0, t1
++	lb t1, 0(t0)
++	beqz t1, 3f
++	la t1, z_sig_fault_entry
++	sr t1, __struct_arch_esf_mepc_OFFSET(sp)
++3:
++#endif /* CONFIG_USERSPACE && CONFIG_SIGNAL */
++
+ 	/* Restore RV_EPC and MSTATUS registers */
+ 	lr t0, __struct_arch_esf_mepc_OFFSET(sp)
+ 	lr t2, __struct_arch_esf_mstatus_OFFSET(sp)
+diff --git a/arch/riscv/core/offsets/offsets.c b/arch/riscv/core/offsets/offsets.c
+--- a/arch/riscv/core/offsets/offsets.c
++++ b/arch/riscv/core/offsets/offsets.c
+@@ -38,6 +38,10 @@ GEN_ABSOLUTE_SYM(__thread_sig_user_t0_OFFSET,
+ 		 offsetof(struct k_thread, base.sig.user.t0));
+ #endif
+ 
++#if defined(CONFIG_SIGNAL) && defined(CONFIG_USERSPACE)
++GEN_ABSOLUTE_SYM(__thread_sig_killed_OFFSET, offsetof(struct k_thread, base.sig.killed));
++#endif
++
+ /* struct _callee_saved member offsets */
+ GEN_OFFSET_SYM(_callee_saved_t, sp);
+ GEN_OFFSET_SYM(_callee_saved_t, ra);
+diff --git a/arch/riscv/core/userspace.S b/arch/riscv/core/userspace.S
+--- a/arch/riscv/core/userspace.S
++++ b/arch/riscv/core/userspace.S
+@@ -58,14 +58,14 @@ z_riscv_user_string_nlen_fixup:
+ 	sw	a4, 0(a2)
+ 	j	exit
+ 
+-#ifdef CONFIG_SIGNAL_FAULT
++#ifdef CONFIG_SIGNAL
+ /*
+- * A thread that faulted in user mode resumes here, in user mode. Nothing touches the stack: the
+- * fault may have been on it.
++ * A thread that faulted or was killed in user mode resumes here, in user mode. Nothing touches
++ * the stack: the fault may have been on it.
+  */
+ GTEXT(z_sig_fault_entry)
+ SECTION_FUNC(TEXT, z_sig_fault_entry)
+ 	li	t0, K_SYSCALL_K_SIG_FAULT
+ 	ecall
+ 	j	z_sig_fault_entry
+-#endif /* CONFIG_SIGNAL_FAULT */
++#endif /* CONFIG_SIGNAL */
