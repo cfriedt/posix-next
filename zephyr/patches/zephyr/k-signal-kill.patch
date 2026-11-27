@@ -1,0 +1,299 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -1088,6 +1088,12 @@ config ARCH_HAS_SIGNAL_RESTART
+ 	  The architecture's arch_sig_restart() makes a user thread issue an interrupted
+ 	  system call again, so that the call restarts in user mode as it does in kernel mode.
+ 
++config ARCH_HAS_SIGNAL_KILL
++	bool
++	help
++	  The architecture's interrupt return resumes a user thread that a K_SIG_KILL reached
++	  in z_sig_fault_entry(), so that a thread spinning in user mode ends too.
++
+ #
+ # Other architecture related options
+ #
+diff --git a/include/zephyr/kernel.h b/include/zephyr/kernel.h
+--- a/include/zephyr/kernel.h
++++ b/include/zephyr/kernel.h
+@@ -7640,13 +7640,13 @@ __syscall void k_sig_current(struct k_sig_info *info, struct k_sig_action *actio
+  */
+ __syscall void k_sig_return(const struct k_sig_ucontext *uc);
+ 
+-#ifdef CONFIG_SIGNAL_FAULT
++#ifdef CONFIG_USERSPACE
+ /*
+- * Used exclusively by z_sig_fault_entry(), where a fault taken in user mode resumes the
+- * thread: delivers the signal the fault generated, or ends the process with it.
++ * Used exclusively by z_sig_fault_entry(), where a user thread that faulted or was killed
++ * resumes: delivers the signal the fault generated, or ends the process with it or the kill.
+  */
+ __syscall void k_sig_fault(void);
+-#endif /* CONFIG_SIGNAL_FAULT */
++#endif /* CONFIG_USERSPACE */
+ /** @endcond */
+ #endif
+ #if defined(CONFIG_THREAD_CANCEL) || defined(__DOXYGEN__)
+diff --git a/include/zephyr/kernel/signal.h b/include/zephyr/kernel/signal.h
+--- a/include/zephyr/kernel/signal.h
++++ b/include/zephyr/kernel/signal.h
+@@ -210,6 +210,8 @@ struct k_sig_ctx {
+ 	uint8_t restart;
+ 	/** Tick at which the timeout of the interrupted system call ends */
+ 	uint64_t deadline;
++	/** A K_SIG_KILL reached the thread: it ends at its next return to user mode */
++	bool killed;
+ 	struct k_sig_set restore; /**< Signal mask to restore after handling signal */
+ #endif
+ 	struct k_sig_info info; /**< Information about a signal being handled */
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -472,9 +472,15 @@ int z_sig_claim(struct k_thread *tid);
+ bool z_sig_fault(int signo, int code, void *addr);
+ /* a pending fault signal becomes the action being handled; 1 when claimed */
+ int z_sig_fault_claim(struct k_thread *tid);
+-/* user-mode code a faulting thread resumes in: k_sig_fault(), forever */
+-FUNC_NORETURN void z_sig_fault_entry(void);
+ #endif /* CONFIG_SIGNAL_FAULT */
++#ifdef CONFIG_USERSPACE
++/* user-mode code a faulting or killed thread resumes in: k_sig_fault(), forever */
++FUNC_NORETURN void z_sig_fault_entry(void);
++#endif /* CONFIG_USERSPACE */
++/* the current thread ends as a K_SIG_KILL ends it */
++FUNC_NORETURN void z_sig_kill_self(void);
++/* interrupt the CPU @a thread runs on, if another, so that it passes its exit path */
++void z_sched_kick(struct k_thread *thread);
+ /* a signal may be deliverable to tid (its own or its process's) */
+ bool z_sig_pending_any(struct k_thread *tid);
+ #endif /* CONFIG_SIGNAL */
+diff --git a/kernel/return_hook.c b/kernel/return_hook.c
+--- a/kernel/return_hook.c
++++ b/kernel/return_hook.c
+@@ -195,6 +195,12 @@ int z_sig_handle(void *user)
+ 	struct k_sig_ctx *const ctx = &tid->base.sig;
+ 	bool redirect = false;
+ 
++#ifdef CONFIG_SIGNAL
++	if (ctx->killed) {
++		z_sig_kill_self();
++	}
++#endif /* CONFIG_SIGNAL */
++
+ 	if (ctx->handling) {
+ 		/* handlers run in series: the next delivery waits for k_sig_return() */
+ 		return 0;
+diff --git a/kernel/sched.c b/kernel/sched.c
+--- a/kernel/sched.c
++++ b/kernel/sched.c
+@@ -304,6 +304,25 @@ static void thread_halt_spin(struct k_thread *thread, k_spinlock_key_t key)
+  * (aborting _current will not return, obviously), which may be after
+  * a context switch.
+  */
++void z_sched_kick(struct k_thread *thread)
++{
++#if defined(CONFIG_SMP) && defined(CONFIG_SCHED_IPI_SUPPORTED)
++	K_SPINLOCK(&_sched_spinlock) {
++		struct _cpu *cpu = thread_active_elsewhere(thread);
++
++		if (cpu != NULL) {
++#ifdef CONFIG_ARCH_HAS_DIRECTED_IPIS
++			arch_sched_directed_ipi(IPI_CPU_MASK(cpu->id));
++#else
++			arch_sched_broadcast_ipi();
++#endif /* CONFIG_ARCH_HAS_DIRECTED_IPIS */
++		}
++	}
++#else
++	ARG_UNUSED(thread);
++#endif /* CONFIG_SMP && CONFIG_SCHED_IPI_SUPPORTED */
++}
++
+ void z_thread_halt(struct k_thread *thread, k_spinlock_key_t key,
+ 					bool terminate)
+ {
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -243,6 +243,7 @@ void z_sig_thread_drop(struct k_thread *tid)
+ 		atomic_clear(&tid->base.sig.delivered);
+ 	}
+ 	tid->base.sig.restart = Z_SIG_RESTART_NONE;
++	tid->base.sig.killed = false;
+ }
+ 
+ /* tid has signo unblocked and its action, explicit or default, is to ignore it */
+@@ -269,6 +270,9 @@ bool z_sig_interrupts(void)
+ 	struct k_sig_set pend;
+ 	struct k_sig_action action;
+ 
++	if (_current->base.sig.killed) {
++		return true;
++	}
+ 	if (_current->base.sig.handling) {
+ 		/* handlers run in series: a call one makes waits for nothing to be delivered */
+ 		return false;
+@@ -411,6 +415,29 @@ static void z_sig_interrupt_target(k_tid_t tid, int signo)
+ 	}
+ }
+ 
++
++/* a kill reaches a thread however it runs; false when the thread is gone already */
++static bool sig_kill_force(k_tid_t tid)
++{
++	if (k_sig_ismember(&tid->base.sig.mask, K_SIG_KILL) == 1) {
++		/* a kernel thread that blocks it takes it once it unblocks it */
++		return true;
++	}
++	if ((tid->base.user_options & K_USER) == 0U) {
++		if (tid == _current) {
++			/* the return from the system call that sent it ends the thread */
++			return true;
++		}
++		/* a kernel thread has no user context to leave by */
++		k_thread_abort(tid);
++		return false;
++	}
++	tid->base.sig.killed = true;
++	z_sched_kick(tid);
++
++	return true;
++}
++
+ #ifdef CONFIG_THREAD_CANCEL
+ /* an uncaught cancellation signal queued to a thread is a cancellation request */
+ static bool z_sig_is_cancel_request(k_pid_t pid, int signo)
+@@ -516,6 +543,10 @@ int z_impl_k_sig_queue(k_pid_t pid, int signo, union k_sig_val value)
+ 
+ 	k_spin_unlock(k_sig_lock, key);
+ 
++	if ((signo == K_SIG_KILL) && !sig_kill_force(pid)) {
++		return 0;
++	}
++
+ 	/*
+ 	 * The target blocks in a wait signals interrupt: it returns to claim. A
+ 	 * waiter registers its poll signal before it looks for pending signals, so
+@@ -1123,10 +1154,17 @@ int z_sig_fault_claim(struct k_thread *tid)
+ 	return 1;
+ }
+ 
++#endif /* CONFIG_SIGNAL_FAULT */
++
++#ifdef CONFIG_USERSPACE
+ void z_impl_k_sig_fault(void)
+ {
+ 	struct k_sig_ctx *const ctx = &_current->base.sig;
+ 
++	if (ctx->killed) {
++		z_sig_kill_self();
++	}
++#ifdef CONFIG_SIGNAL_FAULT
+ 	if (ctx->fault == K_SIG_FAULT_PENDING) {
+ 		/* the return from this call runs the handler */
+ 		return;
+@@ -1135,6 +1173,7 @@ void z_impl_k_sig_fault(void)
+ 	/* the default action, or the handler returned (undefined for a fault: POSIX) */
+ 	ctx->fault = K_SIG_FAULT_NONE;
+ 	z_process_exit_signaled((ctx->fault_signo != 0U) ? ctx->fault_signo : K_SIG_SEGV);
++#endif /* CONFIG_SIGNAL_FAULT */
+ }
+ 
+ static inline void z_vrfy_k_sig_fault(void)
+@@ -1142,7 +1181,7 @@ static inline void z_vrfy_k_sig_fault(void)
+ 	z_impl_k_sig_fault();
+ }
+ #include <zephyr/syscalls/k_sig_fault_mrsh.c>
+-#endif /* CONFIG_SIGNAL_FAULT */
++#endif /* CONFIG_USERSPACE */
+ 
+ int z_sig_claim(struct k_thread *tid)
+ {
+@@ -1217,6 +1256,12 @@ static void z_sig_handler_term(int sig, struct k_sig_info *info, void *ucontext)
+ 	k_thread_abort(k_current_get());
+ }
+ 
++FUNC_NORETURN void z_sig_kill_self(void)
++{
++	z_sig_handler_term(K_SIG_KILL, NULL, NULL);
++	CODE_UNREACHABLE;
++}
++
+ /**
+  * @brief The coredump signal handler
+  *
+diff --git a/tests/kernel/signal/src/main.c b/tests/kernel/signal/src/main.c
+--- a/tests/kernel/signal/src/main.c
++++ b/tests/kernel/signal/src/main.c
+@@ -19,6 +19,7 @@ BUILD_ASSERT(K_SIG_NUM_RT >= 0);
+ 
+ static void block_rt_signals(void);
+ static void k_sig_queue_reused_thread_object(void);
++static void k_sig_queue_kill(void);
+ 
+ static struct k_sig_set rt_sigset;
+ 
+@@ -83,6 +84,7 @@ ZTEST(signal, test_k_sig_queue)
+ 	}
+ 
+ 	k_sig_queue_reused_thread_object();
++	k_sig_queue_kill();
+ }
+ 
+ static struct sigqueue_work {
+@@ -236,6 +238,54 @@ static void k_sig_queue_reused_thread_object(void)
+ 	zassert_true(noop_handler_called, "the signal queued to the new thread was not delivered");
+ }
+ 
++ZTEST_BMEM static volatile bool kill_spinning;
++
++static void kill_spin_entry(void *arg1, void *arg2, void *arg3)
++{
++	struct k_sig_set mask;
++
++	ARG_UNUSED(arg1);
++	ARG_UNUSED(arg2);
++	ARG_UNUSED(arg3);
++
++	if (!k_is_user_context()) {
++		zassert_ok(k_sig_emptyset(&mask));
++		zassert_ok(k_sig_addset(&mask, K_SIG_KILL));
++		zassert_ok(k_sig_mask(K_SIG_UNBLOCK, &mask, NULL));
++	}
++	kill_spinning = true;
++	while (true) {
++		if (IS_ENABLED(CONFIG_ARCH_POSIX)) {
++			/* simulated time stands still while every thread runs */
++			k_busy_wait(100);
++		}
++	}
++}
++
++/* K_SIG_KILL ends a thread that never enters the kernel */
++static void k_sig_queue_kill_run(uint32_t options)
++{
++	kill_spinning = false;
++	k_thread_create(&noop_test_thread, noop_test_stack, K_THREAD_STACK_SIZEOF(noop_test_stack),
++			kill_spin_entry, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, options,
++			K_NO_WAIT);
++	while (!kill_spinning) {
++		k_msleep(10);
++	}
++	zassert_ok(k_sig_queue((k_pid_t)&noop_test_thread, K_SIG_KILL, (union k_sig_val){0}));
++	zassert_ok(k_thread_join(&noop_test_thread, K_SECONDS(1)), "the spinning thread lives on");
++}
++
++static void k_sig_queue_kill(void)
++{
++	k_sig_queue_kill_run(0);
++#ifdef CONFIG_USERSPACE
++	if (IS_ENABLED(CONFIG_ARCH_HAS_SIGNAL_KILL) && !IS_ENABLED(CONFIG_COVERAGE)) {
++		k_sig_queue_kill_run(K_USER | K_INHERIT_PERMS);
++	}
++#endif
++}
++
+ ZTEST(signal, test_noop_signal_handler_kernel)
+ {
+ 	noop_handler_called = false;
