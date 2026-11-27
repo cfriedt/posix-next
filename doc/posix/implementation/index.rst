@@ -652,8 +652,8 @@ receive calls; :c:func:`poll`, :c:func:`select` and :c:func:`pselect`; :c:func:`
 :c:func:`mq_receive` with their timed forms; :c:func:`fcntl` with ``F_SETLKW``; and
 :c:func:`wait` and :c:func:`waitpid`. :c:func:`sem_wait` and :c:func:`sem_timedwait`, which POSIX
 also makes interruptible, are not: a signal does not end their wait, and its handler runs once they
-return :ref:`†<posix_undefined_behaviour>`. ``SA_RESTART`` is accepted but a call is never restarted
-:ref:`†<posix_undefined_behaviour>`; the mechanism is described under
+return :ref:`†<posix_undefined_behaviour>`. A handler installed with ``SA_RESTART`` restarts the call
+it interrupted instead (see :ref:`posix_signal_restart`); the mechanism is described under
 :ref:`posix_signal_interruptible_wait` below.
 
 ``abort()``, ``raise()``, and ``signal()`` are the three functions of the option group that ISO C
@@ -716,7 +716,7 @@ Handlers run in series, never nested
    Because that context is kept once per thread, a signal that becomes deliverable while a
    handler is in progress - including at the return of a system call the handler itself makes -
    stays pending until the handler returns through ``k_sig_return()``, and is delivered at the
-   thread's next return from a system call. POSIX lets a second, unblocked signal interrupt a
+   thread's next return from a system call; it does not interrupt a call the handler makes. POSIX lets a second, unblocked signal interrupt a
    running handler; here it waits for it :ref:`†<posix_undefined_behaviour>`. A handler that
    leaves by ``siglongjmp()`` ends its delivery the same way a return would (``k_sig_abandon()``
    releases the kept context and installs the saved mask), so the jump does not hold up later
@@ -751,6 +751,17 @@ A fault taken in user mode is a signal
    handler is installed. RISC-V has no arithmetic traps and never generates ``SIGFPE``. A
    reference to a page of a file mapping that lies wholly past the end of the file is a
    ``SIGBUS`` with ``BUS_ADRERR``; :c:func:`ftruncate` moves that boundary for every mapping.
+
+SIGKILL reaches a thread wherever it runs
+   A ``SIGKILL`` marks the threads it reaches: a thread blocked in an interruptible call wakes, a
+   handler's own call included, and each ends at its next return to user mode - from a system
+   call, or from the interrupt that preempts a thread spinning in user space, which the sender
+   raises on a multiprocessor. Directed at one member of a process, it ends the whole process,
+   which its parent sees killed by ``SIGKILL``. No user code runs on the way out, so a corrupt
+   stack does not stop it. A kernel thread outside a process has no user context to leave by,
+   and the sender aborts it; one in a process ends at its next system call. A thread blocked in
+   a wait that signals do not interrupt, such as :c:func:`pthread_mutex_lock`, ends once that
+   wait ends.
 
 A signal queued to a thread dies with that thread
    A thread-directed signal that its target never claims - it was blocked, or the thread exited
@@ -790,6 +801,55 @@ side's broadcast was not ordered against the waiter's descriptor lock, and a rea
 CPU could sleep forever with data in the pipe. The combination is what lets a process blocked in
 a pipe read be killed: its ``SIGKILL`` wakes the wait, the read returns to the system call exit
 where the kill is delivered, and the parent's :c:func:`waitpid` completes.
+
+.. _posix_signal_restart:
+
+Restarted calls
+---------------
+
+A call that a signal interrupts does not fail with ``EINTR`` when the signal's handler was
+installed with ``SA_RESTART``: once the handler returns, the call goes on, and a call with a
+timeout keeps the deadline it started with however often it is interrupted. :c:func:`signal`
+installs its handlers with ``SA_RESTART``. A call interrupted by a signal that runs no handler -
+one another thread took, or one that stopped the process - goes on as well, whatever the handler
+flags.
+
+.. csv-table:: Calls after a handler installed with SA_RESTART
+   :header: Calls, After the handler, Kconfig option
+   :widths: 50, 25, 25
+
+   "reads and writes on pipes, FIFOs and eventfd; :c:func:`mq_send`, :c:func:`mq_receive` and their timed forms; :c:func:`wait`, :c:func:`waitpid`; socket calls without a receive timeout", restart,
+   ":c:func:`nanosleep`, :c:func:`clock_nanosleep`", restart, :kconfig:option:`CONFIG_SYS_CLOCK_NANOSLEEP_RESTART`
+   ":c:func:`sigtimedwait`, :c:func:`sigwaitinfo`", restart, :kconfig:option:`CONFIG_SIGNAL_TIMEDWAIT_RESTART`
+   ":c:func:`connect`", wait on for the connection, :kconfig:option:`CONFIG_NET_SOCKETS_CONNECT_RESTART`
+   ":c:func:`fcntl` with ``F_SETLKW``", restart, :kconfig:option:`CONFIG_ZVFS_SETLKW_RESTART`
+   ":c:func:`select`, :c:func:`pselect`", restart, :kconfig:option:`CONFIG_ZVFS_SELECT_RESTART`
+   ":c:func:`poll`", restart, :kconfig:option:`CONFIG_ZVFS_POLL_RESTART`
+   "socket calls with a receive timeout (``SO_RCVTIMEO``)", restart, :kconfig:option:`CONFIG_NET_SOCKETS_TIMEOUT_RESTART`
+   ":c:func:`pause`, :c:func:`sigsuspend`", fail with ``EINTR``,
+   ":c:func:`sleep`", return the seconds left,
+   ":c:func:`sigwait`, :c:func:`pthread_mutex_lock`, :c:func:`pthread_cond_wait`", never fail with ``EINTR``,
+
+Each option is enabled by default, as POSIX specifies. A configuration that wants the behaviour of
+other systems may disable one, and the call then fails with ``EINTR`` after any handler:
+
+- :c:func:`nanosleep`, :c:func:`clock_nanosleep`, :c:func:`sigtimedwait` and
+  :c:func:`sigwaitinfo` follow common practice; the rationale (B.2.3.1) permits ``EINTR`` for the
+  latter two;
+- :c:func:`connect` behaves as its page describes: the connection is established asynchronously,
+  and a later :c:func:`connect` reports its outcome;
+- :c:func:`fcntl` with ``F_SETLKW`` behaves as its page describes;
+- whether :c:func:`select` and :c:func:`pselect` restart is implementation-defined;
+- :c:func:`poll` and socket calls with a receive timeout must restart, so a configuration with
+  :kconfig:option:`CONFIG_ZVFS_POLL_RESTART` or :kconfig:option:`CONFIG_NET_SOCKETS_TIMEOUT_RESTART`
+  disabled deviates :ref:`†<posix_undefined_behaviour>`.
+
+The Linux kernel compatibility layer disables every option but the ones of :c:func:`connect` and
+``F_SETLKW``, the only two of these calls Linux restarts.
+
+A user thread restarts the call by making it again: the handler returns to the instruction that
+made the system call, with the arguments it was made with, and the kernel gives the call the
+deadline it started with. A kernel thread runs the handler inside the call, which then waits again.
 
 Elastipool: Elastic Object Pools
 =================================
