@@ -1,0 +1,1035 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -1082,6 +1082,12 @@ config ARCH_HAS_SIGNAL_FAULT
+ 	  The architecture classifies a fault taken in user mode as a signal and
+ 	  resumes the thread in z_sig_fault_entry() (see @kconfig{CONFIG_SIGNAL_FAULT}).
+ 
++config ARCH_HAS_SIGNAL_RESTART
++	bool
++	help
++	  The architecture's arch_sig_restart() makes a user thread issue an interrupted
++	  system call again, so that the call restarts in user mode as it does in kernel mode.
++
+ #
+ # Other architecture related options
+ #
+diff --git a/include/zephyr/arch/arch_interface.h b/include/zephyr/arch/arch_interface.h
+--- a/include/zephyr/arch/arch_interface.h
++++ b/include/zephyr/arch/arch_interface.h
+@@ -1589,6 +1589,19 @@ void arch_sig_trampoline(void);
+  */
+ void arch_sig_post(struct k_thread *thread, void *arg);
+ 
++/**
++ * @brief Architecture-specific hook to restart an interrupted system call
++ *
++ * Called at the return of the system call whose frame @a arg is, before @ref arch_sig_pre when a
++ * handler is to run first. The frame resumes on the instruction that entered the system call,
++ * with the call number and arguments it was entered with, so the thread issues the call again.
++ * Present when the architecture selects @kconfig{CONFIG_ARCH_HAS_SIGNAL_RESTART}.
++ *
++ * @param thread The thread whose system call restarts
++ * @param arg Pointer to architecture-specific details
++ */
++void arch_sig_restart(struct k_thread *thread, void *arg);
++
+ /**
+  * sig_api_arch
+  * @}
+diff --git a/include/zephyr/kernel.h b/include/zephyr/kernel.h
+--- a/include/zephyr/kernel.h
++++ b/include/zephyr/kernel.h
+@@ -7612,7 +7612,9 @@ __syscall int k_sig_queue(k_pid_t pid, int signo, union k_sig_val value);
+  * @retval >0 the number of the accepted signal.
+  * @retval -EINVAL if an invalid argument was provided.
+  * @retval -EAGAIN if no signal in @a set was received within the specified @a timeout.
+- * @retval -EINTR if a caught signal outside @a set interrupted the wait.
++ * @retval -EINTR if a caught signal outside @a set interrupted the wait. After a handler
++ *         installed with @ref K_SIG_SA_RESTART the wait goes on to its original timeout instead,
++ *         unless @kconfig{CONFIG_SIGNAL_TIMEDWAIT_RESTART} is disabled or @a set is empty.
+  */
+ __syscall int k_sig_timedwait(const struct k_sig_set *set, struct k_sig_info *info,
+ 			      k_timeout_t timeout);
+diff --git a/include/zephyr/kernel/signal.h b/include/zephyr/kernel/signal.h
+--- a/include/zephyr/kernel/signal.h
++++ b/include/zephyr/kernel/signal.h
+@@ -92,6 +92,8 @@ extern "C" {
+ #define K_SIG_SA_SIGINFO BIT(4)
+ /** @brief Signal action flag to indicate the signal being handled should not be blocked */
+ #define K_SIG_SA_NODEFER BIT(6)
++/** @brief Signal action flag: a system call the signal interrupts restarts when the handler returns */
++#define K_SIG_SA_RESTART BIT(3)
+ 
+ /**
+  * @brief Signal value
+@@ -204,6 +206,10 @@ struct k_sig_ctx {
+ 	bool pend_interruptible;
+ 	/** A deliverable signal interrupted that wait: the pend returns -EINTR */
+ 	bool pend_interrupted;
++	/** Whether and how the thread's interrupted system call restarts (internal) */
++	uint8_t restart;
++	/** Tick at which the timeout of the interrupted system call ends */
++	uint64_t deadline;
+ 	struct k_sig_set restore; /**< Signal mask to restore after handling signal */
+ #endif
+ 	struct k_sig_info info; /**< Information about a signal being handled */
+diff --git a/include/zephyr/net/socket.h b/include/zephyr/net/socket.h
+--- a/include/zephyr/net/socket.h
++++ b/include/zephyr/net/socket.h
+@@ -498,7 +498,9 @@ __syscall int zsock_bind(int sock, const struct net_sockaddr *addr,
+  *
+  * @retval 0 On success
+  * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait for the
+- *            connection, which is then established asynchronously
++ *            connection, which is then established asynchronously. After a handler installed
++ *            with @c K_SIG_SA_RESTART the call waits on for its connection instead, unless
++ *            @kconfig{CONFIG_NET_SOCKETS_CONNECT_RESTART} is disabled.
+  */
+ __syscall int zsock_connect(int sock, const struct net_sockaddr *addr,
+ 			    net_socklen_t addrlen);
+@@ -523,7 +525,10 @@ __syscall int zsock_listen(int sock, int backlog);
+  * @param addrlen Length of @a addr on entry, of the peer address on return
+  *
+  * @retval >=0 File descriptor of the accepted connection
+- * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait
++ * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait. After
++ *            a handler installed with @c K_SIG_SA_RESTART the wait goes on instead, to its
++ *            original receive timeout unless @kconfig{CONFIG_NET_SOCKETS_TIMEOUT_RESTART} is
++ *            disabled.
+  */
+ __syscall int zsock_accept(int sock, struct net_sockaddr *addr, net_socklen_t *addrlen);
+ 
+@@ -581,7 +586,10 @@ __syscall ssize_t zsock_sendmsg(int sock, const struct net_msghdr *msg,
+  * @param addrlen Length of @a src_addr on entry, of the source address on return
+  *
+  * @retval >=0 Number of bytes received
+- * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait
++ * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait. After
++ *            a handler installed with @c K_SIG_SA_RESTART the wait goes on instead, to its
++ *            original receive timeout unless @kconfig{CONFIG_NET_SOCKETS_TIMEOUT_RESTART} is
++ *            disabled.
+  */
+ __syscall ssize_t zsock_recvfrom(int sock, void *buf, size_t max_len,
+ 				 int flags, struct net_sockaddr *src_addr,
+@@ -595,7 +603,10 @@ __syscall ssize_t zsock_recvfrom(int sock, void *buf, size_t max_len,
+  * @param flags ZSOCK_MSG_* flags
+  *
+  * @retval >=0 Number of bytes received
+- * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait
++ * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait. After
++ *            a handler installed with @c K_SIG_SA_RESTART the wait goes on instead, to its
++ *            original receive timeout unless @kconfig{CONFIG_NET_SOCKETS_TIMEOUT_RESTART} is
++ *            disabled.
+  */
+ __syscall ssize_t zsock_recvmsg(int sock, struct net_msghdr *msg, int flags);
+ 
+diff --git a/include/zephyr/sys/clock.h b/include/zephyr/sys/clock.h
+--- a/include/zephyr/sys/clock.h
++++ b/include/zephyr/sys/clock.h
+@@ -422,6 +422,14 @@ static inline bool sys_timepoint_expired(k_timepoint_t timepoint)
+  */
+ #define SYS_TIMER_ABSTIME 4
+ 
++/**
++ * @brief The flag used for a sleep that a signal handler always ends
++ *
++ * This flag may be passed to @ref sys_clock_nanosleep so that it fails with -EINTR when a caught
++ * signal interrupts it, even after a handler installed with @c K_SIG_SA_RESTART.
++ */
++#define SYS_TIMER_NO_RESTART 8
++
+ /** @cond INTERNAL_HIDDEN */
+ /* forward declaration as workaround for time.h */
+ struct timespec;
+@@ -491,7 +499,10 @@ __syscall int sys_clock_settime(int clock_id, const struct timespec *tp);
+  * @retval 0 on success.
+  * @retval -EINVAL when an invalid @a clock_id, when @a rqtp contains nanoseconds outside of the
+  *         range `[0, 999999999]`, or when @a rqtp contains a negative value.
+- * @retval -EINTR when a caught signal interrupted the sleep.
++ * @retval -EINTR when a caught signal interrupted the sleep. After a handler installed with
++ *         @c K_SIG_SA_RESTART the sleep goes on to its original end instead, unless
++ *         @kconfig{CONFIG_SYS_CLOCK_NANOSLEEP_RESTART} is disabled or @a flags includes
++ *         @ref SYS_TIMER_NO_RESTART.
+  */
+ __syscall int sys_clock_nanosleep(int clock_id, int flags, const struct timespec *rqtp,
+ 				  struct timespec *rmtp);
+diff --git a/include/zephyr/sys/fdtable.h b/include/zephyr/sys/fdtable.h
+--- a/include/zephyr/sys/fdtable.h
++++ b/include/zephyr/sys/fdtable.h
+@@ -298,7 +298,9 @@ struct zvfs_pollfd {
+  *
+  * @retval >0 Number of entries with events
+  * @retval 0 The timeout expired
+- * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait
++ * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait. After
++ *            a handler installed with @c K_SIG_SA_RESTART the wait goes on to its original
++ *            timeout instead, unless @kconfig{CONFIG_ZVFS_POLL_RESTART} is disabled.
+  */
+ __syscall int zvfs_poll(struct zvfs_pollfd *fds, int nfds, int poll_timeout);
+ 
+@@ -331,7 +333,9 @@ void ZVFS_FD_ZERO(struct zvfs_fd_set *fdset);
+  *
+  * @retval >0 Number of ready descriptors
+  * @retval 0 The timeout expired
+- * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait
++ * @retval -1 On error, with errno set: EINTR when a caught signal interrupted the wait. After
++ *            a handler installed with @c K_SIG_SA_RESTART the wait goes on to its original
++ *            timeout instead, unless @kconfig{CONFIG_ZVFS_SELECT_RESTART} is disabled.
+  */
+ __syscall int zvfs_select(int nfds, struct zvfs_fd_set *ZRESTRICT readfds,
+ 			  struct zvfs_fd_set *ZRESTRICT writefds,
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -756,6 +756,15 @@ config SIGNAL_FAULT
+ 	  terminates the thread's process, which its parent sees as killed by that signal. A
+ 	  thread of a kernel-reserved process without a handler keeps the fatal-error path.
+ 
++config SIGNAL_TIMEDWAIT_RESTART
++	bool "Restart k_sig_timedwait() after a handler"
++	default y
++	help
++	  A k_sig_timedwait() a caught signal interrupts restarts when its handler,
++	  installed with K_SIG_SA_RESTART, returns, and keeps its original deadline.
++	  Disabled, it fails with -EINTR after any handler. A wait for an empty set,
++	  which only waits for a handler to run, always fails with -EINTR.
++
+ config SIGNAL_QUEUE_SIZE
+ 	int "Signal queue size"
+ 	range 1 256
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -214,6 +214,31 @@ bool z_sig_pend_begin(unsigned long *token);
+ bool z_sig_pend_end(unsigned long token);
+ /* a signal for @a thread: its interruptible pend returns -EINTR, its sleep ends */
+ void z_sched_sig_interrupt(struct k_thread *thread);
++/*
++ * A signal interrupted the wait the system call in progress began when the delivery count was
++ * @a token. The call restarts when no handler runs and, unless @a restart is false, after a
++ * handler installed with K_SIG_SA_RESTART; otherwise it fails with EINTR. A kernel thread runs
++ * the handler here: true means the wait goes on, keeping @a end, the end of its timeout. A user
++ * thread's call returns, false, and the return to user mode delivers the signal; a restart
++ * re-enters the call, which z_sig_deadline() gives @a end.
++ */
++bool z_sig_interrupted(unsigned long token, bool restart, k_timepoint_t end);
++/* the end of the timeout a call starts with: the interrupted call's when this call restarts it */
++k_timepoint_t z_sig_deadline(k_timeout_t timeout);
++/* the system call in progress restarts one a signal interrupted */
++bool z_sig_restarting(void);
++/* k_sig_ctx.restart */
++enum {
++	Z_SIG_RESTART_NONE,
++	/* the call fails with EINTR; it restarts after a K_SIG_SA_RESTART handler */
++	Z_SIG_RESTART_EINTR,
++	/* the call fails with EINTR; it restarts only when no handler runs */
++	Z_SIG_RESTART_EINTR_ONLY,
++	/* the handler in progress returns into the interrupted call */
++	Z_SIG_RESTART_PENDING,
++	/* the call in progress restarts an interrupted one */
++	Z_SIG_RESTART_CALL,
++};
+ #else
+ static inline bool z_sig_wait_begin(struct k_poll_signal *sig, unsigned long *token)
+ {
+@@ -244,6 +269,24 @@ static inline bool z_sig_pend_end(unsigned long token)
+ 	ARG_UNUSED(token);
+ 	return false;
+ }
++
++static inline bool z_sig_interrupted(unsigned long token, bool restart, k_timepoint_t end)
++{
++	ARG_UNUSED(token);
++	ARG_UNUSED(restart);
++	ARG_UNUSED(end);
++	return false;
++}
++
++static inline k_timepoint_t z_sig_deadline(k_timeout_t timeout)
++{
++	return sys_timepoint_calc(timeout);
++}
++
++static inline bool z_sig_restarting(void)
++{
++	return false;
++}
+ #endif /* CONFIG_SIGNAL */
+ 
+ #ifdef CONFIG_INSTRUMENT_THREAD_SWITCHING
+diff --git a/kernel/return_hook.c b/kernel/return_hook.c
+--- a/kernel/return_hook.c
++++ b/kernel/return_hook.c
+@@ -159,6 +159,27 @@ void arch_sig_trampoline(void)
+ }
+ #endif
+ 
++#if defined(CONFIG_SIGNAL) && defined(CONFIG_USERSPACE)
++static bool sig_restart_eintr(uint8_t state)
++{
++	return (state == Z_SIG_RESTART_EINTR) || (state == Z_SIG_RESTART_EINTR_ONLY);
++}
++
++/* the frame re-enters the interrupted call: now, or when the handler about to run returns */
++static void sig_restart_user(k_tid_t tid, void *user, uint8_t state)
++{
++#ifdef CONFIG_ARCH_HAS_SIGNAL_RESTART
++	arch_sig_restart(tid, user);
++	tid->base.sig.restart = state;
++#else
++	ARG_UNUSED(user);
++	ARG_UNUSED(state);
++	/* the architecture cannot issue the call again: it fails with EINTR */
++	tid->base.sig.restart = Z_SIG_RESTART_NONE;
++#endif /* CONFIG_ARCH_HAS_SIGNAL_RESTART */
++}
++#endif /* CONFIG_SIGNAL && CONFIG_USERSPACE */
++
+ int z_sig_handle(void *user)
+ {
+ 	if (IS_ENABLED(CONFIG_USERSPACE)) {
+@@ -179,6 +200,13 @@ int z_sig_handle(void *user)
+ 		return 0;
+ 	}
+ 
++#if defined(CONFIG_SIGNAL) && defined(CONFIG_USERSPACE)
++	if ((user != NULL) && (ctx->restart == Z_SIG_RESTART_CALL)) {
++		/* the restarted call returns */
++		ctx->restart = Z_SIG_RESTART_NONE;
++	}
++#endif /* CONFIG_SIGNAL && CONFIG_USERSPACE */
++
+ #ifdef CONFIG_THREAD_CANCEL
+ 	redirect = cancel_redirect(tid, ctx);
+ #endif
+@@ -199,12 +227,26 @@ int z_sig_handle(void *user)
+ 	}
+ #endif
+ 	if (!redirect) {
++#if defined(CONFIG_SIGNAL) && defined(CONFIG_USERSPACE)
++		if ((user != NULL) && sig_restart_eintr(ctx->restart)) {
++			/* no handler runs: the call does not fail */
++			sig_restart_user(tid, user, Z_SIG_RESTART_CALL);
++		}
++#endif /* CONFIG_SIGNAL && CONFIG_USERSPACE */
+ 		return 0;
+ 	}
+ 
+ 	ctx->handling = true;
+ #ifdef CONFIG_USERSPACE
+ 	if (user != NULL) {
++#ifdef CONFIG_SIGNAL
++		if ((ctx->restart == Z_SIG_RESTART_EINTR) &&
++		    ((ctx->action.flags & K_SIG_SA_RESTART) != 0)) {
++			sig_restart_user(tid, user, Z_SIG_RESTART_PENDING);
++		} else if (sig_restart_eintr(ctx->restart)) {
++			ctx->restart = Z_SIG_RESTART_NONE;
++		}
++#endif /* CONFIG_SIGNAL */
+ 		arch_sig_pre(tid, user);
+ 	}
+ #endif
+@@ -244,6 +286,12 @@ static inline void z_vrfy_k_sig_current(struct k_sig_info *info, struct k_sig_ac
+ void z_impl_k_sig_return(const struct k_sig_ucontext *uc)
+ {
+ 	_current->base.sig.handling = false;
++#if defined(CONFIG_SIGNAL) && defined(CONFIG_USERSPACE)
++	if (_current->base.sig.restart == Z_SIG_RESTART_PENDING) {
++		/* the context resumes in the interrupted call */
++		_current->base.sig.restart = Z_SIG_RESTART_CALL;
++	}
++#endif /* CONFIG_SIGNAL && CONFIG_USERSPACE */
+ #ifdef CONFIG_USERSPACE
+ 	if (k_is_in_user_syscall()) {
+ 		arch_sig_post(_current, _current->syscall_frame);
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -242,6 +242,7 @@ void z_sig_thread_drop(struct k_thread *tid)
+ 		atomic_clear(&tid->base.sig.pending);
+ 		atomic_clear(&tid->base.sig.delivered);
+ 	}
++	tid->base.sig.restart = Z_SIG_RESTART_NONE;
+ }
+ 
+ /* tid has signo unblocked and its action, explicit or default, is to ignore it */
+@@ -268,6 +269,11 @@ bool z_sig_interrupts(void)
+ 	struct k_sig_set pend;
+ 	struct k_sig_action action;
+ 
++	if (_current->base.sig.handling) {
++		/* handlers run in series: a call one makes waits for nothing to be delivered */
++		return false;
++	}
++
+ 	K_SPINLOCK(k_sig_lock) {
+ 		z_sig_pending_unlocked(&pend, _current);
+ 	}
+@@ -344,6 +350,60 @@ bool z_sig_pend_end(unsigned long token)
+ 	return ((unsigned long)atomic_get(&ctx->delivered) != token) || z_sig_interrupts();
+ }
+ 
++bool z_sig_interrupted(unsigned long token, bool restart, k_timepoint_t end)
++{
++	struct k_sig_ctx *const ctx = &_current->base.sig;
++
++	BUILD_ASSERT(sizeof(end) <= sizeof(ctx->deadline));
++
++	if (ctx->handling) {
++		return false;
++	}
++
++#ifdef CONFIG_USERSPACE
++	if (k_is_in_user_syscall()) {
++		/* the return to user mode delivers the signal and decides */
++		memcpy(&ctx->deadline, &end, sizeof(end));
++		ctx->restart = restart ? Z_SIG_RESTART_EINTR : Z_SIG_RESTART_EINTR_ONLY;
++		return false;
++	}
++#endif /* CONFIG_USERSPACE */
++
++	ARG_UNUSED(end);
++
++	/* a kernel thread runs the handler here, unless a system call of its wait already did */
++	if ((unsigned long)atomic_get(&ctx->delivered) == token) {
++		z_syscall_sig_check_slow();
++	}
++	if ((unsigned long)atomic_get(&ctx->delivered) == token) {
++		/* no handler ran: wait on, unless the signal cannot be delivered here */
++		return !z_sig_interrupts();
++	}
++
++	return restart && ((ctx->action.flags & K_SIG_SA_RESTART) != 0);
++}
++
++bool z_sig_restarting(void)
++{
++	struct k_sig_ctx *const ctx = &_current->base.sig;
++
++	return (ctx->restart == Z_SIG_RESTART_CALL) && !ctx->handling;
++}
++
++k_timepoint_t z_sig_deadline(k_timeout_t timeout)
++{
++	k_timepoint_t end;
++
++	if (z_sig_restarting()) {
++		memcpy(&end, &_current->base.sig.deadline, sizeof(end));
++	} else {
++		end = sys_timepoint_calc(timeout);
++	}
++
++	return end;
++}
++
++/* the thread a queued signal reaches, if it is in a wait that signal interrupts */
+ static void z_sig_interrupt_target(k_tid_t tid, int signo)
+ {
+ 	if (k_sig_ismember(&tid->base.sig.mask, signo) == 0) {
+@@ -486,6 +546,33 @@ int z_vrfy_k_sig_queue(k_pid_t pid, int signo, union k_sig_val value)
+ #include <zephyr/syscalls/k_sig_queue_mrsh.c>
+ #endif
+ 
++static bool sig_set_empty(const struct k_sig_set *set)
++{
++	for (size_t i = 0; i < ARRAY_SIZE(set->sig); i++) {
++		if (set->sig[i] != 0UL) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/* the wait fails with -EINTR: a signal is due, or was delivered since @a token */
++static bool sig_timedwait_interrupted(unsigned long *token, bool restart, k_timepoint_t end)
++{
++	if (!z_sig_interrupts() &&
++	    ((unsigned long)atomic_get(&_current->base.sig.delivered) == *token)) {
++		return false;
++	}
++	if (z_sig_interrupted(*token, restart, end)) {
++		/* a kernel thread's handler ran: it waits on */
++		*token = (unsigned long)atomic_get(&_current->base.sig.delivered);
++		return false;
++	}
++
++	return true;
++}
++
+ int z_impl_k_sig_timedwait(const struct k_sig_set *ZRESTRICT set, struct k_sig_info *ZRESTRICT info,
+ 			   k_timeout_t timeout)
+ {
+@@ -497,11 +584,13 @@ int z_impl_k_sig_timedwait(const struct k_sig_set *ZRESTRICT set, struct k_sig_i
+ 	__ASSERT_NO_MSG(!k_is_in_isr());
+ 
+ 	int ret = -EAGAIN;
+-	const unsigned long token = (unsigned long)atomic_get(&_current->base.sig.delivered);
++	unsigned long token = (unsigned long)atomic_get(&_current->base.sig.delivered);
+ 	uint8_t pos = UINT8_MAX;
+ 	k_tid_t const tid = _current;
+ 	int self = (int)(intptr_t)tid;
+-	k_timepoint_t end = sys_timepoint_calc(timeout);
++	k_timepoint_t end = z_sig_deadline(timeout);
++	/* waiting for no signal is waiting for a handler: that never restarts */
++	const bool restart = IS_ENABLED(CONFIG_SIGNAL_TIMEDWAIT_RESTART) && !sig_set_empty(set);
+ 
+ 	do {
+ 
+@@ -548,8 +637,7 @@ int z_impl_k_sig_timedwait(const struct k_sig_set *ZRESTRICT set, struct k_sig_i
+ 				LOG_DBG("signaled, but failed to match! signalled: %d "
+ 					"result: %x ",
+ 					signalled, result);
+-				if (z_sig_interrupts() ||
+-				    ((unsigned long)atomic_get(&_current->base.sig.delivered) != token)) {
++				if (sig_timedwait_interrupted(&token, restart, end)) {
+ 					/* a signal outside the set is due, or was delivered meanwhile */
+ 					ret = -EINTR;
+ 					break;
+@@ -576,8 +664,7 @@ int z_impl_k_sig_timedwait(const struct k_sig_set *ZRESTRICT set, struct k_sig_i
+ 					break;
+ 				}
+ 				(void)k_poll_signal_raise(&k_sig_fifo_ready, result);
+-				if (z_sig_interrupts() ||
+-				    ((unsigned long)atomic_get(&_current->base.sig.delivered) != token)) {
++				if (sig_timedwait_interrupted(&token, restart, end)) {
+ 					/* a signal of our own is due: it does not wait out the tick */
+ 					ret = -EINTR;
+ 					break;
+@@ -704,6 +791,10 @@ int z_impl_k_sig_abandon(const struct k_sig_set *mask)
+ 	k_tid_t tid = _current;
+ 
+ 	tid->base.sig.handling = false;
++	if (tid->base.sig.restart == Z_SIG_RESTART_PENDING) {
++		/* the interrupted context the call was to restart in is left behind */
++		tid->base.sig.restart = Z_SIG_RESTART_NONE;
++	}
+ #ifdef CONFIG_SIGNAL_FAULT
+ 	tid->base.sig.fault = K_SIG_FAULT_NONE;
+ #endif /* CONFIG_SIGNAL_FAULT */
+diff --git a/lib/os/Kconfig b/lib/os/Kconfig
+--- a/lib/os/Kconfig
++++ b/lib/os/Kconfig
+@@ -216,6 +216,16 @@ config BOOT_FDT
+ 	  Enable helpers for validating and copying boot firmware device tree
+ 	  blobs into caller-owned storage.
+ 
++config SYS_CLOCK_NANOSLEEP_RESTART
++	bool "Restart sys_clock_nanosleep() after a handler"
++	depends on SIGNAL
++	default y
++	help
++	  A sys_clock_nanosleep() a caught signal interrupts restarts when its
++	  handler, installed with K_SIG_SA_RESTART, returns, and keeps its original
++	  deadline. Disabled, it fails with -EINTR after any handler, as it always
++	  does when called with SYS_TIMER_NO_RESTART.
++
+ rsource "Kconfig.atomics"
+ rsource "Kconfig.cbprintf"
+ rsource "zvfs/Kconfig"
+diff --git a/lib/os/clock.c b/lib/os/clock.c
+--- a/lib/os/clock.c
++++ b/lib/os/clock.c
+@@ -147,6 +147,8 @@ int z_impl_sys_clock_nanosleep(int clock_id, int flags, const struct timespec *r
+ 	struct timespec duration = {0, 0};
+ 	const bool update_rmtp = rmtp != NULL;
+ 	const bool abstime = (flags & SYS_TIMER_ABSTIME) != 0;
++	const bool restart = IS_ENABLED(CONFIG_SYS_CLOCK_NANOSLEEP_RESTART) &&
++			     ((flags & SYS_TIMER_NO_RESTART) == 0);
+ 
+ 	if (!is_valid_clock_id(clock_id)) {
+ 		return -EINVAL;
+@@ -178,8 +180,8 @@ int z_impl_sys_clock_nanosleep(int clock_id, int flags, const struct timespec *r
+ 		(void)timespec_add(&duration, &rem);
+ 	}
+ 
+-	timeout = timespec_to_timeout(&duration, NULL);
+-	end = sys_timepoint_calc(timeout);
++	end = z_sig_deadline(timespec_to_timeout(&duration, NULL));
++	timeout = sys_timepoint_timeout(end);
+ 	do {
+ 		unsigned long token;
+ 		bool interrupted;
+@@ -191,7 +193,7 @@ int z_impl_sys_clock_nanosleep(int clock_id, int flags, const struct timespec *r
+ 
+ 			interrupted = z_sig_pend_end(token) && (left != 0);
+ 		}
+-		if (interrupted) {
++		if (interrupted && !z_sig_interrupted(token, restart, end)) {
+ 			if (update_rmtp) {
+ 				timespec_from_timeout(sys_timepoint_timeout(end), rmtp);
+ 			}
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -162,11 +162,29 @@ config ZVFS_POLL_MAX
+ 	help
+ 	  Maximum number of entries supported for poll() call.
+ 
++config ZVFS_POLL_RESTART
++	bool "Restart zvfs_poll() after a handler"
++	depends on SIGNAL
++	default y
++	help
++	  A zvfs_poll() a caught signal interrupts restarts when its handler,
++	  installed with K_SIG_SA_RESTART, returns, and keeps its original
++	  deadline. Disabled, it fails with errno EINTR after any handler.
++
+ config ZVFS_SELECT
+ 	bool "ZVFS select"
+ 	help
+ 	  Enable support for zvfs_select().
+ 
++config ZVFS_SELECT_RESTART
++	bool "Restart zvfs_select() after a handler"
++	depends on ZVFS_SELECT && SIGNAL
++	default y
++	help
++	  A zvfs_select() a caught signal interrupts restarts when its handler,
++	  installed with K_SIG_SA_RESTART, returns, and keeps its original
++	  deadline. Disabled, it fails with errno EINTR after any handler.
++
+ endif # ZVFS_POLL
+ 
+ endif # ZVFS
+diff --git a/lib/os/zvfs/zvfs_eventfd.c b/lib/os/zvfs/zvfs_eventfd.c
+--- a/lib/os/zvfs/zvfs_eventfd.c
++++ b/lib/os/zvfs/zvfs_eventfd.c
+@@ -374,17 +374,18 @@ static ssize_t zvfs_eventfd_rw_op(void *obj, void *buf, size_t sz,
+ 		k_spin_unlock(&efd->lock, key);
+ 
+ 		/* wait for a write or close; a signal ends the wait */
+-		if (!z_sig_pend_begin(&token)) {
+-			errno = EINTR;
+-			return -1;
++		if (z_sig_pend_begin(&token)) {
++			err = k_condvar_wait(cond, lock, K_FOREVER);
++			/* interrupted for a signal another thread took: wait again */
++			__ASSERT((err == 0) || (err == -EINTR), "k_condvar_wait() failed: %d", err);
++			if (!z_sig_pend_end(token)) {
++				continue;
++			}
+ 		}
+-		err = k_condvar_wait(cond, lock, K_FOREVER);
+-		if (z_sig_pend_end(token)) {
++		if (!z_sig_interrupted(token, true, sys_timepoint_calc(K_FOREVER))) {
+ 			errno = EINTR;
+ 			return -1;
+ 		}
+-		/* interrupted for a signal another thread took: wait again */
+-		__ASSERT((err == 0) || (err == -EINTR), "k_condvar_wait() failed: %d", err);
+ 	}
+ 
+ unlock:
+diff --git a/lib/os/zvfs/zvfs_poll.c b/lib/os/zvfs/zvfs_poll.c
+--- a/lib/os/zvfs/zvfs_poll.c
++++ b/lib/os/zvfs/zvfs_poll.c
+@@ -18,7 +18,7 @@ bool net_socket_is_tls(void *obj);
+ #define net_socket_is_tls(obj) false
+ #endif
+ 
+-int zvfs_poll_internal(struct zvfs_pollfd *fds, int nfds, k_timeout_t timeout)
++int zvfs_poll_internal(struct zvfs_pollfd *fds, int nfds, k_timeout_t timeout, bool restart)
+ {
+ 	bool retry;
+ 	int ret = 0;
+@@ -34,7 +34,7 @@ int zvfs_poll_internal(struct zvfs_pollfd *fds, int nfds, k_timeout_t timeout)
+ 	const struct fd_op_vtable *offl_vtable = NULL;
+ 	void *offl_ctx = NULL;
+ 
+-	end = sys_timepoint_calc(timeout);
++	end = z_sig_deadline(timeout);
+ 
+ 	pev = poll_events;
+ 	for (pfd = fds, i = nfds; i--; pfd++) {
+@@ -108,15 +108,21 @@ int zvfs_poll_internal(struct zvfs_pollfd *fds, int nfds, k_timeout_t timeout)
+ 
+ 	do {
+ 		unsigned long token;
++		bool interrupted = !z_sig_pend_begin(&token);
+ 
+-		if (!z_sig_pend_begin(&token)) {
+-			errno = EINTR;
+-			return -1;
++		if (!interrupted) {
++			ret = k_poll(poll_events, pev - poll_events, timeout);
++			interrupted = z_sig_pend_end(token);
+ 		}
+-		ret = k_poll(poll_events, pev - poll_events, timeout);
+-		if (z_sig_pend_end(token)) {
+-			errno = EINTR;
+-			return -1;
++		if (interrupted) {
++			if (!z_sig_interrupted(token, restart, end)) {
++				errno = EINTR;
++				return -1;
++			}
++			/* a kernel thread's handler ran: wait again */
++			timeout = sys_timepoint_timeout(end);
++			retry = true;
++			continue;
+ 		}
+ 		/* EAGAIN when timeout expired, EINTR when cancelled (i.e. EOF) */
+ 		if (ret != 0 && ret != -EAGAIN && ret != -EINTR) {
+@@ -190,7 +196,7 @@ int z_impl_zvfs_poll(struct zvfs_pollfd *fds, int nfds, int poll_timeout)
+ 		timeout = K_MSEC(poll_timeout);
+ 	}
+ 
+-	return zvfs_poll_internal(fds, nfds, timeout);
++	return zvfs_poll_internal(fds, nfds, timeout, IS_ENABLED(CONFIG_ZVFS_POLL_RESTART));
+ }
+ 
+ #ifdef CONFIG_USERSPACE
+diff --git a/lib/os/zvfs/zvfs_select.c b/lib/os/zvfs/zvfs_select.c
+--- a/lib/os/zvfs/zvfs_select.c
++++ b/lib/os/zvfs/zvfs_select.c
+@@ -23,7 +23,7 @@
+ 	bit_mask = 1UL << b_idx; \
+ 	}
+ 
+-int zvfs_poll_internal(struct zvfs_pollfd *fds, int nfds, k_timeout_t timeout);
++int zvfs_poll_internal(struct zvfs_pollfd *fds, int nfds, k_timeout_t timeout, bool restart);
+ 
+ void ZVFS_FD_ZERO(struct zvfs_fd_set *set)
+ {
+@@ -144,7 +144,7 @@ int z_impl_zvfs_select(int nfds, struct zvfs_fd_set *ZRESTRICT readfds,
+ 		poll_timeout = timespec_to_timeout(timeout, NULL);
+ 	}
+ 
+-	res = zvfs_poll_internal(pfds, num_pfds, poll_timeout);
++	res = zvfs_poll_internal(pfds, num_pfds, poll_timeout, IS_ENABLED(CONFIG_ZVFS_SELECT_RESTART));
+ 	if (res == -1) {
+ 		return -1;
+ 	}
+diff --git a/scripts/build/gen_syscalls.py b/scripts/build/gen_syscalls.py
+--- a/scripts/build/gen_syscalls.py
++++ b/scripts/build/gen_syscalls.py
+@@ -36,8 +36,9 @@ import sys
+ # Deferred cancellation is checked at cancellation-point entry (before the syscall
+ # may block) via z_syscall_cancel_check(). Other pending signals are drained after
+ # the syscall completes via z_syscall_sig_check() (kernel direct path) or arch
+-# z_sig_handle() on userspace return. Zephyr does not yet support interrupted or
+-# restarted system calls, which would be required for delivery mid-syscall.
++# z_sig_handle() on userspace return. A wait a signal interrupts makes its call fail
++# with EINTR, or restarts it (z_sig_interrupted()): a kernel thread's wait site waits
++# again, a user thread's frame re-enters the call.
+ #
+ # See also
+ # https://pubs.opengroup.org/onlinepubs/9799919799/functions/V2_chap02.html#tag_16_09_05_02
+diff --git a/subsys/net/ip/tcp.c b/subsys/net/ip/tcp.c
+--- a/subsys/net/ip/tcp.c
++++ b/subsys/net/ip/tcp.c
+@@ -4395,18 +4395,34 @@ int net_tcp_connect(struct net_context *context,
+ 		goto out;
+ 	}
+ 
+-	{
+-		unsigned long token;
++	ret = net_tcp_connect_wait(context, timeout);
+ 
+-		if (!z_sig_pend_begin(&token)) {
+-			ret = -EINTR;
+-			goto out;
++out:
++	NET_DBG("[%p] ret=%d", conn, ret);
++
++	return ret;
++}
++
++int net_tcp_connect_wait(struct net_context *context, k_timeout_t timeout)
++{
++	struct tcp *conn = context->tcp;
++	const k_timepoint_t end = z_sig_deadline(timeout);
++	unsigned long token;
++
++	while (true) {
++		bool interrupted = !z_sig_pend_begin(&token);
++
++		if (!interrupted) {
++			(void)k_sem_take(&conn->connect_sem, sys_timepoint_timeout(end));
++			interrupted = z_sig_pend_end(token);
++		}
++		if (!interrupted || (conn->state == TCP_ESTABLISHED)) {
++			break;
+ 		}
+-		(void)k_sem_take(&conn->connect_sem, timeout);
+-		if (z_sig_pend_end(token) && (conn->state != TCP_ESTABLISHED)) {
++		if (!z_sig_interrupted(token, IS_ENABLED(CONFIG_NET_SOCKETS_CONNECT_RESTART),
++				       end)) {
+ 			/* the handshake goes on: a later connect() reports its outcome */
+-			ret = -EINTR;
+-			goto out;
++			return -EINTR;
+ 		}
+ 	}
+ 
+@@ -4416,20 +4432,12 @@ int net_tcp_connect(struct net_context *context,
+ 			tcp_conn_close(conn, -ETIMEDOUT);
+ 		}
+ 
+-		if (conn->rst_received) {
+-			ret = -ECONNREFUSED;
+-		} else {
+-			ret = -ETIMEDOUT;
+-		}
+-		goto out;
++		return conn->rst_received ? -ECONNREFUSED : -ETIMEDOUT;
+ 	}
+ 
+ 	conn->in_connect = false;
+ 
+-out:
+-	NET_DBG("[%p] ret=%d", conn, ret);
+-
+-	return ret;
++	return 0;
+ }
+ 
+ int net_tcp_accept(struct net_context *context, net_tcp_accept_cb_t cb,
+diff --git a/subsys/net/ip/tcp_internal.h b/subsys/net/ip/tcp_internal.h
+--- a/subsys/net/ip/tcp_internal.h
++++ b/subsys/net/ip/tcp_internal.h
+@@ -168,6 +168,26 @@ static inline int net_tcp_connect(struct net_context *context,
+ }
+ #endif
+ 
++/**
++ * @brief Wait for the connection net_tcp_connect() started
++ *
++ * @param context Network context
++ * @param timeout Connect timeout
++ *
++ * @return 0 on success, < 0 on error
++ */
++#if defined(CONFIG_NET_NATIVE_TCP)
++int net_tcp_connect_wait(struct net_context *context, k_timeout_t timeout);
++#else
++static inline int net_tcp_connect_wait(struct net_context *context, k_timeout_t timeout)
++{
++	ARG_UNUSED(context);
++	ARG_UNUSED(timeout);
++
++	return -EPROTONOSUPPORT;
++}
++#endif
++
+ /**
+  * @brief Set TCP socket into listening state
+  *
+diff --git a/subsys/net/lib/sockets/Kconfig b/subsys/net/lib/sockets/Kconfig
+--- a/subsys/net/lib/sockets/Kconfig
++++ b/subsys/net/lib/sockets/Kconfig
+@@ -32,6 +32,26 @@ config NET_SOCKETS_CONNECT_TIMEOUT
+ 	  API call will timeout if we have not received SYN-ACK from
+ 	  peer.
+ 
++config NET_SOCKETS_CONNECT_RESTART
++	bool "Restart zsock_connect() after a handler"
++	depends on SIGNAL
++	default y
++	help
++	  A zsock_connect() a caught signal interrupts restarts when its handler,
++	  installed with K_SIG_SA_RESTART, returns: it goes on waiting for the
++	  connection it started. Disabled, it fails with errno EINTR after any
++	  handler, and the connection is established asynchronously.
++
++config NET_SOCKETS_TIMEOUT_RESTART
++	bool "Restart a socket wait that has a timeout after a handler"
++	depends on SIGNAL
++	default y
++	help
++	  A socket call that waits under a receive timeout, which a caught signal
++	  interrupts, restarts when its handler, installed with K_SIG_SA_RESTART,
++	  returns, and keeps its original deadline. Disabled, it fails with errno
++	  EINTR after any handler. A wait without a timeout restarts either way.
++
+ config NET_SOCKETS_DNS_TIMEOUT
+ 	int "Timeout value in milliseconds for DNS queries"
+ 	default 2000
+diff --git a/subsys/net/lib/sockets/sockets_inet.c b/subsys/net/lib/sockets/sockets_inet.c
+--- a/subsys/net/lib/sockets/sockets_inet.c
++++ b/subsys/net/lib/sockets/sockets_inet.c
+@@ -446,8 +446,21 @@ int zsock_connect_ctx(struct net_context *ctx, const struct net_sockaddr *addr,
+ 			return -1;
+ 		}
+ 
+-		errno = EALREADY;
+-		return -1;
++		if ((net_context_get_type(ctx) != NET_SOCK_STREAM) || !z_sig_restarting()) {
++			errno = EALREADY;
++			return -1;
++		}
++
++		/* the connect a signal interrupted waits on for the connection it started */
++		k_mutex_lock(&ctx->lock, K_FOREVER);
++		ret = net_tcp_connect_wait(ctx, timeout);
++		k_mutex_unlock(&ctx->lock);
++		if (ret < 0) {
++			errno = -ret;
++			return -1;
++		}
++
++		return 0;
+ 	}
+ 
+ 	if (sock_is_nonblock(ctx)) {
+@@ -1013,17 +1026,25 @@ int zsock_wait_data(struct net_context *ctx, k_timeout_t *timeout)
+ 	}
+ 
+ 	if (k_fifo_is_empty(&ctx->recv_q)) {
++		const bool restart = K_TIMEOUT_EQ(*timeout, K_FOREVER) ||
++				     IS_ENABLED(CONFIG_NET_SOCKETS_TIMEOUT_RESTART);
++		const k_timepoint_t end = z_sig_deadline(*timeout);
+ 		unsigned long token;
+ 
+ 		/* Wait for the data to arrive but without holding a lock */
+ 		do {
+-			if (!z_sig_pend_begin(&token)) {
+-				return -EINTR;
++			bool interrupted = !z_sig_pend_begin(&token);
++
++			if (!interrupted) {
++				ret = k_condvar_wait(&ctx->cond.recv, ctx->cond.lock,
++						     sys_timepoint_timeout(end));
++				interrupted = z_sig_pend_end(token);
+ 			}
+-			ret = k_condvar_wait(&ctx->cond.recv, ctx->cond.lock,
+-					     *timeout);
+-			if (z_sig_pend_end(token)) {
+-				return -EINTR;
++			if (interrupted) {
++				if (!z_sig_interrupted(token, restart, end)) {
++					return -EINTR;
++				}
++				ret = -EINTR;
+ 			}
+ 			/* a signal that is not to be delivered: wait on */
+ 		} while (ret == -EINTR);
+@@ -1626,7 +1647,7 @@ static ssize_t zsock_recv_stream_timed(struct net_context *ctx, struct net_msghd
+ 		available_len = msg->msg_iov[iovec].iov_len;
+ 	}
+ 
+-	for (end = sys_timepoint_calc(timeout); max_len > 0; timeout = sys_timepoint_timeout(end)) {
++	for (end = z_sig_deadline(timeout); max_len > 0; timeout = sys_timepoint_timeout(end)) {
+ 
+ 		/* Drain any buffered data before reporting a pending error or
+ 		 * EOF. This ensures data received before the connection was
+diff --git a/tests/kernel/signal/src/main.c b/tests/kernel/signal/src/main.c
+--- a/tests/kernel/signal/src/main.c
++++ b/tests/kernel/signal/src/main.c
+@@ -675,6 +675,114 @@ ZTEST(signal, test_k_sig_interrupts_wait)
+ 	zassert_equal(interrupt_wait_ret, -EINTR);
+ }
+ 
++/*
++ * A wait a caught signal interrupts restarts when the handler was installed with
++ * K_SIG_SA_RESTART, and keeps its deadline however often it is interrupted; it fails with -EINTR
++ * otherwise, always when the sleep asks for it (SYS_TIMER_NO_RESTART), and when its option is
++ * disabled. A user thread restarts where the architecture enters the call again.
++ */
++enum restart_wait {
++	RESTART_SLEEP,
++	RESTART_TIMEDWAIT,
++};
++
++ZTEST_BMEM static volatile int restart_ret;
++ZTEST_BMEM static volatile uint32_t restart_ms;
++ZTEST_BMEM static volatile int restart_handled;
++
++static void restart_handler(int sig, struct k_sig_info *info, void *ucontext)
++{
++	ARG_UNUSED(sig);
++	ARG_UNUSED(info);
++	ARG_UNUSED(ucontext);
++
++	restart_handled++;
++}
++
++static void restart_entry(void *arg1, void *arg2, void *arg3)
++{
++	const enum restart_wait wait = (enum restart_wait)POINTER_TO_INT(arg3);
++	const struct timespec duration = {.tv_nsec = 300 * NSEC_PER_MSEC};
++	struct k_sig_action action = {
++		.handler = restart_handler,
++		.flags = POINTER_TO_INT(arg1),
++	};
++	struct k_sig_set mask;
++	uint32_t start;
++
++	zassert_ok(k_sig_emptyset(&mask));
++	zassert_ok(k_sig_addset(&mask, K_SIG_USR1));
++	zassert_ok(k_sig_mask(K_SIG_UNBLOCK, &mask, NULL));
++	zassert_ok(k_sig_action(K_SIG_USR1, &action, NULL));
++
++	start = k_uptime_get_32();
++	if (wait == RESTART_SLEEP) {
++		restart_ret = sys_clock_nanosleep(SYS_CLOCK_MONOTONIC, POINTER_TO_INT(arg2),
++						  &duration, NULL);
++	} else {
++		zassert_ok(k_sig_emptyset(&mask));
++		zassert_ok(k_sig_addset(&mask, K_SIG_USR2));
++		restart_ret = k_sig_timedwait(&mask, NULL, K_MSEC(300));
++	}
++	restart_ms = k_uptime_get_32() - start;
++
++	action = (struct k_sig_action){.handler = K_SIG_DFL};
++	zassert_ok(k_sig_action(K_SIG_USR1, &action, NULL));
++}
++
++/* a 300 ms wait that a signal interrupts every 50 ms */
++static void restart_run(uint32_t options, int flags, int sleep_flags, enum restart_wait wait,
++			int expect)
++{
++	restart_ret = 1;
++	restart_ms = 0;
++	restart_handled = 0;
++
++	k_thread_create(&noop_test_thread, noop_test_stack, K_THREAD_STACK_SIZEOF(noop_test_stack),
++			restart_entry, INT_TO_POINTER(flags), INT_TO_POINTER(sleep_flags),
++			INT_TO_POINTER(wait), K_LOWEST_APPLICATION_THREAD_PRIO, options, K_NO_WAIT);
++	for (int i = 0; i < 5; i++) {
++		k_msleep(50);
++		(void)k_sig_queue((k_pid_t)&noop_test_thread, K_SIG_USR1, (union k_sig_val){0});
++	}
++	zassert_ok(k_thread_join(&noop_test_thread, K_FOREVER));
++
++	zassert_true(restart_handled > 0, "no handler ran");
++	zassert_equal(restart_ret, expect, "wait %d, flags %#x/%#x: %d", wait, flags, sleep_flags,
++		      restart_ret);
++	if (expect == -EINTR) {
++		zassert_true(restart_ms < 250U, "the first signal did not end the wait: %u ms",
++			     restart_ms);
++	} else {
++		/* restarted with the full timeout each time, it would end after 550 ms */
++		zassert_true((restart_ms >= 290U) && (restart_ms < 500U),
++			     "the wait did not keep its deadline: %u ms", restart_ms);
++	}
++}
++
++static void k_sig_action_restart(uint32_t options)
++{
++	const bool restarts =
++		((options & K_USER) == 0U) || IS_ENABLED(CONFIG_ARCH_HAS_SIGNAL_RESTART);
++	const bool sleep = restarts && IS_ENABLED(CONFIG_SYS_CLOCK_NANOSLEEP_RESTART);
++	const bool wait = restarts && IS_ENABLED(CONFIG_SIGNAL_TIMEDWAIT_RESTART);
++
++	restart_run(options, K_SIG_SA_RESTART, 0, RESTART_SLEEP, sleep ? 0 : -EINTR);
++	restart_run(options, K_SIG_SA_RESTART, SYS_TIMER_NO_RESTART, RESTART_SLEEP, -EINTR);
++	restart_run(options, 0, 0, RESTART_SLEEP, -EINTR);
++	restart_run(options, K_SIG_SA_RESTART, 0, RESTART_TIMEDWAIT, wait ? -EAGAIN : -EINTR);
++}
++
++ZTEST(signal, test_k_sig_action)
++{
++	k_sig_action_restart(0);
++#ifdef CONFIG_USERSPACE
++	if (!IS_ENABLED(CONFIG_COVERAGE)) {
++		k_sig_action_restart(K_USER | K_INHERIT_PERMS);
++	}
++#endif
++}
++
+ 
+ static void *setup(void)
+ {
