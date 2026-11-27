@@ -703,6 +703,16 @@ strict POSIX semantics for fully-masked processes. Kernel-resolved process
 delivery bypasses the per-thread-object permission check, since :c:func:`kill`
 authorization is process-level.
 
+A stop signal - ``SIGSTOP``, or ``SIGTSTP``, ``SIGTTIN`` and ``SIGTTOU`` at
+their default action - stops the whole process from the sender: every member
+halts where it is, whether it runs in user space or waits in a call, and the
+parent sees the stop through :c:func:`waitpid` with ``WUNTRACED``. ``SIGCONT``
+resumes the members, and a waiting call carries on without failing with
+``EINTR``: a sleep or timeout that ended while the process was stopped
+returns at once. A stop signal that every member blocks pends at process
+scope and stops the process when a member unblocks it, unless ``SIGCONT`` was
+generated meanwhile: that stop is void.
+
 Signal dispositions are likewise a property of the process: installed by any
 member thread, in force for every member, and purged when the process is
 reaped. ``sys_clone()`` duplicates the parent's dispositions into a new
