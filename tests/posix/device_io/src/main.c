@@ -18,7 +18,57 @@
 #include <zephyr/ztest.h>
 
 #include "../../shared/linux_compat_test.h"
+#include "../../shared/restart_common.h"
 #include "test_fs.h"
+
+enum restart_wait {
+	RESTART_WAIT_POLL,
+	RESTART_WAIT_SELECT,
+	RESTART_WAIT_PSELECT,
+};
+
+/*
+ * A wait for an event that never comes, which a handler interrupts: under SA_RESTART it goes on
+ * to its original timeout when the configuration says so, and fails with EINTR otherwise.
+ */
+static void restart_wait_check(enum restart_wait wait, bool restart)
+{
+	const enum restart_how hows[] = {RESTART_SA_RESTART, RESTART_SA_NONE};
+	int efd = eventfd(0, EFD_NONBLOCK);
+
+	zassert_true(efd >= 0, "eventfd() failed, errno=%d", errno);
+	ARRAY_FOR_EACH(hows, i) {
+		const bool restarts = (hows[i] == RESTART_SA_RESTART) && restart;
+		struct pollfd pfd = {.fd = efd, .events = POLLIN};
+		struct timeval tv = {.tv_usec = RESTART_WAIT_MS * USEC_PER_MSEC};
+		struct timespec ts = {.tv_nsec = RESTART_WAIT_MS * NSEC_PER_MSEC};
+		uint32_t elapsed = now_ms();
+		fd_set readfds;
+		int ret;
+
+		FD_ZERO(&readfds);
+		FD_SET(efd, &readfds);
+		restart_begin(hows[i], NULL, NULL);
+		if (wait == RESTART_WAIT_POLL) {
+			ret = poll(&pfd, 1, RESTART_WAIT_MS);
+		} else if (wait == RESTART_WAIT_SELECT) {
+			ret = select(efd + 1, &readfds, NULL, NULL, &tv);
+		} else {
+			ret = pselect(efd + 1, &readfds, NULL, NULL, &ts, NULL);
+		}
+		elapsed = now_ms() - elapsed;
+		zassert_true(restart_end() > 0, "no handler ran");
+		if (restarts) {
+			zassert_equal(ret, 0, "the interrupted wait did not restart: errno %d",
+				      errno);
+		} else {
+			zassert_equal(ret, -1);
+			zassert_equal(errno, EINTR);
+		}
+		restart_check_elapsed(restarts, elapsed);
+	}
+	zassert_ok(close(efd));
+}
 
 static void cleanup_test_file(void)
 {
@@ -201,6 +251,8 @@ ZTEST_USER(posix_device_io, test_poll)
 	zassert_true((pfd.revents & POLLIN) != 0);
 
 	zassert_ok(close(efd));
+
+	restart_wait_check(RESTART_WAIT_POLL, RESTART_POLL);
 }
 
 ZTEST_USER(posix_device_io, test_select_fd_macros)
@@ -235,6 +287,8 @@ ZTEST_USER(posix_device_io, test_select_fd_macros)
 	zassert_ok(eventfd_read(efd, &val));
 
 	zassert_ok(close(efd));
+
+	restart_wait_check(RESTART_WAIT_SELECT, RESTART_SELECT);
 }
 
 ZTEST_USER(posix_device_io, test_pselect)
@@ -261,6 +315,8 @@ ZTEST_USER(posix_device_io, test_pselect)
 	zassert_true(FD_ISSET(efd, &readfds));
 
 	zassert_ok(close(efd));
+
+	restart_wait_check(RESTART_WAIT_PSELECT, RESTART_SELECT);
 }
 
 ZTEST_USER(posix_device_io, test_perror)
