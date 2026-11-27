@@ -101,7 +101,9 @@ struct timeval;
  * @param timeout   Maximum wait time, or NULL to block indefinitely.
  * @param sigmask   Signal mask to apply during the wait, or NULL.
  * @return Number of ready file descriptors on success, 0 on timeout,
- *         or -1 with errno set on failure.
+ *         or -1 with errno set on failure: @c EINTR when a signal handler interrupted the wait.
+ *         After a handler installed with @c SA_RESTART the wait goes on to its original timeout
+ *         instead, unless @c CONFIG_ZVFS_SELECT_RESTART is disabled.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/pselect.html
  */
 int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
@@ -116,7 +118,9 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
  * @param errorfds  Set of file descriptors to watch for errors, or NULL.
  * @param timeout   Maximum wait time, or NULL to block indefinitely.
  * @return Number of ready file descriptors on success, 0 on timeout,
- *         or -1 with errno set on failure.
+ *         or -1 with errno set on failure: @c EINTR when a signal handler interrupted the wait.
+ *         After a handler installed with @c SA_RESTART the wait goes on to its original timeout
+ *         instead, unless @c CONFIG_ZVFS_SELECT_RESTART is disabled.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/select.html
  */
 int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *errorfds, struct timeval *timeout);

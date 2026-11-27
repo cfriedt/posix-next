@@ -74,7 +74,9 @@ BUILD_ASSERT(POLLWRNORM == POLLOUT, "POLLWRNORM must be equal to POLLOUT");
  * @param nfds    Number of entries in @p fds.
  * @param timeout Timeout in milliseconds; -1 to block indefinitely, 0 to return immediately.
  * @return Number of file descriptors with non-zero @c revents on success,
- *         0 on timeout, or -1 with errno set on failure.
+ *         0 on timeout, or -1 with errno set on failure: @c EINTR when a signal handler
+ *         interrupted the wait. After a handler installed with @c SA_RESTART the wait goes on
+ *         to its original timeout instead, unless @c CONFIG_ZVFS_POLL_RESTART is disabled.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/poll.html
  */
 int poll(struct pollfd *fds, nfds_t nfds, int timeout);

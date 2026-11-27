@@ -1,6 +1,5 @@
 /*
- * Copyright (c) 2018 Intel Corporation
- *
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -19,7 +18,8 @@ unsigned sleep(unsigned int seconds)
 	struct timespec req = {.tv_sec = seconds};
 	struct timespec rem = {0};
 
-	if (sys_clock_nanosleep(SYS_CLOCK_REALTIME, 0, &req, &rem) == 0) {
+	/* a handler ends the sleep, whatever its SA_RESTART */
+	if (sys_clock_nanosleep(SYS_CLOCK_REALTIME, SYS_TIMER_NO_RESTART, &req, &rem) == 0) {
 		return 0;
 	}
 

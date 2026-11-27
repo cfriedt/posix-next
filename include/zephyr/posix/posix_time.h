@@ -201,7 +201,10 @@ int clock_gettime(clockid_t clock_id, struct timespec *ts);
  * @param flags    0 for a relative sleep, @c TIMER_ABSTIME for an absolute wakeup time.
  * @param rqtp     Requested sleep duration or absolute wakeup time.
  * @param rmtp     Output: remaining time if interrupted (only for relative sleeps), or NULL.
- * @return 0 on success, or a positive error number on failure.
+ * @return 0 on success, or a positive error number on failure: @c EINTR when a signal
+ *         handler interrupted the sleep. After a handler installed with @c SA_RESTART the sleep
+ *         goes on to its original end instead, unless
+ *         @c CONFIG_SYS_CLOCK_NANOSLEEP_RESTART is disabled.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/clock_nanosleep.html
  */
 int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec *rqtp,
@@ -289,7 +292,10 @@ struct tm *localtime_r(const time_t *ZRESTRICT timer, struct tm *ZRESTRICT resul
  * @ingroup posix_option_group_timers
  * @param rqtp Requested sleep duration.
  * @param rmtp Output: remaining time if the call was interrupted, or NULL.
- * @return 0 on success, or -1 with errno set on failure.
+ * @return 0 on success, or -1 with errno set on failure: @c EINTR when a signal handler
+ *         interrupted the sleep. After a handler installed with @c SA_RESTART the sleep goes on
+ *         to its original end instead, unless @c CONFIG_SYS_CLOCK_NANOSLEEP_RESTART is
+ *         disabled.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/nanosleep.html
  */
 int nanosleep(const struct timespec *rqtp, struct timespec *rmtp);
