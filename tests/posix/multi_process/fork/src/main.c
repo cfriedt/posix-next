@@ -6,10 +6,12 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <zephyr/ztest.h>
@@ -110,6 +112,30 @@ static void fork_sigmask(void)
 	zassert_ok(pthread_sigmask(SIG_SETMASK, &old, NULL));
 }
 
+/* SIGKILL ends a child that spins in user space and never enters the kernel */
+static void fork_kill(void)
+{
+	const struct timespec spin = {.tv_nsec = 100 * NSEC_PER_MSEC};
+	int status = -1;
+	pid_t pid;
+
+	pid = fork();
+	zassert_true(pid >= 0, "fork failed: %d", errno);
+	if (pid == 0) {
+		/* preemptible, so that a parent on the same CPU runs while it spins */
+		k_thread_priority_set(k_current_get(), K_LOWEST_APPLICATION_THREAD_PRIO);
+		while (true) {
+			/* never enters the kernel */
+		}
+	}
+
+	zassert_ok(nanosleep(&spin, NULL));
+	zassert_ok(kill(pid, SIGKILL));
+	zassert_equal(waitpid(pid, &status, 0), pid);
+	zassert_true(WIFSIGNALED(status), "the spinning child was not killed (status %#x)", status);
+	zassert_equal(WTERMSIG(status), SIGKILL);
+}
+
 static ZTEST_DMEM volatile unsigned int atfork_stages;
 
 static void atfork_prepare(void)
@@ -146,6 +172,72 @@ static void fork_atfork(void)
 	zassert_true(WIFEXITED(status));
 	zassert_equal(WEXITSTATUS(status), 9, "the child did not see prepare and child only");
 	zassert_equal(atfork_stages, 1U | 2U, "the parent ran %#x", atfork_stages);
+}
+
+/* posted by the round trip a thread makes after the kills: a user thread cannot reach another's
+ * stack
+ */
+static ZTEST_BMEM sem_t fork_round_done;
+
+/* forks a child and reaps it; posts when the round trip completed */
+static void *fork_round_trip(void *arg)
+{
+	pid_t pid = fork();
+
+	ARG_UNUSED(arg);
+	if (pid == 0) {
+		_exit(0);
+	}
+	if ((pid > 0) && (waitpid(pid, NULL, 0) == pid)) {
+		(void)sem_post(&fork_round_done);
+	}
+
+	return NULL;
+}
+
+/*
+ * SIGSTOP, SIGCONT and SIGKILL sent to children that exit the moment they run, as stress-ng's
+ * sigchld stressor sends them: on two CPUs the signals land on the exit itself. A stop halts no
+ * exit, the exit runs once, the status is the exit's or the kill's, and the kernel keeps nothing
+ * of the child: a fork afterwards completes instead of waiting on a lock the child took with it.
+ */
+static void fork_kill_exiting(void)
+{
+	struct timespec deadline;
+	pthread_t th;
+	int status;
+	int rc;
+
+	for (int i = 0; i < 64; i++) {
+		pid_t pid = fork();
+
+		zassert_true(pid >= 0, "round %d: fork failed: %d", i, errno);
+		if (pid == 0) {
+			_exit(0);
+		}
+		if (IS_ENABLED(CONFIG_PROCESS_STOP)) {
+			rc = kill(pid, SIGSTOP);
+			zassert_equal(rc, 0, "round %d: stop %d errno %d", i, rc, errno);
+			rc = kill(pid, SIGCONT);
+			zassert_equal(rc, 0, "round %d: continue %d errno %d", i, rc, errno);
+		}
+		rc = kill(pid, SIGKILL);
+		zassert_equal(rc, 0, "round %d: kill %d errno %d", i, rc, errno);
+		status = -1;
+		zassert_equal(waitpid(pid, &status, 0), pid, "round %d: errno %d", i, errno);
+		zassert_true((WIFEXITED(status) && (WEXITSTATUS(status) == 0)) ||
+			     (WIFSIGNALED(status) && (WTERMSIG(status) == SIGKILL)),
+			     "round %d: status %#x", i, status);
+	}
+
+	zassert_ok(sem_init(&fork_round_done, 0, 0));
+	zassert_ok(pthread_create(&th, NULL, fork_round_trip, NULL));
+	zassert_ok(clock_gettime(CLOCK_REALTIME, &deadline));
+	deadline.tv_sec += 5;
+	zassert_ok(sem_timedwait(&fork_round_done, &deadline),
+		   "a fork after the kills did not complete");
+	zassert_ok(pthread_join(th, NULL));
+	zassert_ok(sem_destroy(&fork_round_done));
 }
 
 ZTEST_USER(posix_fork, test_fork)
@@ -211,6 +303,8 @@ ZTEST_USER(posix_fork, test_fork)
 	fork_dispositions();
 	fork_sigmask();
 	fork_atfork();
+	fork_kill();
+	fork_kill_exiting();
 }
 
 ZTEST_SUITE(posix_fork, NULL, NULL, NULL, NULL, NULL);
