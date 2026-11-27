@@ -1,0 +1,323 @@
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+index 7f1a5a3c466..5e260679221 100644
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -180,6 +180,9 @@ FUNC_NORETURN void z_process_exit_signaled(int sig);
+ /* the calling thread belongs to one of the kernel-reserved processes */
+ bool z_process_self_is_reserved(void);
+ 
++/* a K_SIG_KILL ends every member of @a proc; false for a kernel-reserved process */
++bool z_process_kill(struct k_process *proc);
++
+ /*
+  * Release-side providers and the number query, implemented by lib/os. The
+  * kernel never calls an allocator: it hands memory back to the provider that
+@@ -339,6 +342,12 @@ static inline bool z_process_self_is_reserved(void)
+ {
+ 	return true;
+ }
++
++static inline bool z_process_kill(struct k_process *proc)
++{
++	ARG_UNUSED(proc);
++	return false;
++}
+ #endif /* CONFIG_PROCESS */
+ 
+ #ifdef CONFIG_PROCESS
+@@ -783,6 +792,8 @@ FUNC_NORETURN void z_sig_fault_entry(void);
+ FUNC_NORETURN void z_sig_kill_self(void);
+ /* interrupt the CPU @a thread runs on, if another, so that it passes its exit path */
+ void z_sched_kick(struct k_thread *thread);
++/* interrupt every CPU, so that each passes its exit path */
++void z_sched_kick_all(void);
+ /* a signal may be deliverable to tid (its own or its process's) */
+ bool z_sig_pending_any(struct k_thread *tid);
+ #ifdef CONFIG_PROCESS
+diff --git a/kernel/process.c b/kernel/process.c
+index 956279639f7..d3196c257ca 100644
+--- a/kernel/process.c
++++ b/kernel/process.c
+@@ -1250,6 +1250,36 @@ bool z_process_self_is_reserved(void)
+ 	return process_is_reserved(process_self());
+ }
+ 
++#ifdef CONFIG_SIGNAL
++bool z_process_kill(struct k_process *proc)
++{
++	struct k_thread *t;
++
++	if ((proc == NULL) || process_is_reserved(proc)) {
++		return false;
++	}
++
++	K_SPINLOCK(&process_lock) {
++		if (proc->state != K_PROCESS_ACTIVE) {
++			/* already on its way out: an exiting member takes no kill that would exit
++			 * it again
++			 */
++			K_SPINLOCK_BREAK;
++		}
++		/* killed, whatever a member's exit says meanwhile */
++		proc->state = K_PROCESS_EXITING;
++		proc->wstatus = K_WSTATUS_SIGNALED(K_SIG_KILL);
++		/* the first member back in the kernel ends the process, and with it the others */
++		SYS_DLIST_FOR_EACH_CONTAINER(&proc->threads, t, process_node) {
++			t->base.sig.killed = true;
++		}
++	}
++	z_sched_kick_all();
++
++	return true;
++}
++#endif /* CONFIG_SIGNAL */
++
+ void z_process_exit_signaled(int sig)
+ {
+ 	if (process_is_reserved(process_self())) {
+diff --git a/kernel/sched.c b/kernel/sched.c
+index 5e33529a381..8e2e452cb08 100644
+--- a/kernel/sched.c
++++ b/kernel/sched.c
+@@ -338,6 +338,13 @@ void z_sched_kick(struct k_thread *thread)
+ #endif /* CONFIG_SMP && CONFIG_SCHED_IPI_SUPPORTED */
+ }
+ 
++void z_sched_kick_all(void)
++{
++#if defined(CONFIG_SMP) && defined(CONFIG_SCHED_IPI_SUPPORTED)
++	arch_sched_broadcast_ipi();
++#endif /* CONFIG_SMP && CONFIG_SCHED_IPI_SUPPORTED */
++}
++
+ void z_thread_halt(struct k_thread *thread, k_spinlock_key_t key,
+ 					bool terminate)
+ {
+diff --git a/kernel/signal.c b/kernel/signal.c
+index 091775e7ea0..36dca6b4846 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -494,6 +494,12 @@ static bool sig_kill_force(k_tid_t tid)
+ 		/* a kernel thread that blocks it takes it once it unblocks it */
+ 		return true;
+ 	}
++#ifdef CONFIG_PROCESS
++	if (z_process_kill(tid->process)) {
++		/* directed at one member or not, it ends the whole process */
++		return true;
++	}
++#endif /* CONFIG_PROCESS */
+ 	if ((tid->base.user_options & K_USER) == 0U) {
+ 		if (tid == _current) {
+ 			/* the return from the system call that sent it ends the thread */
+@@ -518,6 +524,11 @@ void z_sig_wake(struct k_sig_wake *wake)
+ 	if ((wake->signo == K_SIG_KILL) && (wake->tid != NULL) && !sig_kill_force(wake->tid)) {
+ 		return;
+ 	}
++#ifdef CONFIG_PROCESS
++	if ((wake->signo == K_SIG_KILL) && (wake->tid == NULL)) {
++		(void)z_process_kill(wake->proc);
++	}
++#endif /* CONFIG_PROCESS */
+ 	if (wake->wait_sig != NULL) {
+ 		/* the target blocks in a wait signals interrupt: it returns to claim */
+ 		/*
+diff --git a/tests/kernel/process/src/main.c b/tests/kernel/process/src/main.c
+index f8a23973880..dfb0c61e82f 100644
+--- a/tests/kernel/process/src/main.c
++++ b/tests/kernel/process/src/main.c
+@@ -1084,6 +1084,42 @@ static void kill_unclaimed_reuse(void)
+ 		      unclaimed_seen);
+ }
+ 
++/* a kernel thread that lets the kill through, asleep in the kernel: the kill reaches it there */
++static void sleep_child_entry(void *p1, void *p2, void *p3)
++{
++	struct k_sig_set set;
++
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	k_sig_emptyset(&set);
++	k_sig_addset(&set, K_SIG_KILL);
++	(void)k_sig_mask(K_SIG_UNBLOCK, &set, NULL);
++	k_sleep(K_SECONDS(10));
++	k_exit(0);
++}
++
++/* K_SIG_KILL ends a process whose member sleeps in the kernel; its exit takes no further signal */
++static void kill_sleeping_member(void)
++{
++	int ws = 0;
++	k_pid_t child = &child_a;
++	struct sys_clone_args args = {
++		.entry = sleep_child_entry,
++		.thread = &child_a,
++		.stack = child_stack_a,
++		.stack_size = STATIC_PROC_STACK_SIZE,
++		.prio = K_LOWEST_APPLICATION_THREAD_PRIO,
++	};
++
++	zassert_ok(sys_clone(&args, NULL));
++	k_msleep(50);
++	zassert_ok(k_kill(child, K_SIG_KILL));
++	zassert_ok(k_waitpid(child, NULL, &ws, 0, K_SECONDS(5)), "the sleeping child lives on");
++	zassert_true(K_WIFSIGNALED(ws) && (K_WTERMSIG(ws) == K_SIG_KILL), "status 0x%x", ws);
++}
++
+ ZTEST(kernel_process, test_kill)
+ {
+ 	int ws = 1;
+@@ -1124,6 +1160,8 @@ ZTEST(kernel_process, test_kill)
+ 	zassert_not_equal(elig_recipient, child,
+ 			  "signal was delivered to the leader, not the eligible thread");
+ 
++	kill_sleeping_member();
++
+ 	if (IS_ENABLED(CONFIG_SYS_THREAD)) {
+ 		kill_unclaimed_reuse();
+ 	}
+diff --git a/tests/kernel/process/user/CMakeLists.txt b/tests/kernel/process/user/CMakeLists.txt
+new file mode 100644
+index 00000000000..6e65dea1f1c
+--- /dev/null
++++ b/tests/kernel/process/user/CMakeLists.txt
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: Apache-2.0
++
++cmake_minimum_required(VERSION 3.20.0)
++find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
++project(kernel_process_user)
++
++target_sources(app PRIVATE src/main.c)
+diff --git a/tests/kernel/process/user/prj.conf b/tests/kernel/process/user/prj.conf
+new file mode 100644
+index 00000000000..45c64cdc9c7
+--- /dev/null
++++ b/tests/kernel/process/user/prj.conf
+@@ -0,0 +1,6 @@
++CONFIG_ZTEST=y
++CONFIG_TEST_USERSPACE=y
++CONFIG_USERSPACE=y
++CONFIG_PROCESS=y
++CONFIG_SYS_PROCESS=y
++CONFIG_SIGNAL=y
+diff --git a/tests/kernel/process/user/src/main.c b/tests/kernel/process/user/src/main.c
+new file mode 100644
+index 00000000000..7e24b274578
+--- /dev/null
++++ b/tests/kernel/process/user/src/main.c
+@@ -0,0 +1,95 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <time.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/sys/clock.h>
++#include <zephyr/sys/process.h>
++#include <zephyr/sys/thread.h>
++#include <zephyr/ztest.h>
++
++#define CHILD_STACK_SIZE 2048
++#define SLEEP_EXIT_CODE  7
++
++static K_THREAD_STACK_DEFINE(child_stack, CHILD_STACK_SIZE);
++static struct k_thread child;
++
++/* user mode, never entering the kernel */
++static void spin_entry(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	while (true) {
++		/* no system call */
++	}
++}
++
++/* user mode: a one-second sleep, then the exit code tells whether it completed */
++static void sleep_entry(void *p1, void *p2, void *p3)
++{
++	const struct timespec duration = {.tv_sec = 1};
++	struct timespec rem;
++
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	k_exit((sys_clock_nanosleep(SYS_CLOCK_MONOTONIC, 0, &duration, &rem) == 0) ? SLEEP_EXIT_CODE
++										 : 1);
++}
++
++/* a child process whose only thread runs entry in user mode, preemptible so this thread runs */
++static k_pid_t clone_user(k_thread_entry_t entry)
++{
++	struct sys_clone_args args = {
++		.entry = entry,
++		.thread = &child,
++		.stack = child_stack,
++		.stack_size = K_THREAD_STACK_SIZEOF(child_stack),
++		.prio = K_LOWEST_APPLICATION_THREAD_PRIO,
++		.options = K_USER,
++	};
++
++	zassert_ok(sys_clone(&args, NULL));
++
++	return &child;
++}
++
++/* K_SIG_KILL ends a process whose thread spins in user mode */
++static void kill_spinning(void)
++{
++	int ws = 0;
++	k_pid_t pid = clone_user(spin_entry);
++
++	k_msleep(100);
++	zassert_ok(k_kill(pid, K_SIG_KILL));
++	zassert_ok(k_waitpid(pid, NULL, &ws, 0, K_SECONDS(5)), "the spinning child lives on");
++	zassert_true(K_WIFSIGNALED(ws) && (K_WTERMSIG(ws) == K_SIG_KILL), "status 0x%x", ws);
++}
++
++/* K_SIG_KILL ends a process whose thread sleeps in a system call; its exit takes no further
++ * signal
++ */
++static void kill_sleeping(void)
++{
++	int ws = 0;
++	k_pid_t pid = clone_user(sleep_entry);
++
++	k_msleep(100);
++	zassert_ok(k_kill(pid, K_SIG_KILL));
++	zassert_ok(k_waitpid(pid, NULL, &ws, 0, K_SECONDS(5)), "the sleeping child lives on");
++	zassert_true(K_WIFSIGNALED(ws) && (K_WTERMSIG(ws) == K_SIG_KILL), "status 0x%x", ws);
++}
++
++ZTEST(kernel_process_user, test_kill)
++{
++	kill_spinning();
++	kill_sleeping();
++}
++
++ZTEST_SUITE(kernel_process_user, NULL, NULL, NULL, NULL, NULL);
+diff --git a/tests/kernel/process/user/testcase.yaml b/tests/kernel/process/user/testcase.yaml
+new file mode 100644
+index 00000000000..48497683688
+--- /dev/null
++++ b/tests/kernel/process/user/testcase.yaml
+@@ -0,0 +1,11 @@
++common:
++  tags:
++    - kernel
++    - process
++    - userspace
++tests:
++  kernel.process.user:
++    # children that run in user mode and never enter the kernel
++    filter: CONFIG_ARCH_HAS_USERSPACE and CONFIG_ARCH_HAS_SIGNAL_KILL
++    integration_platforms:
++      - qemu_x86
