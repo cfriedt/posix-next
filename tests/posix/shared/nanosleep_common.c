@@ -12,6 +12,7 @@
 #include <zephyr/ztest.h>
 
 #include "linux_compat_test.h"
+#include "restart_common.h"
 
 #define SELECT_NANOSLEEP       1
 #define SELECT_CLOCK_NANOSLEEP 0
@@ -227,4 +228,28 @@ void common_errors(int selection, clockid_t clock_id, int flags)
 		zassert_equal(req.tv_sec, 0, "actual: %d expected: %d", (int)req.tv_sec, 0);
 		zassert_equal(req.tv_nsec, 0, "actual: %d expected: %d", (int)req.tv_nsec, 0);
 	})
+}
+
+void common_restart(int selection, clockid_t clock_id)
+{
+	const struct timespec rqtp = {.tv_nsec = RESTART_WAIT_MS * NSEC_PER_MSEC};
+	const enum restart_how hows[] = {RESTART_SA_RESTART, RESTART_SA_NONE};
+
+	ARRAY_FOR_EACH(hows, i) {
+		const bool restarts = (hows[i] == RESTART_SA_RESTART) && RESTART_SLEEP;
+		uint32_t elapsed = now_ms();
+		int ret;
+
+		restart_begin(hows[i], NULL, NULL);
+		ret = select_nanosleep(selection, clock_id, 0, &rqtp, NULL);
+		elapsed = now_ms() - elapsed;
+		zassert_true(restart_end() > 0, "no handler ran");
+		if (restarts) {
+			zassert_ok(ret, "the interrupted sleep did not restart: errno %d", errno);
+		} else {
+			zassert_equal(ret, -1);
+			zassert_equal(errno, EINTR);
+		}
+		restart_check_elapsed(restarts, elapsed);
+	}
 }
