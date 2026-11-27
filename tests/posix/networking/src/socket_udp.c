@@ -9,6 +9,69 @@
 #include <unistd.h>
 
 #include "test_net.h"
+#include "../../shared/linux_compat_test.h"
+#include "../../shared/restart_common.h"
+
+ZTEST_BMEM static int restart_tx_sock;
+ZTEST_BMEM static struct sockaddr_in restart_addr;
+
+static void restart_send(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	(void)sendto(restart_tx_sock, TEST_MSG, strlen(TEST_MSG), 0,
+		     (struct sockaddr *)&restart_addr, sizeof(restart_addr));
+}
+
+/*
+ * A receive that a handler interrupts goes on under SA_RESTART: without a receive timeout to the
+ * datagram sent after the interruptions, with one to its original deadline when the
+ * configuration says so. Otherwise it fails with EINTR.
+ */
+static void recvfrom_restart(bool rcvtimeo)
+{
+	const enum restart_how hows[] = {RESTART_SA_RESTART, RESTART_SA_NONE};
+	struct timeval tv = {.tv_usec = RESTART_WAIT_MS * USEC_PER_MSEC};
+	char buf[16];
+	int rx_sock;
+
+	rx_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	zassert_true(rx_sock >= 0);
+	prepare_sockaddr_in(&restart_addr, 4244);
+	zassert_ok(bind(rx_sock, (struct sockaddr *)&restart_addr, sizeof(restart_addr)));
+	if (rcvtimeo) {
+		zassert_ok(setsockopt(rx_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)));
+	}
+	restart_tx_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	zassert_true(restart_tx_sock >= 0);
+
+	ARRAY_FOR_EACH(hows, i) {
+		const bool restarts =
+			(hows[i] == RESTART_SA_RESTART) && (!rcvtimeo || RESTART_RCVTIMEO);
+		uint32_t elapsed = now_ms();
+		ssize_t recvd;
+
+		restart_begin(hows[i], rcvtimeo ? NULL : restart_send, NULL);
+		recvd = recv(rx_sock, buf, sizeof(buf), 0);
+		elapsed = now_ms() - elapsed;
+		zassert_true(restart_end() > 0, "no handler ran");
+		if (restarts && !rcvtimeo) {
+			zassert_equal(recvd, strlen(TEST_MSG), "errno %d", errno);
+			continue;
+		}
+		zassert_equal(recvd, -1);
+		zassert_equal(errno, restarts ? EAGAIN : EINTR, "errno %d", errno);
+		if (rcvtimeo) {
+			restart_check_elapsed(restarts, elapsed);
+		} else {
+			/* the datagram sent after the interruptions */
+			zassert_equal(recv(rx_sock, buf, sizeof(buf), 0), strlen(TEST_MSG));
+		}
+	}
+
+	close(restart_tx_sock);
+	close(rx_sock);
+}
 
 #define ICMP_ECHO_REQUEST 8
 #define ICMP_ECHO_REPLY   0
@@ -177,4 +240,7 @@ ZTEST_USER(posix_networking, test_recvfrom)
 	if (IS_ENABLED(CONFIG_NET_SOCKETS_INET_RAW)) {
 		recvfrom_raw_icmp();
 	}
+
+	recvfrom_restart(false);
+	recvfrom_restart(true);
 }
