@@ -1,0 +1,147 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -118,6 +118,7 @@ config X86
+ 	bool
+ 	select ARCH_HAS_SIGNAL_FAULT if USERSPACE
+ 	select ARCH_HAS_SIGNAL_RESTART if USERSPACE
++	select ARCH_HAS_SIGNAL_KILL if USERSPACE
+ 	select ARCH_IS_SET
+ 	select ATOMIC_OPERATIONS_BUILTIN
+ 	select ARCH_SUPPORTS_COREDUMP
+diff --git a/arch/x86/core/ia32/intstub.S b/arch/x86/core/ia32/intstub.S
+--- a/arch/x86/core/ia32/intstub.S
++++ b/arch/x86/core/ia32/intstub.S
+@@ -66,6 +66,23 @@
+  *
+  * void _interrupt_enter(void *isr, void *isr_param);
+  */
++#if defined(CONFIG_USERSPACE) && defined(CONFIG_SIGNAL)
++/* a killed thread returning to user mode resumes in z_sig_fault_entry(); clobbers EAX */
++.macro SIG_KILL_REDIRECT
++	testb	$0x3, 28(%esp)
++	jz	1f
++	movl	$_kernel, %eax
++	movl	_kernel_offset_to_current(%eax), %eax
++	cmpb	$0, __thread_sig_killed_OFFSET(%eax)
++	je	1f
++	movl	$z_sig_fault_entry, 24(%esp)
++1:
++.endm
++#else
++.macro SIG_KILL_REDIRECT
++.endm
++#endif /* CONFIG_USERSPACE && CONFIG_SIGNAL */
++
+ SECTION_FUNC(TEXT, _interrupt_enter)
+ 	/*
+ 	 * Note that the processor has pushed both the EFLAGS register
+@@ -349,6 +366,7 @@ __sh_stk_out_reschedule:
+ #endif /* CONFIG_LAZY_FPU_SHARING */
+ 
+ 	/* Restore volatile registers and return to the interrupted thread */
++	SIG_KILL_REDIRECT
+ 	popl	%ebx
+ 	popl	%edi
+ 	popl	%ebp
+@@ -406,6 +424,7 @@ __sh_stk_out_no_reschedule:
+ 	 */
+ 
+ nestedInterrupt:
++	SIG_KILL_REDIRECT
+ 	popl	%ebx
+ 	popl	%edi
+ 	popl	%ebp
+diff --git a/arch/x86/core/ia32/userspace.S b/arch/x86/core/ia32/userspace.S
+--- a/arch/x86/core/ia32/userspace.S
++++ b/arch/x86/core/ia32/userspace.S
+@@ -427,14 +427,14 @@ SECTION_FUNC(TEXT, z_x86_userspace_enter)
+ 	/* We will land in z_thread_entry() in user mode after this */
+ 	KPTI_IRET_USER
+ 
+-#ifdef CONFIG_SIGNAL_FAULT
++#ifdef CONFIG_SIGNAL
+ /*
+- * A thread that faulted in user mode resumes here, in user mode. Nothing touches the stack: the
+- * fault may have been on it.
++ * A thread that faulted or was killed in user mode resumes here, in user mode. Nothing touches
++ * the stack: the fault may have been on it.
+  */
+ GTEXT(z_sig_fault_entry)
+ SECTION_FUNC(TEXT, z_sig_fault_entry)
+ 	movl	$K_SYSCALL_K_SIG_FAULT, %esi
+ 	int	$0x80
+ 	jmp	z_sig_fault_entry
+-#endif /* CONFIG_SIGNAL_FAULT */
++#endif /* CONFIG_SIGNAL */
+diff --git a/arch/x86/core/intel64/locore.S b/arch/x86/core/intel64/locore.S
+--- a/arch/x86/core/intel64/locore.S
++++ b/arch/x86/core/intel64/locore.S
+@@ -542,7 +542,19 @@ __sh_stk_done:
+ #else
+ 	pushq $X86_KERNEL_CS			/* CS */
+ #endif
++#if defined(CONFIG_USERSPACE) && defined(CONFIG_SIGNAL)
++	/* a killed thread resuming in user mode resumes in z_sig_fault_entry() */
++	testb $0x3, _thread_offset_to_cs(%rdi)
++	jz 2f
++	cmpb $0, __thread_sig_killed_OFFSET(%rdi)
++	jz 2f
++	leaq z_sig_fault_entry(%rip), %rax
++	pushq %rax				/* RIP */
++	jmp 3f
++2:
++#endif /* CONFIG_USERSPACE && CONFIG_SIGNAL */
+ 	pushq _thread_offset_to_rip(%rdi)	/* RIP */
++3:
+ 
+ #ifdef CONFIG_ASSERT
+ 	/* Poison the old thread's saved RIP pointer with a
+diff --git a/arch/x86/core/intel64/userspace.S b/arch/x86/core/intel64/userspace.S
+--- a/arch/x86/core/intel64/userspace.S
++++ b/arch/x86/core/intel64/userspace.S
+@@ -402,14 +402,14 @@ z_x86_userspace_enter:
+ 	swapgs
+ 	sysretq
+ 
+-#ifdef CONFIG_SIGNAL_FAULT
++#ifdef CONFIG_SIGNAL
+ /*
+- * A thread that faulted in user mode resumes here, in user mode. Nothing touches the stack: the
+- * fault may have been on it.
++ * A thread that faulted or was killed in user mode resumes here, in user mode. Nothing touches
++ * the stack: the fault may have been on it.
+  */
+ GTEXT(z_sig_fault_entry)
+ SECTION_FUNC(TEXT, z_sig_fault_entry)
+ 	movq	$K_SYSCALL_K_SIG_FAULT, %rax
+ 	syscall
+ 	jmp	z_sig_fault_entry
+-#endif /* CONFIG_SIGNAL_FAULT */
++#endif /* CONFIG_SIGNAL */
+diff --git a/arch/x86/core/offsets/ia32_offsets.c b/arch/x86/core/offsets/ia32_offsets.c
+--- a/arch/x86/core/offsets/ia32_offsets.c
++++ b/arch/x86/core/offsets/ia32_offsets.c
+@@ -46,6 +46,9 @@ GEN_OFFSET_SYM(_thread_arch_t, sig_eax);
+ 
+ GEN_ABSOLUTE_SYM(__thread_sig_user_s_OFFSET,
+ 		 offsetof(struct k_thread, base.sig.user.s));
++#ifdef CONFIG_SIGNAL
++GEN_ABSOLUTE_SYM(__thread_sig_killed_OFFSET, offsetof(struct k_thread, base.sig.killed));
++#endif /* CONFIG_SIGNAL */
+ #endif
+ #ifndef CONFIG_X86_COMMON_PAGE_TABLE
+ GEN_OFFSET_SYM(_thread_arch_t, ptables);
+diff --git a/arch/x86/core/offsets/intel64_offsets.c b/arch/x86/core/offsets/intel64_offsets.c
+--- a/arch/x86/core/offsets/intel64_offsets.c
++++ b/arch/x86/core/offsets/intel64_offsets.c
+@@ -73,6 +73,9 @@ GEN_ABSOLUTE_SYM(__X86_SSF_SIZEOF, sizeof(struct x86_ssf));
+ GEN_ABSOLUTE_SYM(__thread_sig_user_s_OFFSET,
+ 		 offsetof(struct k_thread, base.sig.user.s));
+ #endif /* CONFIG_SYSCALL_RETURN_HOOK */
++#ifdef CONFIG_SIGNAL
++GEN_ABSOLUTE_SYM(__thread_sig_killed_OFFSET, offsetof(struct k_thread, base.sig.killed));
++#endif /* CONFIG_SIGNAL */
+ #endif /* CONFIG_USERSPACE */
+ 
+ #endif /* _X86_OFFSETS_INC_ */
