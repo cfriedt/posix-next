@@ -76,6 +76,20 @@ Some general design considerations:
   :ref:`System Call <syscalls>` is needed as part of the implementation, the declaration and the
   implementation of that system call should be hidden behind the POSIX API.
 
+.. _posix_pending_corrections:
+
+Pending corrections
+===================
+
+Three functions the tables claim deviate from POSIX until corrected:
+
+- :c:func:`clock_nanosleep` fails with ``-1`` and ``errno``, like :c:func:`nanosleep`, where
+  POSIX has it return the error number :ref:`†<posix_undefined_behaviour>`.
+- :c:func:`pselect` ignores its signal mask: the wait runs under the caller's mask
+  :ref:`†<posix_undefined_behaviour>`.
+- :c:func:`sem_wait` and :c:func:`sem_timedwait` are not interruptible: a signal does not end
+  their wait, and its handler runs once they return :ref:`†<posix_undefined_behaviour>`.
+
 Organization and Source Layout of POSIX Options and Option Groups
 =================================================================
 
