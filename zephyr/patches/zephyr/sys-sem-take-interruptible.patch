@@ -1,0 +1,358 @@
+diff --git a/include/zephyr/kernel.h b/include/zephyr/kernel.h
+--- a/include/zephyr/kernel.h
++++ b/include/zephyr/kernel.h
+@@ -3004,6 +3004,31 @@ struct k_futex {
+  */
+ __syscall int k_futex_wait(struct k_futex *futex, atomic_t expected, k_timeout_t timeout);
+ 
++/**
++ * @brief Pend the current thread on a futex, unless a signal ends the wait
++ *
++ * As k_futex_wait(), except that a signal queued to the calling thread while it waits, which
++ * the thread does not block, ends the wait with -EINTR. With @a restart, the wait goes on to
++ * its original deadline once the handler of a signal installed with @ref K_SIG_SA_RESTART has
++ * run.
++ *
++ * @param futex Address of the futex.
++ * @param expected Expected value of the futex, if it is different the caller
++ *		   will not wait on it.
++ * @param timeout Waiting period on the futex, or one of the special values
++ *                K_NO_WAIT or K_FOREVER.
++ * @param restart Whether the wait goes on after a handler installed with @ref K_SIG_SA_RESTART.
++ * @retval -EACCES Caller does not have write access to futex address.
++ * @retval -EAGAIN If the futex value did not match the expected parameter.
++ * @retval -ETIMEDOUT Thread woke up due to timeout and not a futex wakeup.
++ * @retval -EINTR A signal ended the wait.
++ * @retval 0 if the caller went to sleep and was woken up. The caller
++ *	     should check the futex's value on wakeup to determine if it needs
++ *	     to block again.
++ */
++__syscall int k_futex_wait_interruptible(struct k_futex *futex, atomic_t expected,
++					 k_timeout_t timeout, bool restart);
++
+ /**
+  * @brief Wake one/all threads pending on a futex
+  *
+diff --git a/include/zephyr/sys/sem.h b/include/zephyr/sys/sem.h
+--- a/include/zephyr/sys/sem.h
++++ b/include/zephyr/sys/sem.h
+@@ -137,6 +137,33 @@ static ALWAYS_INLINE int sys_sem_take(struct sys_sem *sem, k_timeout_t timeout)
+ }
+ #endif
+ 
++/**
++ * @brief Take a sys_sem, unless a signal ends the wait.
++ *
++ * As sys_sem_take(), except that a signal queued to the calling thread while it waits, which
++ * the thread does not block, ends the wait with -EINTR. After the handler of one installed with
++ * K_SIG_SA_RESTART the wait goes on instead: always without a timeout, and with one, to its
++ * original deadline, unless CONFIG_SYS_SEM_TAKE_RESTART is disabled.
++ *
++ * @param sem Address of the sys_sem.
++ * @param timeout Waiting period to take the sys_sem,
++ *                or one of the special values K_NO_WAIT and K_FOREVER.
++ *
++ * @retval 0 sys_sem taken.
++ * @retval -EINVAL Parameter address not recognized.
++ * @retval -ETIMEDOUT Waiting period timed out.
++ * @retval -EINTR A signal ended the wait.
++ * @retval -EACCES Caller does not have enough access.
++ */
++#if defined(CONFIG_SIGNAL) || defined(__DOXYGEN__)
++int sys_sem_take_interruptible(struct sys_sem *sem, k_timeout_t timeout);
++#else
++static ALWAYS_INLINE int sys_sem_take_interruptible(struct sys_sem *sem, k_timeout_t timeout)
++{
++	return sys_sem_take(sem, timeout);
++}
++#endif
++
+ /**
+  * @brief Get sys_sem's value
+  *
+diff --git a/kernel/userspace/futex.c b/kernel/userspace/futex.c
+--- a/kernel/userspace/futex.c
++++ b/kernel/userspace/futex.c
+@@ -6,6 +6,7 @@
+ 
+ #include <zephyr/kernel.h>
+ #include <zephyr/spinlock.h>
++#include <kernel_internal.h>
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/init.h>
+ #include <ksched.h>
+@@ -213,10 +214,12 @@ int z_impl_k_futex_wait(struct k_futex *futex, atomic_val_t expected, k_timeout_
+ 	_current->next_wake_link = NULL;
+ #endif /* CONFIG_WAITQ_SCALABLE */
+ 	ret = z_pend_curr(&futex_lock, key, &futex_wait_q, timeout);
+-	if (ret == -EAGAIN) {
+-		/* timed out: nobody unpended us, so nobody decremented for us */
++	if ((ret == -EAGAIN) || (ret == -EINTR)) {
++		/* timed out or interrupted: nobody unpended us, so nobody decremented for us */
+ 		(void)atomic_dec(&futex->waiters);
+-		ret = -ETIMEDOUT;
++		if (ret == -EAGAIN) {
++			ret = -ETIMEDOUT;
++		}
+ 	}
+ 
+ 	return ret;
+@@ -234,3 +237,41 @@ static inline int z_vrfy_k_futex_wait(struct k_futex *futex, atomic_val_t expect
+ }
+ #include <zephyr/syscalls/k_futex_wait_mrsh.c>
+ #endif
++
++int z_impl_k_futex_wait_interruptible(struct k_futex *futex, atomic_val_t expected,
++				      k_timeout_t timeout, bool restart)
++{
++	const k_timepoint_t end = z_sig_deadline(timeout);
++	int ret;
++
++	while (true) {
++		unsigned long token;
++
++		if (!z_sig_pend_begin(&token)) {
++			ret = -EINTR;
++		} else {
++			ret = z_impl_k_futex_wait(futex, expected, sys_timepoint_timeout(end));
++			(void)z_sig_pend_end(token);
++		}
++		if ((ret == -EINTR) && z_sig_interrupted(token, restart, end)) {
++			/* a kernel thread's handler ran: wait again */
++			continue;
++		}
++		break;
++	}
++
++	return ret;
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_k_futex_wait_interruptible(struct k_futex *futex, atomic_val_t expected,
++						    k_timeout_t timeout, bool restart)
++{
++	if (K_SYSCALL_MEMORY_WRITE(futex, sizeof(struct k_futex)) != 0) {
++		return -EACCES;
++	}
++
++	return z_impl_k_futex_wait_interruptible(futex, expected, timeout, restart);
++}
++#include <zephyr/syscalls/k_futex_wait_interruptible_mrsh.c>
++#endif
+diff --git a/kernel/userspace/sem.c b/kernel/userspace/sem.c
+--- a/kernel/userspace/sem.c
++++ b/kernel/userspace/sem.c
+@@ -98,6 +98,30 @@ int sys_sem_take(struct sys_sem *sem, k_timeout_t timeout)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_SIGNAL
++int sys_sem_take_interruptible(struct sys_sem *sem, k_timeout_t timeout)
++{
++	const k_timepoint_t end = sys_timepoint_calc(timeout);
++	int ret = 0;
++	atomic_t old_value;
++
++	do {
++		old_value = bounded_dec(&sem->futex.val, SYS_SEM_MINIMUM);
++		if (old_value > 0) {
++			return 0;
++		}
++
++		/* a take without a deadline has nothing to lose by restarting: it does, as on Linux */
++		ret = k_futex_wait_interruptible(&sem->futex, SYS_SEM_CONTENDED,
++						 sys_timepoint_timeout(end),
++						 IS_ENABLED(CONFIG_SYS_SEM_TAKE_RESTART) ||
++							 K_TIMEOUT_EQ(timeout, K_FOREVER));
++	} while ((ret == 0) || (ret == -EAGAIN));
++
++	return ret;
++}
++#endif /* CONFIG_SIGNAL */
++
+ unsigned int sys_sem_count_get(struct sys_sem *sem)
+ {
+ 	int value = atomic_get(&sem->futex.val);
+diff --git a/lib/os/CMakeLists.txt b/lib/os/CMakeLists.txt
+--- a/lib/os/CMakeLists.txt
++++ b/lib/os/CMakeLists.txt
+@@ -14,6 +14,11 @@ zephyr_sources(
+   printk.c
+   )
+ 
++if(CONFIG_SIGNAL AND NOT CONFIG_USERSPACE)
++  # the futex form of sys_sem, and its interruptible take, live in kernel/userspace/sem.c
++  zephyr_sources(sem.c)
++endif()
++
+ if(CONFIG_ZVFS)
+   if(CONFIG_ZVFS_EVENTFD)
+     if(CONFIG_ZVFS_EVENTFD_IGNORE_MIN)
+diff --git a/lib/os/Kconfig b/lib/os/Kconfig
+--- a/lib/os/Kconfig
++++ b/lib/os/Kconfig
+@@ -238,6 +238,17 @@ config SYS_CLOCK_NANOSLEEP_RESTART
+ 	  deadline. Disabled, it fails with -EINTR after any handler, as it always
+ 	  does when called with SYS_TIMER_NO_RESTART.
+ 
++config SYS_SEM_TAKE_RESTART
++	bool "Restart a timed sys_sem_take_interruptible() after a handler"
++	depends on SIGNAL
++	default y
++	help
++	  A sys_sem_take_interruptible() with a timeout that a caught signal
++	  interrupts restarts when its handler, installed with K_SIG_SA_RESTART,
++	  returns, and keeps its original deadline. Disabled, it fails with
++	  -EINTR after any handler, as a timed futex wait does on Linux. A take
++	  without a timeout restarts in either case.
++
+ rsource "Kconfig.atomics"
+ rsource "Kconfig.cbprintf"
+ rsource "Kconfig.sys_process"
+diff --git a/lib/os/sem.c b/lib/os/sem.c
+new file mode 100644
+--- /dev/null
++++ b/lib/os/sem.c
+@@ -0,0 +1,36 @@
++/*
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/kernel.h>
++#include <kernel_internal.h>
++#include <zephyr/sys/sem.h>
++
++/* the k_sem form of sys_sem; the futex form has its own in kernel/userspace/sem.c */
++int sys_sem_take_interruptible(struct sys_sem *sem, k_timeout_t timeout)
++{
++	const k_timepoint_t end = z_sig_deadline(timeout);
++	/* a take without a deadline has nothing to lose by restarting: it does, as on Linux */
++	const bool restart = IS_ENABLED(CONFIG_SYS_SEM_TAKE_RESTART) || K_TIMEOUT_EQ(timeout, K_FOREVER);
++	int ret;
++
++	while (true) {
++		unsigned long token;
++
++		if (!z_sig_pend_begin(&token)) {
++			ret = -EINTR;
++		} else {
++			ret = k_sem_take(&sem->kernel_sem, sys_timepoint_timeout(end));
++			(void)z_sig_pend_end(token);
++		}
++		if ((ret == -EINTR) && z_sig_interrupted(token, restart, end)) {
++			/* the handler ran here: wait again */
++			continue;
++		}
++		break;
++	}
++
++	return ((ret == -EAGAIN) || (ret == -EBUSY)) ? -ETIMEDOUT : ret;
++}
+diff --git a/tests/kernel/signal/src/main.c b/tests/kernel/signal/src/main.c
+--- a/tests/kernel/signal/src/main.c
++++ b/tests/kernel/signal/src/main.c
+@@ -11,6 +11,7 @@
+ 
+ #include <zephyr/kernel.h>
+ #include <zephyr/sys/clock.h>
++#include <zephyr/sys/sem.h>
+ #include <zephyr/ztest.h>
+ 
+ #include <kernel_internal.h>
+@@ -991,7 +992,9 @@ ZTEST(signal, test_k_sig_fault)
+ #endif /* CONFIG_SIGNAL_FAULT */
+ 
+ static K_SEM_DEFINE(interrupt_sem, 0, 1);
++static SYS_SEM_DEFINE(interrupt_sys_sem, 0, 1);
+ ZTEST_BMEM static volatile int interrupt_sleep_ret;
++ZTEST_BMEM static volatile int interrupt_sys_sem_ret;
+ ZTEST_BMEM static volatile int interrupt_take_ret;
+ ZTEST_BMEM static volatile int interrupt_wait_ret;
+ ZTEST_BMEM static struct timespec interrupt_rem;
+@@ -1050,6 +1053,9 @@ static void interrupt_wait_entry(void *arg1, void *arg2, void *arg3)
+ 	zassert_ok(k_sig_addset(&mask, K_SIG_USR2));
+ 	interrupt_wait_ret = k_sig_timedwait(&mask, NULL, K_SECONDS(10));
+ 
++	/* and a sys_sem take with -EINTR */
++	interrupt_sys_sem_ret = sys_sem_take_interruptible(&interrupt_sys_sem, K_SECONDS(10));
++
+ 	/*
+ 	 * A wait under the mask a system call puts in place: a signal the mask lets through,
+ 	 * which the thread's own mask blocks, ends the wait, and the thread's own mask is back
+@@ -1095,11 +1101,12 @@ ZTEST(signal, test_k_sig_interrupts_wait)
+ 	interrupt_sleep_ret = 0;
+ 	interrupt_take_ret = 0;
+ 	interrupt_wait_ret = 0;
++	interrupt_sys_sem_ret = 0;
+ 	interrupt_handled = 0;
+ 	k_thread_create(&noop_test_thread, noop_test_stack, K_THREAD_STACK_SIZEOF(noop_test_stack),
+ 			interrupt_wait_entry, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0,
+ 			K_NO_WAIT);
+-	for (int i = 0; i < 5; i++) {
++	for (int i = 0; i < 6; i++) {
+ 		int rc;
+ 
+ 		k_msleep(100);
+@@ -1114,6 +1121,7 @@ ZTEST(signal, test_k_sig_interrupts_wait)
+ 	zassert_true(interrupt_rem.tv_sec >= 9, "time left %lld", (long long)interrupt_rem.tv_sec);
+ 	zassert_equal(interrupt_take_ret, -EINTR);
+ 	zassert_equal(interrupt_wait_ret, -EINTR);
++	zassert_equal(interrupt_sys_sem_ret, -EINTR);
+ 	zassert_equal(interrupt_swap_ret, -EINTR, "the swapped mask did not let the signal through");
+ 	zassert_equal(interrupt_swap_handled, 1, "handlers run during the wait: %d",
+ 		      interrupt_swap_handled);
+@@ -1135,8 +1143,13 @@ ZTEST(signal, test_k_sig_interrupts_wait)
+ enum restart_wait {
+ 	RESTART_SLEEP,
+ 	RESTART_TIMEDWAIT,
++	RESTART_SEM,
++	/* arg2: whether the wait restarts */
++	RESTART_FUTEX,
+ };
+ 
++ZTEST_BMEM static struct sys_sem restart_sys_sem;
++ZTEST_BMEM static struct k_futex restart_futex;
+ ZTEST_BMEM static volatile int restart_ret;
+ ZTEST_BMEM static volatile uint32_t restart_ms;
+ ZTEST_BMEM static volatile int restart_handled;
+@@ -1170,6 +1183,11 @@ static void restart_entry(void *arg1, void *arg2, void *arg3)
+ 	if (wait == RESTART_SLEEP) {
+ 		restart_ret = sys_clock_nanosleep(SYS_CLOCK_MONOTONIC, POINTER_TO_INT(arg2),
+ 						  &duration, NULL);
++	} else if (wait == RESTART_SEM) {
++		restart_ret = sys_sem_take_interruptible(&restart_sys_sem, K_MSEC(300));
++	} else if (wait == RESTART_FUTEX) {
++		restart_ret = k_futex_wait_interruptible(&restart_futex, 0, K_MSEC(300),
++							 POINTER_TO_INT(arg2) != 0);
+ 	} else {
+ 		zassert_ok(k_sig_emptyset(&mask));
+ 		zassert_ok(k_sig_addset(&mask, K_SIG_USR2));
+@@ -1188,6 +1206,9 @@ static void restart_run(uint32_t options, int flags, int sleep_flags, enum resta
+ 	restart_ret = 1;
+ 	restart_ms = 0;
+ 	restart_handled = 0;
++	zassert_ok(sys_sem_init(&restart_sys_sem, 0, 1));
++	(void)atomic_set(&restart_futex.val, 0);
++	(void)atomic_clear(&restart_futex.waiters);
+ 
+ 	k_thread_create(&noop_test_thread, noop_test_stack, K_THREAD_STACK_SIZEOF(noop_test_stack),
+ 			restart_entry, INT_TO_POINTER(flags), INT_TO_POINTER(sleep_flags),
+@@ -1218,11 +1239,16 @@ static void k_sig_action_restart(uint32_t options)
+ 		((options & K_USER) == 0U) || IS_ENABLED(CONFIG_ARCH_HAS_SIGNAL_RESTART);
+ 	const bool sleep = restarts && IS_ENABLED(CONFIG_SYS_CLOCK_NANOSLEEP_RESTART);
+ 	const bool wait = restarts && IS_ENABLED(CONFIG_SIGNAL_TIMEDWAIT_RESTART);
++	const bool sem = restarts && IS_ENABLED(CONFIG_SYS_SEM_TAKE_RESTART);
+ 
+ 	restart_run(options, K_SIG_SA_RESTART, 0, RESTART_SLEEP, sleep ? 0 : -EINTR);
+ 	restart_run(options, K_SIG_SA_RESTART, SYS_TIMER_NO_RESTART, RESTART_SLEEP, -EINTR);
+ 	restart_run(options, 0, 0, RESTART_SLEEP, -EINTR);
+ 	restart_run(options, K_SIG_SA_RESTART, 0, RESTART_TIMEDWAIT, wait ? -EAGAIN : -EINTR);
++	restart_run(options, K_SIG_SA_RESTART, 0, RESTART_SEM, sem ? -ETIMEDOUT : -EINTR);
++	restart_run(options, 0, 0, RESTART_SEM, -EINTR);
++	restart_run(options, K_SIG_SA_RESTART, 1, RESTART_FUTEX, restarts ? -ETIMEDOUT : -EINTR);
++	restart_run(options, K_SIG_SA_RESTART, 0, RESTART_FUTEX, -EINTR);
+ }
+ 
+ ZTEST(signal, test_k_sig_action)
