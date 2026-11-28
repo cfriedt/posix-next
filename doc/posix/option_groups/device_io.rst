@@ -43,7 +43,7 @@ Enable this option group with :kconfig:option:`CONFIG_POSIX_DEVICE_IO`.
     :c:func:`poll`,yes
     :c:func:`printf`,yes
     :c:func:`pread`,yes
-    :c:func:`pselect`,yes
+    :c:func:`pselect`,yes :ref:`†<posix_undefined_behaviour>`
     :c:func:`putc`,yes
     :c:func:`putchar`,yes
     :c:func:`puts`,yes

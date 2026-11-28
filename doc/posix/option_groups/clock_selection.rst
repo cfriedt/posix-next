@@ -11,7 +11,7 @@ Enable this option group with :kconfig:option:`CONFIG_POSIX_CLOCK_SELECTION`.
 
     :c:func:`pthread_condattr_getclock`,yes
     :c:func:`pthread_condattr_setclock`,yes
-    :c:func:`clock_nanosleep`,yes
+    :c:func:`clock_nanosleep`,yes :ref:`†<posix_undefined_behaviour>`
 
 .. doxygengroup:: posix_option_group_clock_selection
    :project: posix
