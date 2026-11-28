@@ -14,7 +14,7 @@ Enable this option with :kconfig:option:`CONFIG_POSIX_TIMERS`.
     :c:func:`pthread_mutex_timedlock`, yes
     :c:func:`pthread_rwlock_timedrdlock`, yes
     :c:func:`pthread_rwlock_timedwrlock`, yes
-    :c:func:`sem_timedwait`, yes :ref:`†<posix_undefined_behaviour>`
+    :c:func:`sem_timedwait`, yes
 
 .. doxygengroup:: posix_option_timeouts
    :project: posix

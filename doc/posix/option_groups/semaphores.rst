@@ -17,5 +17,5 @@ Enable this option group with :kconfig:option:`CONFIG_POSIX_SEMAPHORES`.
     :c:func:`sem_post`,yes
     :c:func:`sem_trywait`,yes
     :c:func:`sem_unlink`,yes
-    :c:func:`sem_wait`,yes :ref:`†<posix_undefined_behaviour>`
+    :c:func:`sem_wait`,yes
 
