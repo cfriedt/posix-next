@@ -18,6 +18,7 @@
 #include <zephyr/ztest.h>
 
 #include "../../shared/linux_compat_test.h"
+#include "../../shared/restart_common.h"
 
 #define WAIT_TIME_MS 100
 BUILD_ASSERT(WAIT_TIME_MS > 0, "WAIT_TIME_MS must be posistive");
@@ -128,6 +129,61 @@ static void semaphore_test(sem_t *sem)
 	zassert_ok(pthread_join(thread3, NULL));
 }
 
+static void sem_post_after(void *arg)
+{
+	zassert_ok(sem_post((sem_t *)arg));
+}
+
+/*
+ * A signal ends a wait with EINTR; under SA_RESTART an untimed wait goes on, and a timed one
+ * too, keeping its deadline, when the configuration says so.
+ */
+/* in memory every thread reaches: the interrupter posts it, and user threads' stacks are their own */
+static ZTEST_BMEM sem_t interrupted_sem;
+
+static void semaphore_interrupted(void)
+{
+	const enum restart_how hows[] = {RESTART_SA_RESTART, RESTART_SA_NONE};
+	sem_t *const sem = &interrupted_sem;
+
+	zassert_ok(sem_init(sem, 0, 0));
+	ARRAY_FOR_EACH(hows, i) {
+		const bool restarts = (hows[i] == RESTART_SA_RESTART) && RESTART_SEM;
+		const bool timed_restarts = (hows[i] == RESTART_SA_RESTART) && RESTART_SEM_TIMED;
+		struct timespec abstime;
+		uint32_t elapsed;
+		int ret;
+		int err;
+
+		/* the interrupter posts after its last signal */
+		restart_begin(hows[i], sem_post_after, sem);
+		ret = sem_wait(sem);
+		err = errno;
+		zassert_true(restart_end() > 0, "no handler ran");
+		if (restarts) {
+			zassert_ok(ret, "the interrupted wait did not restart: errno %d", err);
+		} else {
+			zassert_equal(ret, -1);
+			zassert_equal(err, EINTR);
+			/* the post of the interrupter */
+			zassert_ok(sem_wait(sem));
+		}
+
+		zassert_ok(clock_gettime(CLOCK_REALTIME, &abstime));
+		timespec_add(&abstime, &(struct timespec){.tv_nsec = RESTART_WAIT_MS * NSEC_PER_MSEC});
+		restart_begin(hows[i], NULL, NULL);
+		elapsed = now_ms();
+		ret = sem_timedwait(sem, &abstime);
+		err = errno;
+		elapsed = now_ms() - elapsed;
+		zassert_true(restart_end() > 0, "no handler ran");
+		zassert_equal(ret, -1);
+		zassert_equal(err, timed_restarts ? ETIMEDOUT : EINTR, "errno %d", err);
+		restart_check_elapsed(timed_restarts, elapsed);
+	}
+	zassert_ok(sem_destroy(sem));
+}
+
 ZTEST_USER(posix_semaphores, test_semaphore)
 {
 	sem_t stack_sem;
@@ -162,6 +218,7 @@ ZTEST_USER(posix_semaphores, test_semaphore)
 	zassert_ok(sem_destroy(&stack_sem));
 
 	semaphore_test(&sema);
+	semaphore_interrupted();
 }
 
 #ifndef CONFIG_NATIVE_LIBC

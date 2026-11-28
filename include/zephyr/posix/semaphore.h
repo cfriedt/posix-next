@@ -91,8 +91,8 @@ int sem_post(sem_t *semaphore);
  * @ingroup posix_option_group_semaphores
  * @param semaphore Semaphore to wait on.
  * @param abstime   Absolute timeout (CLOCK_REALTIME).
- * @return 0 on success, -1 with @c errno = @c ETIMEDOUT on timeout,
- *         or -1 with errno set on another failure.
+ * @return 0 on success, -1 with @c errno = @c ETIMEDOUT on timeout or @c EINTR when a signal
+ *         interrupted the wait, or -1 with errno set on another failure.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/sem_timedwait.html
  */
 int sem_timedwait(sem_t *ZRESTRICT semaphore, struct timespec *ZRESTRICT abstime);
@@ -112,7 +112,8 @@ int sem_trywait(sem_t *semaphore);
  * @brief Lock a semaphore, blocking until it becomes available.
  * @ingroup posix_option_group_semaphores
  * @param semaphore Semaphore to wait on.
- * @return 0 on success, or -1 with errno set on failure.
+ * @return 0 on success, -1 with @c errno = @c EINTR when a signal interrupted the wait, or -1
+ *         with errno set on another failure.
  * @see https://pubs.opengroup.org/onlinepubs/9699919799/functions/sem_wait.html
  */
 int sem_wait(sem_t *semaphore);
