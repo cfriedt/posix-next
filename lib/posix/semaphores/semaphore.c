@@ -189,6 +189,8 @@ int sem_post(sem_t *semaphore)
  */
 int sem_timedwait(sem_t *semaphore, struct timespec *abstime)
 {
+	int ret;
+
 	if ((abstime == NULL) || !timespec_is_valid(abstime)) {
 		errno = EINVAL;
 		return -1;
@@ -197,8 +199,9 @@ int sem_timedwait(sem_t *semaphore, struct timespec *abstime)
 	k_timeout_t to = sys_timepoint_timeout(timespec_abs_rt_to_timepoint(abstime));
 
 	sem_wait_testcancel(semaphore);
-	if (sys_sem_take(semaphore, to) != 0) {
-		errno = ETIMEDOUT;
+	ret = sys_sem_take_interruptible(semaphore, to);
+	if (ret != 0) {
+		errno = (ret == -EINTR) ? EINTR : ETIMEDOUT;
 		return -1;
 	}
 
@@ -227,9 +230,12 @@ int sem_trywait(sem_t *semaphore)
  */
 int sem_wait(sem_t *semaphore)
 {
+	int ret;
+
 	sem_wait_testcancel(semaphore);
-	if (sys_sem_take(semaphore, K_FOREVER) != 0) {
-		errno = EINVAL;
+	ret = sys_sem_take_interruptible(semaphore, K_FOREVER);
+	if (ret != 0) {
+		errno = (ret == -EINTR) ? EINTR : EINVAL;
 		return -1;
 	}
 
