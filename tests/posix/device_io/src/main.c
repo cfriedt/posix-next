@@ -291,6 +291,57 @@ ZTEST_USER(posix_device_io, test_select_fd_macros)
 	restart_wait_check(RESTART_WAIT_SELECT, RESTART_SELECT);
 }
 
+/*
+ * The mask pselect() puts in place for its wait: a signal it unblocks ends the wait and runs its
+ * handler, after which the thread's own mask is back; one it blocks waits for the return.
+ */
+static void pselect_sigmask(void)
+{
+	struct timespec ts = {.tv_nsec = RESTART_WAIT_MS * NSEC_PER_MSEC};
+	sigset_t usr1;
+	sigset_t empty;
+	sigset_t cur;
+	fd_set readfds;
+	uint32_t elapsed;
+	int efd;
+	int ret;
+	int err;
+
+	efd = eventfd(0, EFD_NONBLOCK);
+	zassert_true(efd >= 0, "eventfd() failed, errno=%d", errno);
+	zassert_ok(sigemptyset(&empty));
+	zassert_ok(sigemptyset(&usr1));
+	zassert_ok(sigaddset(&usr1, SIGUSR1));
+
+	/* blocked by the thread, let through by the wait */
+	FD_ZERO(&readfds);
+	FD_SET(efd, &readfds);
+	restart_begin(RESTART_SA_NONE, NULL, NULL);
+	zassert_ok(pthread_sigmask(SIG_BLOCK, &usr1, NULL));
+	ret = pselect(efd + 1, &readfds, NULL, NULL, &ts, &empty);
+	err = errno;
+	zassert_ok(pthread_sigmask(SIG_SETMASK, NULL, &cur));
+	zassert_ok(pthread_sigmask(SIG_UNBLOCK, &usr1, NULL));
+	zassert_true(restart_end() > 0, "no handler ran");
+	zassert_equal(ret, -1, "the signal the wait let through did not end it");
+	zassert_equal(err, EINTR);
+	zassert_equal(sigismember(&cur, SIGUSR1), 1, "the thread's own mask did not come back");
+
+	/* let through by the thread, blocked by the wait */
+	FD_ZERO(&readfds);
+	FD_SET(efd, &readfds);
+	restart_begin(RESTART_SA_NONE, NULL, NULL);
+	elapsed = now_ms();
+	ret = pselect(efd + 1, &readfds, NULL, NULL, &ts, &usr1);
+	err = errno;
+	elapsed = now_ms() - elapsed;
+	zassert_true(restart_end() > 0, "the signal was not delivered once the wait ended");
+	zassert_equal(ret, 0, "a signal the wait blocks ended it: errno %d", err);
+	restart_check_elapsed(true, elapsed);
+
+	zassert_ok(close(efd));
+}
+
 ZTEST_USER(posix_device_io, test_pselect)
 {
 	fd_set readfds;
@@ -317,6 +368,7 @@ ZTEST_USER(posix_device_io, test_pselect)
 	zassert_ok(close(efd));
 
 	restart_wait_check(RESTART_WAIT_PSELECT, RESTART_SELECT);
+	pselect_sigmask();
 }
 
 ZTEST_USER(posix_device_io, test_perror)
