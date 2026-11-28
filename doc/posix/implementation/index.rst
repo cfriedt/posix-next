@@ -80,20 +80,6 @@ Some general design considerations:
   :ref:`System Call <syscalls>` is needed as part of the implementation, the declaration and the
   implementation of that system call should be hidden behind the POSIX API.
 
-.. _posix_pending_corrections:
-
-Pending corrections
-===================
-
-Three functions the tables claim deviate from POSIX until corrected:
-
-- :c:func:`clock_nanosleep` fails with ``-1`` and ``errno``, like :c:func:`nanosleep`, where
-  POSIX has it return the error number :ref:`†<posix_undefined_behaviour>`.
-- :c:func:`pselect` ignores its signal mask: the wait runs under the caller's mask
-  :ref:`†<posix_undefined_behaviour>`.
-- :c:func:`sem_wait` and :c:func:`sem_timedwait` are not interruptible: a signal does not end
-  their wait, and its handler runs once they return :ref:`†<posix_undefined_behaviour>`.
-
 Organization and Source Layout of POSIX Options and Option Groups
 =================================================================
 
@@ -657,11 +643,10 @@ is pending, including a signal the kernel claimed for delivery while the thread 
 interruptible calls are :c:func:`sleep`, :c:func:`nanosleep` and :c:func:`clock_nanosleep`;
 reads and writes on pipes and FIFOs; :c:func:`accept`, :c:func:`connect` and the socket
 receive calls; :c:func:`poll`, :c:func:`select` and :c:func:`pselect`; :c:func:`mq_send` and
-:c:func:`mq_receive` with their timed forms; :c:func:`fcntl` with ``F_SETLKW``; and
-:c:func:`wait` and :c:func:`waitpid`. :c:func:`sem_wait` and :c:func:`sem_timedwait`, which POSIX
-also makes interruptible, are not: a signal does not end their wait, and its handler runs once they
-return :ref:`†<posix_undefined_behaviour>`. A handler installed with ``SA_RESTART`` restarts the call
-it interrupted instead (see :ref:`posix_signal_restart`); the mechanism is described under
+:c:func:`mq_receive` with their timed forms; :c:func:`fcntl` with ``F_SETLKW``; :c:func:`wait`
+and :c:func:`waitpid`; and :c:func:`sem_wait` and :c:func:`sem_timedwait`. A handler installed
+with ``SA_RESTART`` restarts the call it interrupted instead (see :ref:`posix_signal_restart`);
+the mechanism is described under
 :ref:`posix_signal_interruptible_wait` below.
 
 ``abort()``, ``raise()``, and ``signal()`` are the three functions of the option group that ISO C
@@ -799,6 +784,12 @@ path claims a pending signal for delivery before the waiter gets to look. The ca
 report into ``EINTR``; a wake by a signal that is blocked or ignored is treated as spurious and
 the wait resumes.
 
+:c:func:`pselect` waits under the mask it is given: the thread's own mask is set aside for the
+wait and comes back when the call returns, or, when a signal the wait let through is delivered at
+that return, when its handler returns - the handler runs under the wait's mask, and the caller
+never sees that mask (``z_sig_mask_swap()``). A kernel thread, whose handler runs inside the
+call, puts the wait's mask back before it waits on.
+
 Pipes keep the earlier form of the same idea, a poll signal registered in the thread's signal
 context that ``z_sig_queue_common()`` raises, because their data flow is built on poll signals.
 
@@ -826,11 +817,12 @@ flags.
    :header: Calls, After the handler, Kconfig option
    :widths: 50, 25, 25
 
-   "reads and writes on pipes, FIFOs and eventfd; :c:func:`mq_send`, :c:func:`mq_receive` and their timed forms; :c:func:`wait`, :c:func:`waitpid`; socket calls without a receive timeout", restart,
+   "reads and writes on pipes, FIFOs and eventfd; :c:func:`mq_send`, :c:func:`mq_receive` and their timed forms; :c:func:`wait`, :c:func:`waitpid`; :c:func:`sem_wait`; socket calls without a receive timeout", restart,
    ":c:func:`nanosleep`, :c:func:`clock_nanosleep`", restart, :kconfig:option:`CONFIG_SYS_CLOCK_NANOSLEEP_RESTART`
    ":c:func:`sigtimedwait`, :c:func:`sigwaitinfo`", restart, :kconfig:option:`CONFIG_SIGNAL_TIMEDWAIT_RESTART`
    ":c:func:`connect`", wait on for the connection, :kconfig:option:`CONFIG_NET_SOCKETS_CONNECT_RESTART`
    ":c:func:`fcntl` with ``F_SETLKW``", restart, :kconfig:option:`CONFIG_ZVFS_SETLKW_RESTART`
+   ":c:func:`sem_timedwait`", restart, :kconfig:option:`CONFIG_SYS_SEM_TAKE_RESTART`
    ":c:func:`select`, :c:func:`pselect`", restart, :kconfig:option:`CONFIG_ZVFS_SELECT_RESTART`
    ":c:func:`poll`", restart, :kconfig:option:`CONFIG_ZVFS_POLL_RESTART`
    "socket calls with a receive timeout (``SO_RCVTIMEO``)", restart, :kconfig:option:`CONFIG_NET_SOCKETS_TIMEOUT_RESTART`
@@ -847,6 +839,7 @@ other systems may disable one, and the call then fails with ``EINTR`` after any 
 - :c:func:`connect` behaves as its page describes: the connection is established asynchronously,
   and a later :c:func:`connect` reports its outcome;
 - :c:func:`fcntl` with ``F_SETLKW`` behaves as its page describes;
+- :c:func:`sem_timedwait` may fail with ``EINTR``, its page says, and does on Linux;
 - whether :c:func:`select` and :c:func:`pselect` restart is implementation-defined;
 - :c:func:`poll` and socket calls with a receive timeout must restart, so a configuration with
   :kconfig:option:`CONFIG_ZVFS_POLL_RESTART` or :kconfig:option:`CONFIG_NET_SOCKETS_TIMEOUT_RESTART`
@@ -1144,6 +1137,18 @@ Then set it in your ``prj.conf`` or ``testcase.yaml``:
    CONFIG_SYS_THREAD_STACK_MIN_ADD_MYLIB=3
 
 The build system automatically discovers all ``_MIN_ADD_*`` symbols and includes them in the sum.
+
+.. _posix_clock_selection_design:
+
+Clock selection
+===============
+
+:c:func:`clock_nanosleep` returns the error number and leaves ``errno`` alone, as POSIX
+specifies for it alone among the sleeps: ``EINVAL`` for a flag other than ``TIMER_ABSTIME``, a
+null or invalid request or an unknown clock, and ``EINTR`` when a signal ends the sleep. It
+sleeps through :c:func:`sys_clock_nanosleep` like :c:func:`nanosleep`, which reports the same
+conditions with ``-1`` and ``errno``. :c:func:`pthread_condattr_setclock` returns ``EINVAL``,
+a positive error number, for a clock other than ``CLOCK_REALTIME`` and ``CLOCK_MONOTONIC``.
 
 POSIX Timers
 ============
