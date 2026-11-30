@@ -40,11 +40,6 @@ posix-next
        <span class="pn-tile-title">Conformance</span>
        <span class="pn-tile-desc">What passes, what is planned</span>
      </a>
-     <a class="pn-tile" href="samples/posix/posix.html">
-       <span class="pn-tile-icon">&#128187;</span>
-       <span class="pn-tile-title">Samples</span>
-       <span class="pn-tile-desc">Example POSIX applications for Zephyr</span>
-     </a>
      <a class="pn-tile" href="samples/posix/toybox/README.html#try-it-in-your-browser">
        <span class="pn-tile-icon">&#9654;</span>
        <span class="pn-tile-title">Try It</span>
