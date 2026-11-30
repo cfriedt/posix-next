@@ -138,13 +138,24 @@ long sysconf(int name)
 	case _SC_VERSION:
 		return _POSIX_VERSION;
 	case _SC_V7_ILP32_OFF32:
-		return -1L;
+		return _POSIX_V7_ILP32_OFF32;
 	case _SC_V7_ILP32_OFFBIG:
-		return -1L;
+		return _POSIX_V7_ILP32_OFFBIG;
 	case _SC_V7_LP64_OFF64:
-		return -1L;
+		return _POSIX_V7_LP64_OFF64;
 	case _SC_V7_LPBIG_OFFBIG:
-		return -1L;
+		return _POSIX_V7_LPBIG_OFFBIG;
+#if !defined(CONFIG_NEWLIB_LIBC) && !defined(CONFIG_PICOLIBC)
+	/* newlib and picolibc number the POSIX.1-2001 names as the POSIX.1-2008 ones */
+	case _SC_V6_ILP32_OFF32:
+		return _POSIX_V6_ILP32_OFF32;
+	case _SC_V6_ILP32_OFFBIG:
+		return _POSIX_V6_ILP32_OFFBIG;
+	case _SC_V6_LP64_OFF64:
+		return _POSIX_V6_LP64_OFF64;
+	case _SC_V6_LPBIG_OFFBIG:
+		return _POSIX_V6_LPBIG_OFFBIG;
+#endif
 	case _SC_BC_BASE_MAX:
 		return -1L;
 	case _SC_BC_DIM_MAX:

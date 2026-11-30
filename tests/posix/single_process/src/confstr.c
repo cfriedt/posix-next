@@ -14,17 +14,22 @@
 #include "../../shared/linux_compat_test.h"
 
 #if defined(__x86_64__) || defined(__amd64__)
-#define EXPECT_LP64_OFF64_CFLAGS     "-m64"
-#define EXPECT_LP64_OFF64_LDFLAGS    "-m64"
-#define EXPECT_WIDTH_RESTRICTED_ENVS "POSIX_V7_LP64_OFF64"
-#elif defined(__aarch64__) || (defined(__riscv) && (__riscv_xlen == 64))
-#define EXPECT_LP64_OFF64_CFLAGS     ""
-#define EXPECT_LP64_OFF64_LDFLAGS    ""
+#define EXPECT_ILP32_OFF32_CFLAGS ""
+#define EXPECT_LP64_OFF64_CFLAGS  "-m64"
+#elif defined(__i386__)
+#define EXPECT_ILP32_OFF32_CFLAGS "-m32"
+#define EXPECT_LP64_OFF64_CFLAGS  ""
+#else
+#define EXPECT_ILP32_OFF32_CFLAGS ""
+#define EXPECT_LP64_OFF64_CFLAGS  ""
+#endif
+#define EXPECT_ILP32_OFF32_LDFLAGS EXPECT_ILP32_OFF32_CFLAGS
+#define EXPECT_LP64_OFF64_LDFLAGS  EXPECT_LP64_OFF64_CFLAGS
+
+#if _POSIX_V7_LP64_OFF64 > 0
 #define EXPECT_WIDTH_RESTRICTED_ENVS "POSIX_V7_LP64_OFF64"
 #else
-#define EXPECT_LP64_OFF64_CFLAGS     ""
-#define EXPECT_LP64_OFF64_LDFLAGS    ""
-#define EXPECT_WIDTH_RESTRICTED_ENVS ""
+#define EXPECT_WIDTH_RESTRICTED_ENVS "POSIX_V7_ILP32_OFF32"
 #endif
 
 #define EXPECT_PATH   "/bin:/usr/bin"
@@ -129,38 +134,33 @@ ZTEST_USER(posix_single_process, test_confstr)
 #endif
 
 #if defined(_CS_V7_ENV)
-	if (!(IS_ENABLED(CONFIG_ARCH_POSIX) || IS_ENABLED(CONFIG_ARCH_X86))) {
-		check_confstr_empty(_CS_POSIX_V7_ILP32_OFF32_CFLAGS);
-		check_confstr_empty(_CS_POSIX_V7_ILP32_OFFBIG_CFLAGS);
-	}
+	check_confstr_value(_CS_POSIX_V7_ILP32_OFF32_CFLAGS, EXPECT_ILP32_OFF32_CFLAGS);
+	check_confstr_value(_CS_POSIX_V7_ILP32_OFF32_LDFLAGS, EXPECT_ILP32_OFF32_LDFLAGS);
+	check_confstr_value(_CS_POSIX_V7_LP64_OFF64_CFLAGS, EXPECT_LP64_OFF64_CFLAGS);
+	check_confstr_value(_CS_POSIX_V7_LP64_OFF64_LDFLAGS, EXPECT_LP64_OFF64_LDFLAGS);
 	check_confstr_empty(_CS_POSIX_V7_LPBIG_OFFBIG_CFLAGS);
 	check_confstr_empty(_CS_POSIX_V7_LP64_OFF64_LIBS);
 
 	IF_NOT_NATIVE_LIBC({
-		/* missing iny glibc */
+		/* glibc offers large-offset environments and lacks the threads flags */
+		check_confstr_empty(_CS_POSIX_V7_ILP32_OFFBIG_CFLAGS);
+		check_confstr_value(_CS_POSIX_V7_WIDTH_RESTRICTED_ENVS,
+				    EXPECT_WIDTH_RESTRICTED_ENVS);
 		check_confstr_empty(_CS_POSIX_V7_THREADS_CFLAGS);
 		check_confstr_empty(_CS_POSIX_V7_THREADS_LDFLAGS);
 	});
-
-	check_confstr_value(_CS_POSIX_V7_LP64_OFF64_CFLAGS, EXPECT_LP64_OFF64_CFLAGS);
-	check_confstr_value(_CS_POSIX_V7_LP64_OFF64_LDFLAGS, EXPECT_LP64_OFF64_LDFLAGS);
-	if (!(IS_ENABLED(CONFIG_ARCH_POSIX) || IS_ENABLED(CONFIG_ARCH_X86))) {
-		check_confstr_value(_CS_POSIX_V7_WIDTH_RESTRICTED_ENVS,
-				    EXPECT_WIDTH_RESTRICTED_ENVS);
-	}
 	check_confstr_value(_CS_V7_ENV, EXPECT_V7_ENV);
 #endif
 
+	check_confstr_value(_CS_POSIX_V6_ILP32_OFF32_CFLAGS, EXPECT_ILP32_OFF32_CFLAGS);
+	check_confstr_value(_CS_POSIX_V6_ILP32_OFF32_LDFLAGS, EXPECT_ILP32_OFF32_LDFLAGS);
 	check_confstr_value(_CS_POSIX_V6_LP64_OFF64_CFLAGS, EXPECT_LP64_OFF64_CFLAGS);
 	check_confstr_value(_CS_POSIX_V6_LP64_OFF64_LDFLAGS, EXPECT_LP64_OFF64_LDFLAGS);
-	if (!(IS_ENABLED(CONFIG_ARCH_POSIX) || IS_ENABLED(CONFIG_ARCH_X86))) {
-		check_confstr_value(_CS_POSIX_V6_WIDTH_RESTRICTED_ENVS,
-				    EXPECT_WIDTH_RESTRICTED_ENVS);
-	}
 
 	IF_NOT_NATIVE_LIBC({
-		/* missing iny glibc */
+		/* glibc offers large-offset environments and lacks _CS_V6_ENV */
+		check_confstr_value(_CS_POSIX_V6_WIDTH_RESTRICTED_ENVS,
+				    EXPECT_WIDTH_RESTRICTED_ENVS);
 		check_confstr_value(_CS_V6_ENV, EXPECT_V7_ENV);
-		check_confstr_empty(_CS_POSIX_V6_ILP32_OFF32_CFLAGS);
 	});
 }

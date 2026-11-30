@@ -12,6 +12,18 @@
 #include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
 
+#include "../../shared/linux_compat_test.h"
+
+#if _POSIX_V7_ILP32_OFF32 > 0
+BUILD_ASSERT((sizeof(int) == 4) && (sizeof(long) == 4) && (sizeof(void *) == 4) &&
+	     (sizeof(off_t) == 4), "_POSIX_V7_ILP32_OFF32 does not describe this build");
+#elif _POSIX_V7_LP64_OFF64 > 0
+BUILD_ASSERT((sizeof(int) == 4) && (sizeof(long) == 8) && (sizeof(void *) == 8) &&
+	     (sizeof(off_t) == 8), "_POSIX_V7_LP64_OFF64 does not describe this build");
+#else
+#error "a build is one of the programming environments"
+#endif
+
 #ifdef CONFIG_TEST_POSIX_PROFILE_SUBTRACT
 #if defined(_POSIX_AEP_REALTIME_MINIMAL) || defined(_POSIX_AEP_REALTIME_CONTROLLER)
 #error "a subprofile with a constituent disabled must not claim conformance"
@@ -31,6 +43,37 @@
 	"objects"
 #endif
 #endif /* CONFIG_TEST_POSIX_PROFILE_PSE54 */
+
+static void sysconf_programming_environment(void)
+{
+	long ilp32_off32 = sysconf(_SC_V7_ILP32_OFF32);
+	long ilp32_offbig = sysconf(_SC_V7_ILP32_OFFBIG);
+	long lp64_off64 = sysconf(_SC_V7_LP64_OFF64);
+	long lpbig_offbig = sysconf(_SC_V7_LPBIG_OFFBIG);
+	int provided = (ilp32_off32 > 0) + (ilp32_offbig > 0) + (lp64_off64 > 0) +
+		       (lpbig_offbig > 0);
+
+	zassert_true(provided >= 1, "an implementation provides at least one environment");
+	if (sizeof(long) == 8) {
+		zassert_true(lp64_off64 > 0, "the LP64 build does not report _POSIX_V7_LP64_OFF64");
+	} else {
+		zassert_true(ilp32_off32 > 0,
+			     "the ILP32 build does not report _POSIX_V7_ILP32_OFF32");
+	}
+
+	IF_NOT_NATIVE_LIBC({
+		/* glibc also offers the environments its toolchain can select */
+		zassert_equal(provided, 1, "a build is exactly one programming environment");
+		zassert_equal(ilp32_off32, _POSIX_V7_ILP32_OFF32);
+		zassert_equal(ilp32_offbig, _POSIX_V7_ILP32_OFFBIG);
+		zassert_equal(lp64_off64, _POSIX_V7_LP64_OFF64);
+		zassert_equal(lpbig_offbig, _POSIX_V7_LPBIG_OFFBIG);
+		zassert_equal(sysconf(_SC_V6_ILP32_OFF32), _POSIX_V6_ILP32_OFF32);
+		zassert_equal(sysconf(_SC_V6_ILP32_OFFBIG), _POSIX_V6_ILP32_OFFBIG);
+		zassert_equal(sysconf(_SC_V6_LP64_OFF64), _POSIX_V6_LP64_OFF64);
+		zassert_equal(sysconf(_SC_V6_LPBIG_OFFBIG), _POSIX_V6_LPBIG_OFFBIG);
+	});
+}
 
 #ifdef CONFIG_POSIX_SYSCONF_IMPL_FULL
 
@@ -225,6 +268,8 @@ ZTEST_USER(posix_single_process, test_sysconf_known_values)
 	/* a prebuilt libc allocator aligns with (page_size - 1) */
 	zassert_true((page_size & (page_size - 1)) == 0, "page size %ld is not a power of two",
 		     page_size);
+
+	sysconf_programming_environment();
 }
 
 ZTEST_USER(posix_single_process, test_sysconf_invalid_name)
@@ -263,6 +308,8 @@ ZTEST_USER(posix_single_process, test_sysconf_known_values)
 		      COND_CODE_1(CONFIG_POSIX_SEMAPHORES, (_POSIX_SEMAPHORES), (-1L)));
 	CHECK_SYSCONF(_SC_THREADS, COND_CODE_1(CONFIG_POSIX_THREADS, (_POSIX_THREADS), (-1L)));
 	CHECK_SYSCONF(_SC_TIMERS, COND_CODE_1(CONFIG_POSIX_TIMERS, (_POSIX_TIMERS), (-1)));
+
+	sysconf_programming_environment();
 }
 
 #endif /* CONFIG_POSIX_SYSCONF_IMPL_FULL */
