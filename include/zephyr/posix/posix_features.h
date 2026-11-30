@@ -286,20 +286,26 @@
 /* _POSIX_TYPED_MEMORY_OBJECTS: not supported */
 
 /*
- * POSIX v6 Options
+ * Programming Environments
  */
-/* _POSIX_V6_ILP32_OFF32: not supported */
-/* _POSIX_V6_ILP32_OFFBIG: not supported */
-/* _POSIX_V6_LP64_OFF64: not supported */
-/* _POSIX_V6_LPBIG_OFFBIG: not supported */
+#if (__SIZEOF_INT__ == 4) && (__SIZEOF_LONG__ == 4) && (__SIZEOF_POINTER__ == 4)
+#define _POSIX_V7_ILP32_OFF32  1
+#define _POSIX_V7_ILP32_OFFBIG (-1)
+#define _POSIX_V7_LP64_OFF64   (-1)
+#define _POSIX_V7_LPBIG_OFFBIG (-1)
+#elif (__SIZEOF_INT__ == 4) && (__SIZEOF_LONG__ == 8) && (__SIZEOF_POINTER__ == 8)
+#define _POSIX_V7_ILP32_OFF32  (-1)
+#define _POSIX_V7_ILP32_OFFBIG (-1)
+#define _POSIX_V7_LP64_OFF64   1
+#define _POSIX_V7_LPBIG_OFFBIG (-1)
+#else
+#error "the data model is neither ILP32 nor LP64"
+#endif
 
-/*
- * POSIX v7 Options
- */
-/* _POSIX_V7_ILP32_OFF32: not supported */
-/* _POSIX_V7_ILP32_OFFBIG: not supported */
-/* _POSIX_V7_LP64_OFF64: not supported */
-/* _POSIX_V7_LPBIG_OFFBIG: not supported */
+#define _POSIX_V6_ILP32_OFF32  _POSIX_V7_ILP32_OFF32
+#define _POSIX_V6_ILP32_OFFBIG _POSIX_V7_ILP32_OFFBIG
+#define _POSIX_V6_LP64_OFF64   _POSIX_V7_LP64_OFF64
+#define _POSIX_V6_LPBIG_OFFBIG _POSIX_V7_LPBIG_OFFBIG
 
 /*
  * POSIX2 Options

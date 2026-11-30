@@ -99,6 +99,29 @@ POSIX System Interfaces
    In Issue 7, ``_POSIX_MONOTONIC_CLOCK`` was an optional option. Issue 8 promoted it to a
    mandatory option alongside the other 200809L baseline interfaces.
 
+.. _posix_programming_environments:
+
+Programming Environments
+========================
+
+A build is exactly one of the programming environments of ``<unistd.h>``, the one its data model
+is. ``int`` is 32 bits on every Zephyr target; ``long``, pointers and ``off_t`` are 32 bits on
+the 32-bit architectures and 64 bits on the 64-bit ones, since every supported C library types
+``off_t`` as wide as ``long``. The large-offset environments are therefore never provided, and
+``sysconf()`` reports the same values as the constants. ``confstr()`` names the environment in
+``_CS_POSIX_V7_WIDTH_RESTRICTED_ENVS`` and reports the flag that selects it on x86 (``-m32``
+or ``-m64``) in its ``_CFLAGS`` and ``_LDFLAGS`` strings; the other architectures need none.
+The ``_POSIX_V6_*`` names of POSIX.1-2001 are obsolescent synonyms of the ``_POSIX_V7_*`` ones.
+
+.. csv-table:: Programming Environments
+   :header: Symbol, 32-bit targets, 64-bit targets
+   :widths: 50, 25, 25
+
+    _POSIX_V7_ILP32_OFF32, 1, -1
+    _POSIX_V7_ILP32_OFFBIG, -1, -1
+    _POSIX_V7_LP64_OFF64, -1, 1
+    _POSIX_V7_LPBIG_OFFBIG, -1, -1
+
 
 POSIX Shell and Utilities
 =========================
