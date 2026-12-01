@@ -286,10 +286,6 @@
 #define _POSIX_TIMERS _POSIX_VERSION
 #endif
 
-/* _POSIX_TRACE: not supported */
-/* _POSIX_TRACE_EVENT_FILTER: not supported */
-/* _POSIX_TRACE_INHERIT: not supported */
-/* _POSIX_TRACE_LOG: not supported */
 /* _POSIX_TYPED_MEMORY_OBJECTS: not supported */
 
 /*
@@ -359,37 +355,31 @@
  * X/Open System Interfaces
  */
 
+#undef _XOPEN_UNIX
 #undef _XOPEN_VERSION
-#if defined(CONFIG_XSI) && defined(CONFIG_POSIX_FSYNC) &&                                        \
-	defined(CONFIG_POSIX_THREAD_ATTR_STACKADDR) &&                                           \
-	defined(CONFIG_POSIX_THREAD_ATTR_STACKSIZE) && defined(CONFIG_POSIX_THREAD_PROCESS_SHARED)
-#define _XOPEN_VERSION 700
-#endif
 
 /* _XOPEN_CRYPT: not supported */
 /* _XOPEN_ENH_I18N: not supported */
-#if defined(_XOPEN_VERSION) && defined(CONFIG_POSIX_FSYNC) && defined(CONFIG_POSIX_MEMLOCK) &&    \
-	defined(CONFIG_POSIX_MEMLOCK_RANGE) && defined(CONFIG_POSIX_MESSAGE_PASSING) &&            \
+
+#undef _XOPEN_REALTIME
+#if defined(CONFIG_XSI_REALTIME) && defined(CONFIG_POSIX_FSYNC) &&                               \
+	defined(CONFIG_POSIX_MEMLOCK) && defined(CONFIG_POSIX_MEMLOCK_RANGE) &&                    \
+	defined(CONFIG_POSIX_MESSAGE_PASSING) &&                                                   \
 	defined(CONFIG_POSIX_PRIORITY_SCHEDULING) &&                                               \
 	defined(CONFIG_POSIX_SHARED_MEMORY_OBJECTS) && defined(CONFIG_POSIX_SYNCHRONIZED_IO)
-#define _XOPEN_REALTIME _XOPEN_VERSION
+#define _XOPEN_REALTIME 700
 #endif
 
 #undef _XOPEN_REALTIME_THREADS
-#if defined(_XOPEN_VERSION) && defined(CONFIG_POSIX_THREAD_PRIO_INHERIT) &&                       \
+#if defined(CONFIG_XSI_REALTIME_THREADS) && defined(CONFIG_POSIX_THREAD_PRIO_INHERIT) &&          \
 	defined(CONFIG_POSIX_THREAD_PRIO_PROTECT) && defined(CONFIG_POSIX_THREAD_PRIORITY_SCHEDULING)
-#define _XOPEN_REALTIME_THREADS _XOPEN_VERSION
+#define _XOPEN_REALTIME_THREADS 700
 #endif
 /* _XOPEN_SHM: not supported */
 
 #undef _XOPEN_STREAMS
-#if defined(_XOPEN_VERSION) && defined(CONFIG_XSI_STREAMS)
-#define _XOPEN_STREAMS _XOPEN_VERSION
-#endif
-
-#undef _XOPEN_UNIX
-#ifdef _XOPEN_VERSION
-#define _XOPEN_UNIX _XOPEN_VERSION
+#ifdef CONFIG_XSI_STREAMS
+#define _XOPEN_STREAMS 700
 #endif
 
 /* _XOPEN_UUCP: not supported */
