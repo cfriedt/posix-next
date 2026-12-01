@@ -157,12 +157,12 @@ XSI Conformance
 
 An XSI-conforming implementation provides every function the standard marks XSI and defines
 ``_XOPEN_UNIX`` and ``_XOPEN_VERSION``. Zephyr provides the X/Open units as individual
-:ref:`option groups <posix_option_groups>` (``XSI_FILE_SYSTEM``, ``XSI_MULTI_PROCESS``,
-``XSI_SIGNALS``, ``XSI_SINGLE_PROCESS``, ``XSI_STREAMS``, ``XSI_SYSTEM_LOGGING`` and the Issue 7
-``XSI_THREADS_EXT``), each enabled on its own, and :kconfig:option:`CONFIG_XSI` builds the
-X/Open extensions of the base option groups together with the four options below. The units
-``XSI_C_LANG_SUPPORT``, ``XSI_DBM``, ``XSI_DEVICE_IO``, ``XSI_DEVICE_SPECIFIC``, ``XSI_FD_MGMT``,
-``XSI_I18N``, ``XSI_IPC``, ``XSI_JOB_CONTROL``, ``XSI_JUMP``, ``XSI_MATH``,
+:ref:`option groups <posix_option_groups>` (``XSI_DEVICE_IO``, ``XSI_FILE_SYSTEM``,
+``XSI_MULTI_PROCESS``, ``XSI_SIGNALS``, ``XSI_SINGLE_PROCESS``, ``XSI_STREAMS``,
+``XSI_SYSTEM_LOGGING`` and the Issue 7 ``XSI_THREADS_EXT``), each enabled on its own, and
+:kconfig:option:`CONFIG_XSI` builds the X/Open extensions of the base option groups together with
+the four options below. The units ``XSI_C_LANG_SUPPORT``, ``XSI_DBM``, ``XSI_DEVICE_SPECIFIC``,
+``XSI_FD_MGMT``, ``XSI_I18N``, ``XSI_IPC``, ``XSI_JOB_CONTROL``, ``XSI_JUMP``, ``XSI_MATH``,
 ``XSI_SYSTEM_DATABASE``, ``XSI_TIMERS``, ``XSI_USER_GROUPS`` and ``XSI_WIDE_CHAR`` are not
 implemented, so ``_XOPEN_UNIX`` and ``_XOPEN_VERSION`` are not defined and ``sysconf()``
 reports -1 for both. The X/Open option groups ``_XOPEN_REALTIME``, ``_XOPEN_REALTIME_THREADS``

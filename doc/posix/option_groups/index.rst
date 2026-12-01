@@ -59,6 +59,7 @@ For individual POSIX options, see :ref:`posix_options`.
    non_portable
    timers
    xsi_advanced_realtime
+   xsi_device_io
    xsi_file_system
    xsi_multi_process
    xsi_realtime
