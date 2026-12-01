@@ -25,6 +25,7 @@
 #include <fmtmsg.h>
 #include <fnmatch.h>
 #include <ftw.h>
+#include <getopt.h>
 #include <glob.h>
 #include <grp.h>
 #include <ifaddrs.h>
@@ -118,6 +119,8 @@ EXPORT_SYMBOL(wcstold);
 #ifdef CONFIG_POSIX_C_LIB_EXT
 EXPORT_SYMBOL(fnmatch);
 EXPORT_SYMBOL(getopt);
+EXPORT_SYMBOL(getopt_long);
+EXPORT_SYMBOL(getopt_long_only);
 EXPORT_SYMBOL(getsubopt);
 EXPORT_SYMBOL(stpcpy);
 EXPORT_SYMBOL(stpncpy);
