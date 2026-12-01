@@ -121,6 +121,36 @@ The general rule is that Option Groups will *always* have an associated Kconfig 
 Options (but not all) have an associated Kconfig option in Zephyr. The latter is mostly for
 maintainability.
 
+.. _posix_xsi_units:
+
+X/Open System Interfaces
+========================
+
+The X/Open System Interfaces are the functions the standard marks XSI. IEEE 1003.13 splits them
+into units of functionality (``XSI_SIGNALS``, ``XSI_SYSTEM_LOGGING`` and so on) and names units,
+never the whole, when a profile needs them: PSE54 requires ``XSI_SYSTEM_LOGGING`` and nothing
+else from XSI, and no profile requires ``_XOPEN_UNIX``. Zephyr follows that split. Each unit is
+an :ref:`option group <posix_option_groups>` under ``lib/posix/xsi_<unit>/`` with its own
+Kconfig symbol, depending on what it uses and on no umbrella, and built with
+``_XOPEN_SOURCE=700`` since what it implements is XSI by definition.
+
+:kconfig:option:`CONFIG_XSI` is not a gate for the units. It builds the X/Open extensions inside
+the base option groups, the behaviour the standard marks XSI within otherwise mandatory
+interfaces, by compiling those libraries with ``_XOPEN_SOURCE=700``, and it implies the options
+an XSI system must provide: ``_POSIX_FSYNC``, ``_POSIX_THREAD_ATTR_STACKADDR``,
+``_POSIX_THREAD_ATTR_STACKSIZE`` and ``_POSIX_THREAD_PROCESS_SHARED``. It claims no
+conformance: ``_XOPEN_UNIX`` and ``_XOPEN_VERSION`` belong to an implementation that provides
+every unit, which Zephyr does not (see :ref:`XSI Conformance <posix_xsi_conformance>`), and
+``sysconf()`` reports -1 for both. The X/Open option groups ``_XOPEN_REALTIME``,
+``_XOPEN_REALTIME_THREADS`` and ``_XOPEN_STREAMS`` are bundles of POSIX options rather than
+functions; they are reported from their own Kconfig symbols and constituents, independently of
+``_XOPEN_UNIX``.
+
+``XSI_THREADS_EXT`` is an Issue 7 legacy group: Issue 8 has no such unit, its guard size
+attributes are part of :ref:`POSIX_THREADS_EXT <posix_option_group_posix_threads_ext>` and the
+concurrency level functions were removed. The group is kept for applications written to Issue 7
+and no profile lists it.
+
 .. _posix_os_dependent_functions:
 
 OS-dependent and OS-independent functions
@@ -367,7 +397,7 @@ Process-shared synchronization
 ------------------------------
 
 :ref:`_POSIX_THREAD_PROCESS_SHARED <posix_option_thread_process_shared>`
-(:kconfig:option:`CONFIG_POSIX_THREAD_PROCESS_SHARED`, selected by :kconfig:option:`CONFIG_XSI`)
+(:kconfig:option:`CONFIG_POSIX_THREAD_PROCESS_SHARED`, implied by :kconfig:option:`CONFIG_XSI`)
 needs no mechanism of its own. Every synchronization object is a word, or a few, in the memory
 of the caller: a mutex or condition variable is a futex the kernel identifies by its address, a
 semaphore is a ``sys_sem`` of the same kind, and barriers, read-write locks and spin locks are

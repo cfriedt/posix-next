@@ -4,7 +4,7 @@ _POSIX_THREAD_PROCESS_SHARED
 ============================
 
 Enable this option with :kconfig:option:`CONFIG_POSIX_THREAD_PROCESS_SHARED`; the X/Open System
-Interfaces (:kconfig:option:`CONFIG_XSI`) require it and select it.
+Interfaces (:kconfig:option:`CONFIG_XSI`) require it and imply it.
 
 .. csv-table:: _POSIX_THREAD_PROCESS_SHARED
    :header: API, Supported
