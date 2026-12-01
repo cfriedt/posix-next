@@ -20,6 +20,12 @@ With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_PROC_CONFIG`, the default, the build'
 ``/proc/config.gz``, gzip-compressed as Linux keeps it, so ``zcat /proc/config.gz`` prints the
 ``.config`` the image was built with.
 
+On ``qemu_riscv64``, ``qemu_cortex_a53`` and ``qemu_x86_64`` the image is on qemu's user-mode
+network, which needs no setup on the host: the virtual gateway reaches the host's network and
+its DNS forwarders ask the host's resolver, so ``ping``, ``wget`` and ``nc`` work by name from
+the shell wherever the host can resolve and reach the name. A build with
+``-DSAMPLE_TOYBOX_NETWORK=OFF`` keeps to the loopback interface.
+
 Building and Running
 ********************
 

@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 cmake_minimum_required(VERSION 3.20.0)
+
+# qemu's user-mode network on the boards with a network device; -DSAMPLE_TOYBOX_NETWORK=OFF
+# keeps to the loopback interface, as an emulator without a network device needs
+option(SAMPLE_TOYBOX_NETWORK "Put the image on qemu's user-mode network" ON)
+if(SAMPLE_TOYBOX_NETWORK AND (BOARD MATCHES "^qemu_(riscv64|cortex_a53|x86_64)"))
+  list(APPEND EXTRA_CONF_FILE ${CMAKE_CURRENT_LIST_DIR}/net.conf)
+endif()
+
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(posix_toybox)
 
