@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fmtmsg.h>
 #include <fnmatch.h>
 #include <ftw.h>
 #include <glob.h>
@@ -55,6 +56,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/times.h>
@@ -673,6 +675,13 @@ EXPORT_SYMBOL(setuid);
 #ifdef CONFIG_POSIX_USER_GROUPS_R
 EXPORT_SYMBOL(getlogin_r);
 #endif /* CONFIG_POSIX_USER_GROUPS_R */
+
+/* XSI_DEVICE_IO */
+#ifdef CONFIG_XSI_DEVICE_IO
+EXPORT_SYMBOL(fmtmsg);
+EXPORT_SYMBOL(readv);
+EXPORT_SYMBOL(writev);
+#endif /* CONFIG_XSI_DEVICE_IO */
 
 /* XSI_FILE_SYSTEM */
 #ifdef CONFIG_XSI_FILE_SYSTEM
