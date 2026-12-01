@@ -21,8 +21,9 @@ With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_PROC_CONFIG`, the default, the build'
 ``.config`` the image was built with.
 
 The image is on qemu's user-mode network, which needs no setup on the host: the virtual
-gateway reaches the host's network, so ``ping``, ``wget`` and ``nc`` reach what the host
-reaches.
+gateway reaches the host's network and its DNS forwarders ask the host's resolver, so
+``ping``, ``wget`` and ``nc`` work by name from the shell wherever the host can resolve and
+reach the name.
 
 Building and Running
 ********************
