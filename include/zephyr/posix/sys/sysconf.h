@@ -294,17 +294,33 @@ enum {
 	COND_CODE_1(_POSIX2_VERSION > 0, (_POSIX2_VERSION), (-1))
 #define __z_posix_sysconf_SC_XOPEN_CRYPT                  (-1L)
 #define __z_posix_sysconf_SC_XOPEN_ENH_I18N               (-1L)
-#define __z_posix_sysconf_SC_XOPEN_REALTIME \
-	COND_CODE_1(CONFIG_XSI_REALTIME, (_XOPEN_VERSION), (-1))
+#ifdef _XOPEN_REALTIME
+#define __z_posix_sysconf_SC_XOPEN_REALTIME               (_XOPEN_REALTIME)
+#else
+#define __z_posix_sysconf_SC_XOPEN_REALTIME               (-1L)
+#endif
+#ifdef _XOPEN_REALTIME_THREADS
+#define __z_posix_sysconf_SC_XOPEN_REALTIME_THREADS       (_XOPEN_REALTIME_THREADS)
+#else
 #define __z_posix_sysconf_SC_XOPEN_REALTIME_THREADS       (-1L)
+#endif
 #define __z_posix_sysconf_SC_XOPEN_SHM                    (-1L)
-#define __z_posix_sysconf_SC_XOPEN_STREAMS                                                         \
-	COND_CODE_1(CONFIG_XSI_STREAMS, (_XOPEN_STREAMS), (-1))
-#define __z_posix_sysconf_SC_XOPEN_UNIX \
-	COND_CODE_1(CONFIG_XSI, (_XOPEN_UNIX), (-1))
+#ifdef _XOPEN_STREAMS
+#define __z_posix_sysconf_SC_XOPEN_STREAMS                (_XOPEN_STREAMS)
+#else
+#define __z_posix_sysconf_SC_XOPEN_STREAMS                (-1L)
+#endif
+#ifdef _XOPEN_UNIX
+#define __z_posix_sysconf_SC_XOPEN_UNIX                   (_XOPEN_UNIX)
+#else
+#define __z_posix_sysconf_SC_XOPEN_UNIX                   (-1L)
+#endif
 #define __z_posix_sysconf_SC_XOPEN_UUCP                   (-1L)
-#define __z_posix_sysconf_SC_XOPEN_VERSION                                                         \
-	COND_CODE_1(CONFIG_XSI, (_XOPEN_VERSION), (0))
+#ifdef _XOPEN_VERSION
+#define __z_posix_sysconf_SC_XOPEN_VERSION                (_XOPEN_VERSION)
+#else
+#define __z_posix_sysconf_SC_XOPEN_VERSION                (-1L)
+#endif
 #define __z_posix_sysconf_SC_CLK_TCK                      (100L)
 #define __z_posix_sysconf_SC_GETGR_R_SIZE_MAX                                                          \
 	COND_CODE_1(CONFIG_POSIX_SYSTEM_DATABASE_R, (CONFIG_POSIX_GETGR_R_SIZE_MAX), (0L))
