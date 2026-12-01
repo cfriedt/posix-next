@@ -129,6 +129,7 @@ int main(void)
 	static const char motd[] = "Hello from toybox on Zephyr!\n";
 	static const char hostname[] = "zephyr\n";
 	static const char hosts[] = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n";
+	static const char resolv_conf[] = "nameserver 8.8.8.8\nnameserver 2001:4860:4860::8888\n";
 	const struct timespec built = {.tv_sec = SAMPLE_BUILD_TIME};
 	int ret;
 
@@ -156,6 +157,7 @@ int main(void)
 	    write_file("/etc/motd", motd, strlen(motd)) < 0 ||
 	    write_file("/etc/hostname", hostname, strlen(hostname)) < 0 ||
 	    write_file("/etc/hosts", hosts, strlen(hosts)) < 0 ||
+	    write_file("/etc/resolv.conf", resolv_conf, strlen(resolv_conf)) < 0 ||
 	    write_file(TOYBOX_PATH, toybox_image, sizeof(toybox_image)) < 0) {
 		return -1;
 	}
@@ -244,6 +246,14 @@ int main(void)
 #ifdef CONFIG_NET_CONFIG_SETTINGS
 	/* a real interface is configured: reach past the loopback */
 	RUN("ping", "-4", "-c", "1", CONFIG_NET_CONFIG_MY_IPV4_GW);
+#ifdef CONFIG_NET_CONFIG_NEED_IPV6
+	RUN("ping6", "-c", "1", "fec0::2");
+#endif
+#ifdef CONFIG_DNS_RESOLVER
+	/* a name, through the resolver; the echo and the time need the host's internet */
+	RUN("ping", "-4", "-c", "1", "www.google.com");
+	RUN("sntp", "pool.ntp.org");
+#endif
 #endif
 
 	printf("\ntoybox sample complete\n");
