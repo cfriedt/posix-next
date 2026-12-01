@@ -92,8 +92,8 @@ POSIX System Interfaces
     _XOPEN_CRYPT, -1,
     :ref:`_XOPEN_REALTIME <posix_option_xopen_realtime>`, 700, :kconfig:option:`CONFIG_XSI_REALTIME`
     :ref:`_XOPEN_REALTIME_THREADS <posix_option_xopen_realtime_threads>`, 700, :kconfig:option:`CONFIG_XSI_REALTIME_THREADS`
-    :ref:`_XOPEN_STREAMS<posix_option_xopen_streams>`, 200809L, :kconfig:option:`CONFIG_XSI_STREAMS`
-    _XOPEN_UNIX, 700, :kconfig:option:`CONFIG_XSI`
+    :ref:`_XOPEN_STREAMS<posix_option_xopen_streams>`, 700, :kconfig:option:`CONFIG_XSI_STREAMS`
+    _XOPEN_UNIX, -1, :ref:`XSI Conformance <posix_xsi_conformance>`
 
 .. note::
    In Issue 7, ``_POSIX_MONOTONIC_CLOCK`` was an optional option. Issue 8 promoted it to a
@@ -124,8 +124,24 @@ Zephyr does not support a POSIX shell or utilities at this time.
     _POSIX2_UNIX, -1, :ref:`†<posix_undefined_behaviour>`
     _POSIX2_UUCP, -1, :ref:`†<posix_undefined_behaviour>`
 
+.. _posix_xsi_conformance:
+
 XSI Conformance
 ###############
+
+An XSI-conforming implementation provides every function the standard marks XSI and defines
+``_XOPEN_UNIX`` and ``_XOPEN_VERSION``. Zephyr provides the X/Open units as individual
+:ref:`option groups <posix_option_groups>` (``XSI_FILE_SYSTEM``, ``XSI_MULTI_PROCESS``,
+``XSI_SIGNALS``, ``XSI_SINGLE_PROCESS``, ``XSI_STREAMS``, ``XSI_SYSTEM_LOGGING`` and the Issue 7
+``XSI_THREADS_EXT``), each enabled on its own, and :kconfig:option:`CONFIG_XSI` builds the
+X/Open extensions of the base option groups together with the four options below. The units
+``XSI_C_LANG_SUPPORT``, ``XSI_DBM``, ``XSI_DEVICE_IO``, ``XSI_DEVICE_SPECIFIC``, ``XSI_FD_MGMT``,
+``XSI_I18N``, ``XSI_IPC``, ``XSI_JOB_CONTROL``, ``XSI_JUMP``, ``XSI_MATH``,
+``XSI_SYSTEM_DATABASE``, ``XSI_TIMERS``, ``XSI_USER_GROUPS`` and ``XSI_WIDE_CHAR`` are not
+implemented, so ``_XOPEN_UNIX`` and ``_XOPEN_VERSION`` are not defined and ``sysconf()``
+reports -1 for both. The X/Open option groups ``_XOPEN_REALTIME``, ``_XOPEN_REALTIME_THREADS``
+and ``_XOPEN_STREAMS`` are claimed on their own, as the standard allows for any POSIX system,
+when their Kconfig symbol and constituents are enabled.
 
 X/Open System Interfaces
 ========================

@@ -196,19 +196,39 @@ long sysconf(int name)
 	case _SC_XOPEN_ENH_I18N:
 		return -1L;
 	case _SC_XOPEN_REALTIME:
-		return COND_CODE_1(CONFIG_XSI_REALTIME, (_XOPEN_VERSION), (-1));
+#ifdef _XOPEN_REALTIME
+		return _XOPEN_REALTIME;
+#else
+		return -1L;
+#endif
 	case _SC_XOPEN_REALTIME_THREADS:
-		return COND_CODE_1(CONFIG_XSI_REALTIME_THREADS, (_XOPEN_VERSION), (-1));
+#ifdef _XOPEN_REALTIME_THREADS
+		return _XOPEN_REALTIME_THREADS;
+#else
+		return -1L;
+#endif
 	case _SC_XOPEN_SHM:
 		return -1L;
 	case _SC_XOPEN_STREAMS:
-		return COND_CODE_1(CONFIG_XSI_STREAMS, (_XOPEN_STREAMS), (-1));
+#ifdef _XOPEN_STREAMS
+		return _XOPEN_STREAMS;
+#else
+		return -1L;
+#endif
 	case _SC_XOPEN_UNIX:
-		return COND_CODE_1(CONFIG_XSI, (_XOPEN_UNIX), (-1));
+#ifdef _XOPEN_UNIX
+		return _XOPEN_UNIX;
+#else
+		return -1L;
+#endif
 	case _SC_XOPEN_UUCP:
 		return -1L;
 	case _SC_XOPEN_VERSION:
-		return COND_CODE_1(CONFIG_XSI, (_XOPEN_VERSION), (0));
+#ifdef _XOPEN_VERSION
+		return _XOPEN_VERSION;
+#else
+		return -1L;
+#endif
 	case _SC_CLK_TCK:
 		return 100L;
 	case _SC_GETGR_R_SIZE_MAX:
