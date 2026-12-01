@@ -130,7 +130,7 @@ config POSIX_AEP_CHOICE_PSE54
 	  POSIX_JOB_CONTROL, POSIX_REGEXP, POSIX_SHELL_FUNC (where the configured file system
 	  and llext support allow it), POSIX_SYMBOLIC_LINKS, POSIX_SYSTEM_DATABASE,
 	  POSIX_SYSTEM_DATABASE_R, POSIX_USER_GROUPS, POSIX_USER_GROUPS_R,
-	  XSI_SYSTEM_LOGGING (and therefore XSI); and options
+	  XSI_SYSTEM_LOGGING; and options
 	  _POSIX_ADVISORY_INFO and _POSIX_THREAD_PROCESS_SHARED.
 
 	  PSE54 also requires POSIX_DYNAMIC_LINKING, _POSIX_SAVED_IDS and the Shell and
@@ -270,10 +270,10 @@ config POSIX_AEP_REALTIME_MULTI
 	imply POSIX_USER_GROUPS
 	imply POSIX_USER_GROUPS_R
 	# POSIX_WIDE_CHAR_DEVICE_IO is provided by the configured C library
-	imply XSI
 	imply XSI_SYSTEM_LOGGING
 	# Options
 	imply POSIX_ADVISORY_INFO
+	imply POSIX_THREAD_PROCESS_SHARED
 	# _POSIX_CHOWN_RESTRICTED and _POSIX_VDISABLE are always defined
 	# _POSIX_JOB_CONTROL and _POSIX_SHELL follow from the option groups above
 	# _POSIX_SAVED_IDS and the Shell and Utilities volume are not supported
