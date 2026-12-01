@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <fmtmsg.h>
 #include <fnmatch.h>
 #include <ftw.h>
 #include <glob.h>
