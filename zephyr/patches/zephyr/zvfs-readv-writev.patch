@@ -1,0 +1,565 @@
+diff --git a/doc/services/zvfs/index.rst b/doc/services/zvfs/index.rst
+index 22a16b1d527..b5f0fda7020 100644
+--- a/doc/services/zvfs/index.rst
++++ b/doc/services/zvfs/index.rst
+@@ -21,6 +21,14 @@ holds its description for as long as it waits. The call always completes.
+ Data held only by a memory mapping is written back by ``zvfs_msync()``,
+ described below.
+ 
++With :kconfig:option:`CONFIG_ZVFS_READV_WRITEV`, ``zvfs_readv()`` and
++``zvfs_writev()`` move several buffers in one transfer, at most
++:kconfig:option:`CONFIG_ZVFS_IOV_MAX` of them. A backend with the vectored
++methods in its vtable receives the elements; one without is handed a single
++buffer the elements were gathered into or are scattered from, so a pipe or a
++datagram socket still sees one operation. When that buffer cannot be
++allocated the transfer is the first element alone, which is a short transfer.
++
+ A directory stream has a position: the count of entries read since it was
+ opened or last rewound. ``zvfs_telldir()`` reports it, and ``zvfs_seekdir()``
+ returns the stream to a reported position, rewinding and reading forward when
+diff --git a/include/zephyr/sys/fdtable.h b/include/zephyr/sys/fdtable.h
+index ff7ffe2167b..a9d626f9195 100644
+--- a/include/zephyr/sys/fdtable.h
++++ b/include/zephyr/sys/fdtable.h
+@@ -141,9 +141,17 @@ typedef _ssize_t ssize_t;
+ extern "C" {
+ #endif
+ 
++/**
++ * One element of a vectored transfer: the layout of POSIX struct iovec.
++ */
++struct zvfs_iovec {
++	void *iov_base;
++	size_t iov_len;
++};
++
+ /**
+  * File descriptor virtual method table.
+- * Currently all operations beyond read/write/close go thru ioctl method.
++ * Operations beyond read/write/close and the vectored transfers go thru ioctl method.
+  */
+ struct fd_op_vtable {
+ 	union {
+@@ -159,6 +167,12 @@ struct fd_op_vtable {
+ 		int (*close2)(void *obj, int fd);
+ 	};
+ 	int (*ioctl)(void *obj, unsigned int request, va_list args);
++	/**
++	 * Vectored transfers, one operation over every element. A backend that
++	 * leaves them NULL is served one gathered transfer through read/write.
++	 */
++	ssize_t (*readv_offs)(void *obj, const struct zvfs_iovec *iov, int iovcnt, size_t offset);
++	ssize_t (*writev_offs)(void *obj, const struct zvfs_iovec *iov, int iovcnt, size_t offset);
+ };
+ 
+ /** @cond INTERNAL_HIDDEN */
+diff --git a/include/zephyr/sys/internal/fdtable_priv.h b/include/zephyr/sys/internal/fdtable_priv.h
+index 310c682073a..09484432eec 100644
+--- a/include/zephyr/sys/internal/fdtable_priv.h
++++ b/include/zephyr/sys/internal/fdtable_priv.h
+@@ -143,6 +143,9 @@ void zvfs_fd_offset_set(struct fd_entry *entry, size_t offset);
+ 
+ bool supports_pread_pwrite(uint32_t mode);
+ int zvfs_rw_unlocked(int fd, void *buf, size_t sz, bool is_write, const size_t *from_offset);
++/* one transfer through the plain methods of @a entry, whose lock the caller holds */
++int zvfs_rw_entry(struct fd_entry *entry, void *buf, size_t sz, bool is_write,
++		  const size_t *from_offset);
+ 
+ int zvfs_lock_file(FILE *file, k_timeout_t timeout);
+ int zvfs_unlock_file(FILE *file);
+diff --git a/include/zephyr/sys/zvfs.h b/include/zephyr/sys/zvfs.h
+index a77a8268f82..21e1de4f86e 100644
+--- a/include/zephyr/sys/zvfs.h
++++ b/include/zephyr/sys/zvfs.h
+@@ -26,6 +26,8 @@
+ extern "C" {
+ #endif
+ 
++struct zvfs_iovec;
++
+ struct zvfs_stat {
+ 	off_t size;
+ 	uint32_t mode;
+@@ -79,6 +81,35 @@ __syscall ssize_t zvfs_read_offset(int fd, void *buf, size_t sz, const size_t *f
+  */
+ __syscall ssize_t zvfs_write_offset(int fd, const void *buf, size_t sz, const size_t *from_offset);
+ 
++/**
++ * @brief Read from a file descriptor into several buffers as one transfer.
++ *
++ * The elements are filled in order; a pipe, socket or terminal sees a single read.
++ * At most CONFIG_ZVFS_IOV_MAX elements; requires @kconfig{CONFIG_ZVFS_READV_WRITEV}.
++ *
++ * @param fd File descriptor.
++ * @param iov Destination buffers.
++ * @param iovcnt Number of elements in @p iov.
++ *
++ * @return Number of bytes read on success, or -1 on error (errno is set).
++ */
++__syscall ssize_t zvfs_readv(int fd, const struct zvfs_iovec *iov, int iovcnt);
++
++/**
++ * @brief Write several buffers to a file descriptor as one transfer.
++ *
++ * The elements are written in order as a single write, so a datagram carries them all and
++ * a pipe write within PIPE_BUF stays atomic. At most CONFIG_ZVFS_IOV_MAX elements; requires
++ * @kconfig{CONFIG_ZVFS_READV_WRITEV}.
++ *
++ * @param fd File descriptor.
++ * @param iov Source buffers.
++ * @param iovcnt Number of elements in @p iov.
++ *
++ * @return Number of bytes written on success, or -1 on error (errno is set).
++ */
++__syscall ssize_t zvfs_writev(int fd, const struct zvfs_iovec *iov, int iovcnt);
++
+ /**
+  * @brief Close a file descriptor.
+  *
+diff --git a/lib/os/zvfs/CMakeLists.txt b/lib/os/zvfs/CMakeLists.txt
+index a141c5d6150..2517b9ea055 100644
+--- a/lib/os/zvfs/CMakeLists.txt
++++ b/lib/os/zvfs/CMakeLists.txt
+@@ -15,6 +15,7 @@ zephyr_library_sources_ifdef(CONFIG_ZVFS_FDTABLE
+   zvfs_ioctl.c
+ )
+ zephyr_library_sources_ifdef(CONFIG_ZVFS_DEFAULT_FILE_VMETHODS zvfs_file_vmethods.c)
++zephyr_library_sources_ifdef(CONFIG_ZVFS_READV_WRITEV zvfs_rwv.c)
+ zephyr_library_sources_ifdef(CONFIG_ZVFS_FS
+   zvfs_attr.c
+   zvfs_cwd.c
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+index 94b3fe05e6d..547b912788b 100644
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -29,6 +29,25 @@ config ZVFS_DEFAULT_FILE_VMETHODS
+ 	  Provide typical file operations, which can be referenced in a struct fd_op_vtable
+ 	  and subsequently called by ZVFS functions.
+ 
++config ZVFS_READV_WRITEV
++	bool "ZVFS vectored reads and writes"
++	help
++	  zvfs_readv() and zvfs_writev() transfer several buffers as one operation. A backend
++	  without the vectored methods in its vtable is served one gathered transfer around a
++	  plain read or write, with the buffer from the system heap.
++
++if ZVFS_READV_WRITEV
++
++config ZVFS_IOV_MAX
++	int "Elements in a vectored transfer"
++	default 16
++	range 1 1024
++	help
++	  The most elements zvfs_readv() and zvfs_writev() accept in one call, which is what
++	  sysconf(_SC_IOV_MAX) and IOV_MAX report. The default is the X/Open minimum.
++
++endif # ZVFS_READV_WRITEV
++
+ endif
+ 
+ config ZVFS_LIBC_FILE_SIZE
+diff --git a/lib/os/zvfs/zvfs_rw.c b/lib/os/zvfs/zvfs_rw.c
+index 2b4cdf8ec6e..4a83dae5e4e 100644
+--- a/lib/os/zvfs/zvfs_rw.c
++++ b/lib/os/zvfs/zvfs_rw.c
+@@ -20,8 +20,8 @@ bool supports_pread_pwrite(uint32_t mode)
+ 	}
+ }
+ 
+-static int zvfs_rw_entry(struct fd_entry *entry, void *buf, size_t sz, bool is_write,
+-			 const size_t *from_offset)
++int zvfs_rw_entry(struct fd_entry *entry, void *buf, size_t sz, bool is_write,
++		  const size_t *from_offset)
+ {
+ 	bool prw;
+ 	int res;
+diff --git a/lib/os/zvfs/zvfs_rwv.c b/lib/os/zvfs/zvfs_rwv.c
+new file mode 100644
+index 00000000000..6c57ecf4793
+--- /dev/null
++++ b/lib/os/zvfs/zvfs_rwv.c
+@@ -0,0 +1,180 @@
++/*
++ * Copyright (c) 2026, Friedt Professional Engineering Services, Inc.
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include <zephyr/sys/fdtable.h>
++#include <zephyr/sys/math_extras.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/sys/internal/fdtable_priv.h>
++#include <zephyr/internal/syscall_handler.h>
++
++static int zvfs_iov_total(const struct zvfs_iovec *iov, int iovcnt, size_t *total)
++{
++	size_t sum = 0;
++
++	if ((iovcnt < 0) || (iovcnt > CONFIG_ZVFS_IOV_MAX)) {
++		errno = EINVAL;
++		return -1;
++	}
++
++	for (int i = 0; i < iovcnt; i++) {
++		if (size_add_overflow(sum, iov[i].iov_len, &sum) || (sum > ((size_t)-1 >> 1))) {
++			errno = EINVAL;
++			return -1;
++		}
++	}
++
++	*total = sum;
++
++	return 0;
++}
++
++/*
++ * A vectored transfer through a backend that has only read/write: the elements
++ * gathered into, or scattered out of, one buffer around one plain transfer, so a
++ * pipe or datagram still sees a single operation. Without the memory for the
++ * buffer the transfer is the first element alone, a short transfer.
++ */
++static ssize_t zvfs_rwv_gather(struct fd_entry *entry, const struct zvfs_iovec *iov, int iovcnt,
++			       size_t total, bool is_write)
++{
++	ssize_t res;
++	size_t off;
++	char *buf;
++
++	if ((iovcnt == 1) || (total == 0)) {
++		return zvfs_rw_entry(entry, iov[0].iov_base, iov[0].iov_len, is_write, NULL);
++	}
++
++	buf = k_malloc(total);
++	if (buf == NULL) {
++		return zvfs_rw_entry(entry, iov[0].iov_base, iov[0].iov_len, is_write, NULL);
++	}
++
++	if (is_write) {
++		off = 0;
++		for (int i = 0; i < iovcnt; i++) {
++			memcpy(buf + off, iov[i].iov_base, iov[i].iov_len);
++			off += iov[i].iov_len;
++		}
++	}
++
++	res = zvfs_rw_entry(entry, buf, total, is_write, NULL);
++
++	if (!is_write) {
++		off = 0;
++		for (int i = 0; (i < iovcnt) && ((ssize_t)off < res); i++) {
++			size_t n = MIN(iov[i].iov_len, (size_t)res - off);
++
++			memcpy(iov[i].iov_base, buf + off, n);
++			off += n;
++		}
++	}
++
++	k_free(buf);
++
++	return res;
++}
++
++static ssize_t zvfs_rwv(int fd, const struct zvfs_iovec *iov, int iovcnt, bool is_write)
++{
++	ssize_t res;
++	size_t total;
++	struct fd_entry *entry = zvfs_fd_entry_get(fd);
++
++	if (entry == NULL) {
++		return -1;
++	}
++
++	if (zvfs_iov_total(iov, iovcnt, &total) < 0) {
++		return -1;
++	}
++
++	if (iovcnt == 0) {
++		return 0;
++	}
++
++	(void)k_mutex_lock(&entry->lock, K_FOREVER);
++
++	if (is_write && (entry->vtable->writev_offs != NULL)) {
++		res = entry->vtable->writev_offs(entry->obj, iov, iovcnt, entry->offset);
++	} else if (!is_write && (entry->vtable->readv_offs != NULL)) {
++		res = entry->vtable->readv_offs(entry->obj, iov, iovcnt, entry->offset);
++	} else {
++		res = zvfs_rwv_gather(entry, iov, iovcnt, total, is_write);
++		goto unlock; /* the gathered transfer moved the offset itself */
++	}
++
++	if (res > 0) {
++		zvfs_fd_offset_set(entry, entry->offset + (size_t)res);
++	}
++
++unlock:
++	k_mutex_unlock(&entry->lock);
++
++	return res;
++}
++
++ssize_t z_impl_zvfs_readv(int fd, const struct zvfs_iovec *iov, int iovcnt)
++{
++	return zvfs_rwv(fd, iov, iovcnt, false);
++}
++
++ssize_t z_impl_zvfs_writev(int fd, const struct zvfs_iovec *iov, int iovcnt)
++{
++	return zvfs_rwv(fd, iov, iovcnt, true);
++}
++
++#ifdef CONFIG_USERSPACE
++/*
++ * The element array is copied in before anything reads it, and every element's
++ * buffer is checked for the direction of the transfer; an empty element may
++ * point anywhere.
++ */
++static ssize_t zvfs_rwv_vrfy(int fd, const struct zvfs_iovec *iov, int iovcnt, bool is_write)
++{
++	struct zvfs_iovec kiov[CONFIG_ZVFS_IOV_MAX];
++
++	if (zvfs_fd_syscall_verify(fd) == NULL) {
++		return -1;
++	}
++
++	if ((iovcnt < 0) || (iovcnt > CONFIG_ZVFS_IOV_MAX)) {
++		errno = EINVAL;
++		return -1;
++	}
++
++	K_OOPS(k_usermode_from_copy(kiov, (void *)iov, (size_t)iovcnt * sizeof(*kiov)));
++
++	for (int i = 0; i < iovcnt; i++) {
++		if (kiov[i].iov_len == 0) {
++			continue;
++		}
++		if (is_write) {
++			K_OOPS(K_SYSCALL_MEMORY_READ(kiov[i].iov_base, kiov[i].iov_len));
++		} else {
++			K_OOPS(K_SYSCALL_MEMORY_WRITE(kiov[i].iov_base, kiov[i].iov_len));
++		}
++	}
++
++	return zvfs_rwv(fd, kiov, iovcnt, is_write);
++}
++
++static ssize_t z_vrfy_zvfs_readv(int fd, const struct zvfs_iovec *iov, int iovcnt)
++{
++	return zvfs_rwv_vrfy(fd, iov, iovcnt, false);
++}
++
++static ssize_t z_vrfy_zvfs_writev(int fd, const struct zvfs_iovec *iov, int iovcnt)
++{
++	return zvfs_rwv_vrfy(fd, iov, iovcnt, true);
++}
++
++#include <zephyr/syscalls/zvfs_readv_mrsh.c>
++#include <zephyr/syscalls/zvfs_writev_mrsh.c>
++#endif /* CONFIG_USERSPACE */
+diff --git a/tests/lib/fdtable/prj.conf b/tests/lib/fdtable/prj.conf
+index dbc73b5898e..d4a52671cc1 100644
+--- a/tests/lib/fdtable/prj.conf
++++ b/tests/lib/fdtable/prj.conf
+@@ -2,3 +2,6 @@ CONFIG_ZTEST=y
+ CONFIG_POSIX_AEP_CHOICE_PSE52=y
+ CONFIG_ZVFS=y
+ CONFIG_ZVFS_FDTABLE=y
++CONFIG_ZVFS_READV_WRITEV=y
++# the gathered buffer of a vectored transfer through a plain backend
++CONFIG_HEAP_MEM_POOL_SIZE=4096
+diff --git a/tests/lib/fdtable/src/main.c b/tests/lib/fdtable/src/main.c
+index 1e073053786..f5ac3445c47 100644
+--- a/tests/lib/fdtable/src/main.c
++++ b/tests/lib/fdtable/src/main.c
+@@ -7,7 +7,9 @@
+ #include <zephyr/ztest.h>
+ #include <zephyr/kernel.h>
+ #include <zephyr/sys/fdtable.h>
++#include <zephyr/sys/zvfs.h>
+ #include <errno.h>
++#include <string.h>
+ 
+ /* The thread will test that the refcounting of fd object will
+  * work as expected.
+@@ -178,4 +180,178 @@ ZTEST(fdtable, test_z_fd_multiple_access)
+ 	zassert_equal(errno, EBADF, "fd was found");
+ }
+ 
++/* a backend over a memory buffer, counting its calls and recording the offsets it saw */
++static char mem_store[64];
++static int mem_calls;
++static size_t mem_last_offset;
++static int vec_calls;
++static int vec_last_iovcnt;
++
++static ssize_t mem_read_offs(void *obj, void *buf, size_t sz, size_t offset)
++{
++	size_t n = MIN(sz, sizeof(mem_store) - offset);
++
++	mem_calls++;
++	mem_last_offset = offset;
++	memcpy(buf, mem_store + offset, n);
++
++	return n;
++}
++
++static ssize_t mem_write_offs(void *obj, const void *buf, size_t sz, size_t offset)
++{
++	size_t n = MIN(sz, sizeof(mem_store) - offset);
++
++	mem_calls++;
++	mem_last_offset = offset;
++	memcpy(mem_store + offset, buf, n);
++
++	return n;
++}
++
++static ssize_t vec_readv_offs(void *obj, const struct zvfs_iovec *iov, int iovcnt, size_t offset)
++{
++	size_t off = offset;
++
++	vec_calls++;
++	vec_last_iovcnt = iovcnt;
++	for (int i = 0; i < iovcnt; i++) {
++		memcpy(iov[i].iov_base, mem_store + off, iov[i].iov_len);
++		off += iov[i].iov_len;
++	}
++
++	return off - offset;
++}
++
++static ssize_t vec_writev_offs(void *obj, const struct zvfs_iovec *iov, int iovcnt, size_t offset)
++{
++	size_t off = offset;
++
++	vec_calls++;
++	vec_last_iovcnt = iovcnt;
++	for (int i = 0; i < iovcnt; i++) {
++		memcpy(mem_store + off, iov[i].iov_base, iov[i].iov_len);
++		off += iov[i].iov_len;
++	}
++
++	return off - offset;
++}
++
++static const struct fd_op_vtable mem_vtable = {
++	.read_offs = mem_read_offs,
++	.write_offs = mem_write_offs,
++};
++
++static const struct fd_op_vtable vec_vtable = {
++	.read_offs = mem_read_offs,
++	.write_offs = mem_write_offs,
++	.readv_offs = vec_readv_offs,
++	.writev_offs = vec_writev_offs,
++};
++
++static void mem_reset(void)
++{
++	memset(mem_store, 0, sizeof(mem_store));
++	mem_calls = 0;
++	mem_last_offset = 0;
++	vec_calls = 0;
++	vec_last_iovcnt = 0;
++}
++
++ZTEST(fdtable, test_zvfs_writev)
++{
++	char hello[] = "hello";
++	char world[] = " world";
++	char again[] = "!";
++	struct zvfs_iovec iov[] = {
++		{.iov_base = hello, .iov_len = 5},
++		{.iov_base = world, .iov_len = 6},
++	};
++	struct zvfs_iovec one = {.iov_base = again, .iov_len = 1};
++	int fd;
++
++	/* a plain backend sees the elements gathered into one write */
++	mem_reset();
++	fd = zvfs_alloc_fd(mem_store, &mem_vtable);
++	zassert_true(fd >= 0);
++	zassert_equal(zvfs_writev(fd, iov, 2), 11);
++	zassert_equal(mem_calls, 1, "the elements were not gathered into one write");
++	zassert_mem_equal(mem_store, "hello world", 11);
++	/* the offset moved by the whole transfer */
++	zassert_equal(zvfs_writev(fd, &one, 1), 1);
++	zassert_equal(mem_last_offset, 11);
++	zassert_mem_equal(mem_store, "hello world!", 12);
++	/* an empty vector writes nothing; a bad count is EINVAL */
++	zassert_equal(zvfs_writev(fd, iov, 0), 0);
++	zassert_equal(zvfs_writev(fd, iov, -1), -1);
++	zassert_equal(errno, EINVAL);
++	zassert_equal(zvfs_writev(fd, iov, CONFIG_ZVFS_IOV_MAX + 1), -1);
++	zassert_equal(errno, EINVAL);
++	zvfs_free_fd(fd);
++
++	/* a backend with the vectored method receives the elements themselves */
++	mem_reset();
++	fd = zvfs_alloc_fd(mem_store, &vec_vtable);
++	zassert_true(fd >= 0);
++	zassert_equal(zvfs_writev(fd, iov, 2), 11);
++	zassert_equal(vec_calls, 1);
++	zassert_equal(vec_last_iovcnt, 2);
++	zassert_equal(mem_calls, 0, "the plain method was used instead of the vectored one");
++	zassert_mem_equal(mem_store, "hello world", 11);
++	zassert_equal(zvfs_writev(fd, &one, 1), 1);
++	zassert_mem_equal(mem_store, "hello world!", 12);
++	zvfs_free_fd(fd);
++
++	/* a closed descriptor */
++	zassert_equal(zvfs_writev(fd, iov, 2), -1);
++	zassert_equal(errno, EBADF);
++}
++
++ZTEST(fdtable, test_zvfs_readv)
++{
++	char a[5] = {0};
++	char b[7] = {0};
++	struct zvfs_iovec iov[] = {
++		{.iov_base = a, .iov_len = sizeof(a)},
++		{.iov_base = b, .iov_len = 6},
++	};
++	int fd;
++
++	/* a plain backend sees one read, scattered over the elements */
++	mem_reset();
++	memcpy(mem_store, "hello world!", 12);
++	fd = zvfs_alloc_fd(mem_store, &mem_vtable);
++	zassert_true(fd >= 0);
++	zassert_equal(zvfs_readv(fd, iov, 2), 11);
++	zassert_equal(mem_calls, 1, "the elements were not read in one transfer");
++	zassert_mem_equal(a, "hello", 5);
++	zassert_mem_equal(b, " world", 6);
++	/* the offset moved by the whole transfer */
++	zassert_equal(zvfs_readv(fd, iov, 1), 5);
++	zassert_equal(mem_last_offset, 11);
++	zassert_equal(a[0], '!');
++	zassert_equal(zvfs_readv(fd, iov, 0), 0);
++	zassert_equal(zvfs_readv(fd, iov, -1), -1);
++	zassert_equal(errno, EINVAL);
++	zvfs_free_fd(fd);
++
++	/* a backend with the vectored method receives the elements themselves */
++	mem_reset();
++	memcpy(mem_store, "hello world!", 12);
++	memset(a, 0, sizeof(a));
++	memset(b, 0, sizeof(b));
++	fd = zvfs_alloc_fd(mem_store, &vec_vtable);
++	zassert_true(fd >= 0);
++	zassert_equal(zvfs_readv(fd, iov, 2), 11);
++	zassert_equal(vec_calls, 1);
++	zassert_equal(vec_last_iovcnt, 2);
++	zassert_equal(mem_calls, 0, "the plain method was used instead of the vectored one");
++	zassert_mem_equal(a, "hello", 5);
++	zassert_mem_equal(b, " world", 6);
++	zvfs_free_fd(fd);
++
++	zassert_equal(zvfs_readv(fd, iov, 2), -1);
++	zassert_equal(errno, EBADF);
++}
++
+ ZTEST_SUITE(fdtable, NULL, NULL, NULL, NULL, NULL);
