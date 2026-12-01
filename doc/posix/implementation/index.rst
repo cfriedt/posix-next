@@ -1987,6 +1987,42 @@ Synchronization
    either flushed or already closed; descriptions with nothing to flush are passed over. Data
    held only by a memory mapping is written back by :c:func:`msync`.
 
+.. _posix_xsi_device_io_design:
+
+XSI Device I/O
+==============
+
+The :ref:`XSI_DEVICE_IO <posix_option_group_xsi_device_io>` option group
+(:kconfig:option:`CONFIG_XSI_DEVICE_IO`) is three functions, two of them over ZVFS and one
+over the standard error stream, and every one works from user mode.
+
+Vectored transfers
+   :c:func:`readv` and :c:func:`writev` are ``zvfs_readv()`` and ``zvfs_writev()``
+   (:kconfig:option:`CONFIG_ZVFS_READV_WRITEV`, which the group selects), the element array
+   handed over as it is: the ZVFS element (``struct zvfs_iovec``) has the layout of
+   ``struct iovec``, which the build asserts. The transfer is one operation. A file descriptor
+   backend may implement the vectored methods of its vtable (``readv_offs`` and ``writev_offs``)
+   and then receives the elements themselves; a backend without them is served one plain read
+   or write around a buffer ZVFS gathers the elements into, or scatters over them, so a pipe or
+   a datagram socket still sees a single operation, which is what distinguishes a vectored
+   transfer from a loop over the elements. That buffer comes from the system heap
+   (:kconfig:option:`CONFIG_HEAP_MEM_POOL_SIZE`); when it cannot be allocated the transfer is the
+   first element alone, which is a short transfer, not a wrong one. The element count is bounded
+   by :kconfig:option:`CONFIG_ZVFS_IOV_MAX`, the ``IOV_MAX`` that :c:func:`sysconf` reports
+   (16, the X/Open minimum, by default); a count outside ``0`` to ``IOV_MAX`` is ``EINVAL``.
+   The descriptor's offset moves by the result. In user mode the element array is copied into
+   the kernel before anything reads it and every non-empty element's buffer is checked for the
+   direction of the transfer.
+
+Messages
+   :c:func:`fmtmsg` writes the label, severity and text separated by ``": "`` on one line and
+   ``TO FIX:`` with the action and tag on the next, each component only when it is given and
+   selected by ``MSGVERB``, whose colon-separated component names are honoured and whose
+   unrecognized value selects every component. Zephyr's console is the standard error stream,
+   so ``MM_PRINT`` and ``MM_CONSOLE`` are one display, and a classification with neither
+   displays nothing and is ``MM_OK``. A failed display is ``MM_NOMSG`` when the standard error
+   stream was asked for and ``MM_NOCON`` otherwise.
+
 .. _posix_mapped_files_design:
 
 Memory-Mapped Files
