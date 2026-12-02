@@ -1,0 +1,128 @@
+diff --git a/zephyr/Kconfig b/zephyr/Kconfig
+index c3e55140f..a8fdddc46 100644
+--- a/zephyr/Kconfig
++++ b/zephyr/Kconfig
+@@ -117,4 +117,14 @@ config STRESS_NG_LOG_DEBUG
+ 
+ rsource "Kconfig.stressors"
+ 
++config STRESS_NG_STRESSOR_HDD_IOVEC
++	bool "hdd: vectored transfers"
++	depends on STRESS_NG_STRESSOR_HDD
++	select XSI
++	select XSI_DEVICE_IO
++	help
++	  Transfer the hdd file through readv() and writev(), 16 elements at a
++	  time (the --hdd-opts iovec of the command line driver), instead of
++	  through read() and write().
++
+ endif # STRESS_NG
+diff --git a/zephyr/Kconfig.stressors b/zephyr/Kconfig.stressors
+index da36e9810..2c0e19879 100644
+--- a/zephyr/Kconfig.stressors
++++ b/zephyr/Kconfig.stressors
+@@ -1389,9 +1389,14 @@ config STRESS_NG_NEEDS_POSIX_USER_GROUPS
+ 
+ config STRESS_NG_NEEDS_XSI
+ 	bool
+-	default y if STRESS_NG_STRESSOR_LOCKF || STRESS_NG_STRESSOR_MKNOD
++	default y if STRESS_NG_STRESSOR_FD_ABUSE || STRESS_NG_STRESSOR_LOCKF || STRESS_NG_STRESSOR_MKNOD
+ 	select XSI
+ 
++config STRESS_NG_NEEDS_XSI_DEVICE_IO
++	bool
++	default y if STRESS_NG_STRESSOR_FD_ABUSE
++	select XSI_DEVICE_IO
++
+ config STRESS_NG_NEEDS_XSI_FILE_SYSTEM
+ 	bool
+ 	default y if STRESS_NG_STRESSOR_LOCKF || STRESS_NG_STRESSOR_MKNOD
+diff --git a/zephyr/config/config.h b/zephyr/config/config.h
+index 2fc15ae74..ed14c88a2 100644
+--- a/zephyr/config/config.h
++++ b/zephyr/config/config.h
+@@ -660,6 +660,11 @@
+ #define HAVE_GETLOGIN
+ #endif
+ 
++#if defined(CONFIG_XSI_DEVICE_IO)
++#define HAVE_READV
++#define HAVE_WRITEV
++#endif
++
+ #if defined(CONFIG_XSI_FILE_SYSTEM)
+ #define HAVE_LOCKF
+ #define HAVE_MKNOD
+@@ -784,10 +789,10 @@
+  * HAVE_LSETXATTR HAVE_M256I_U HAVE_MALLOC_TRIM HAVE_MALLOC_USABLE_SIZE HAVE_MALLOPT HAVE_MEMALIGN
+  * HAVE_MM256_ADD_EPI8 HAVE_MM256_DPBUSD_EPI32 HAVE_MM256_DPWSSD_EPI32 HAVE_MM256_LOADU_SI256 HAVE_MM256_STOREU_SI256
+  * HAVE_MM512_ADD_EPI8 HAVE_MM512_DPBUSD_EPI32 HAVE_MM512_DPWSSD_EPI32 HAVE_MM512_LOADU_SI512 HAVE_MM512_STOREU_SI512 HAVE_NICE
+- * HAVE_PIPE2 HAVE_PTHREAD_MUTEXATTR_SETROBUST HAVE_READV HAVE_REMOVEXATTR HAVE_SBRK HAVE_SCHED_GETCPU
++ * HAVE_PIPE2 HAVE_PTHREAD_MUTEXATTR_SETROBUST HAVE_REMOVEXATTR HAVE_SBRK HAVE_SCHED_GETCPU
+  * HAVE_SETGROUPS HAVE_SETPGRP HAVE_SETPWENT HAVE_SETREGID HAVE_SETREUID HAVE_SETTIMEOFDAY
+  * HAVE_SETXATTR HAVE_SYS_TREE_H HAVE_UTIMES HAVE_VALLOC
+- * HAVE_VFORK HAVE_VHANGUP HAVE_WRITEV HAVE_Y0L HAVE_Y1L HAVE_YNL
++ * HAVE_VFORK HAVE_VHANGUP HAVE_Y0L HAVE_Y1L HAVE_YNL
+  */
+ 
+ #endif /* STRESS_NG_ZEPHYR_CONFIG_H */
+diff --git a/zephyr/scripts/requirements.json b/zephyr/scripts/requirements.json
+index f9d6d3368..9033aa1a9 100644
+--- a/zephyr/scripts/requirements.json
++++ b/zephyr/scripts/requirements.json
+@@ -386,7 +386,9 @@
+    "POSIX_FILE_SYSTEM",
+    "POSIX_NETWORKING",
+    "POSIX_SIGNALS",
+-   "POSIX_SIGNAL_JUMP"
++   "POSIX_SIGNAL_JUMP",
++   "XSI",
++   "XSI_DEVICE_IO"
+   ]
+  },
+  "fd-fork": {
+diff --git a/zephyr/zephyr.c b/zephyr/zephyr.c
+index d4a93a09d..3d461f98b 100644
+--- a/zephyr/zephyr.c
++++ b/zephyr/zephyr.c
+@@ -280,6 +280,32 @@ static int live_processes(void)
+ 	return n;
+ }
+ 
++/* the stressor options Kconfig selects, as --<option> would on the command line */
++static void stress_ng_kconfig_opts(const struct stress_ng_stressor *s)
++{
++	static const struct {
++		const char *stressor;
++		const char *name;
++		const char *arg;
++		bool selected;
++	} kopts[] = {
++		{"hdd", "hdd-opts", "iovec", IS_ENABLED(CONFIG_STRESS_NG_STRESSOR_HDD_IOVEC)},
++	};
++
++	for (size_t i = 0; i < ARRAY_SIZE(kopts); i++) {
++		if (!kopts[i].selected || (strcmp(kopts[i].stressor, s->name) != 0) ||
++		    (s->info->opts == NULL)) {
++			continue;
++		}
++		for (const stress_opt_t *opt = s->info->opts; opt->opt_name != NULL; opt++) {
++			if ((strcmp(opt->opt_name, kopts[i].name) == 0) &&
++			    (stress_parse_opt(s->name, kopts[i].arg, opt) != EXIT_SUCCESS)) {
++				pr_err("%s: cannot set --%s %s\n", s->name, kopts[i].name, kopts[i].arg);
++			}
++		}
++	}
++}
++
+ static int stress_ng_run_locked(const struct stress_ng_stressor *s, const struct stress_ng_opts *opts)
+ {
+ 	const int live = live_processes();
+@@ -342,6 +368,7 @@ static int stress_ng_run_locked(const struct stress_ng_stressor *s, const struct
+ 	stress_clear_warn_once();
+ 	pr_fail_reset();
+ 	stress_ng_fds_mark(open_fds);
++	stress_ng_kconfig_opts(s);
+ 	if (info->default_set != NULL) {
+ 		info->default_set();
+ 	}
