@@ -30,4 +30,11 @@ gcovr_load_filter_args() {
     [ -n "$path" ] || continue
     _out+=(--filter "$path")
   done < <(jq -r ".coverage_report.${key}[]? // empty" "$ci_config")
+  # code under a filtered prefix that is not part of the POSIX implementation
+  if [ "$scope" = posix ]; then
+    while IFS= read -r path; do
+      [ -n "$path" ] || continue
+      _out+=(--exclude "${path}/")
+    done < <(jq -r '.coverage_report.gcovr_posix_excludes[]? // empty' "$ci_config")
+  fi
 }
