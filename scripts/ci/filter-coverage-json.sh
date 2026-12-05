@@ -71,13 +71,16 @@ if [ "$prefixes_json" = "[]" ]; then
   echo "filter-coverage-json: no filters for scope ${scope}" >&2
   exit 1
 fi
+excludes_json='[]'
+if [ "$scope" = posix ]; then
+  excludes_json=$(jq -c '.coverage_report.gcovr_posix_excludes // []' "$ci_config")
+fi
 
 mkdir -p "$(dirname "$output")"
 
-jq --argjson prefixes "$prefixes_json" '
-  .files |= map(
-    select(.file as $f | ($prefixes | any(. as $p | $f == $p or ($f | startswith($p + "/")))))
-  )
+jq --argjson prefixes "$prefixes_json" --argjson excludes "$excludes_json" '
+  def under($ps): . as $f | ($ps | any(. as $p | $f == $p or ($f | startswith($p + "/"))));
+  .files |= map(select((.file | under($prefixes)) and ((.file | under($excludes)) | not)))
 ' "$input" > "$output"
 
 if [ "$(jq '.files | length' "$output")" -eq 0 ]; then
