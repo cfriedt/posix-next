@@ -1,0 +1,422 @@
+diff --git a/cmake/modules/extensions.cmake b/cmake/modules/extensions.cmake
+index d7bc7199502..920961a8d47 100644
+--- a/cmake/modules/extensions.cmake
++++ b/cmake/modules/extensions.cmake
+@@ -7187,7 +7187,8 @@ Build control functions
+ The following functions add targets and subcommands to the build system
+ to compile and link an llext.
+ 
+-.. cmake:signature:: add_llext_target(target_name OUTPUT <output_file> SOURCES <source_files>)
++.. cmake:signature:: add_llext_target(target_name OUTPUT <output_file> SOURCES <source_files>
++                     [TYPE <OBJECT|RELOCATABLE|SHARED>] [SONAME <name>] [NEEDED <libs>...])
+ 
+    Add a custom target that compiles a set of source files to a .llext file.
+ 
+@@ -7195,6 +7196,17 @@ to compile and link an llext.
+    one source file is supported when :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_OBJECT` is selected,
+    since there is no linking step in that case.
+ 
++   ``TYPE`` selects the ELF type of this target, overriding the build-wide
++   :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_OBJECT` / :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_RELOCATABLE`
++   / :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_SHAREDLIB` choice. ``TYPE SHARED`` produces a
++   position-independent shared object (``-fPIC``, ``-shared``, ``-z now``, ``-z relro``, ``-z text``,
++   SysV hash table) whose text carries no relocations, as a dynamic linker expects; ``SONAME`` sets
++   its ``DT_SONAME`` (default: the output file name) and each ``NEEDED`` entry adds a ``DT_NEEDED``
++   on another shared-object target of this build, which is linked against and ordered before it.
++   The packaged object is checked by :file:`scripts/build/llext_check_shared.py` for that shape
++   (``ET_DYN``, ``PT_DYNAMIC``, no text relocations, bound at load, no writable and executable
++   segment, ``PT_GNU_RELRO``, a hash table, the requested ``SONAME`` and ``NEEDED`` list).
++
+    The llext code will be compiled with mostly the same C compiler flags used in the Zephyr build,
+    but with some important modifications. The list of flags to remove and flags to append is
+    controlled respectively by the :cmake:variable:`LLEXT_REMOVE_FLAGS` and
+@@ -7221,8 +7233,8 @@ to compile and link an llext.
+    :file:`${PROJECT_BINARY_DIR}/hello_world.llext`.
+ #]=======================================================================]
+ function(add_llext_target target_name)
+-  set(single_args OUTPUT)
+-  set(multi_args SOURCES)
++  set(single_args OUTPUT TYPE SONAME)
++  set(multi_args SOURCES NEEDED)
+   cmake_parse_arguments(PARSE_ARGV 1 LLEXT "${options}" "${single_args}" "${multi_args}")
+ 
+   # Check that the llext subsystem is enabled for this build
+@@ -7233,8 +7245,22 @@ function(add_llext_target target_name)
+   # Source and output files must be provided
+   zephyr_check_arguments_required_all("add_llext_target" LLEXT OUTPUT SOURCES)
+ 
++  # The ELF type: per target when given, otherwise the build-wide choice
++  if(DEFINED LLEXT_TYPE)
++    set(llext_type ${LLEXT_TYPE})
++    if(NOT llext_type MATCHES "^(OBJECT|RELOCATABLE|SHARED)$")
++      message(FATAL_ERROR "add_llext_target: TYPE must be OBJECT, RELOCATABLE or SHARED")
++    endif()
++  elseif(CONFIG_LLEXT_TYPE_ELF_OBJECT)
++    set(llext_type OBJECT)
++  elseif(CONFIG_LLEXT_TYPE_ELF_RELOCATABLE)
++    set(llext_type RELOCATABLE)
++  else()
++    set(llext_type SHAREDLIB)
++  endif()
++
+   list(LENGTH LLEXT_SOURCES source_count)
+-  if(CONFIG_LLEXT_TYPE_ELF_OBJECT AND NOT (source_count EQUAL 1))
++  if(llext_type STREQUAL "OBJECT" AND NOT (source_count EQUAL 1))
+     message(FATAL_ERROR "add_llext_target: only one source file is supported "
+                         "for ELF object file builds")
+   endif()
+@@ -7264,13 +7290,13 @@ function(add_llext_target target_name)
+   # Compile the source file using current Zephyr settings but a different
+   # set of flags to obtain the desired llext object type.
+   set(llext_lib_target ${target_name}_llext_lib)
+-  if(CONFIG_LLEXT_TYPE_ELF_OBJECT)
++  if(llext_type STREQUAL "OBJECT")
+ 
+     # Create an object library to compile the source file
+     add_library(${llext_lib_target} EXCLUDE_FROM_ALL OBJECT ${source_files})
+     set(llext_lib_output $<TARGET_OBJECTS:${llext_lib_target}>)
+ 
+-  elseif(CONFIG_LLEXT_TYPE_ELF_RELOCATABLE)
++  elseif(llext_type STREQUAL "RELOCATABLE")
+ 
+     # CMake does not directly support a "RELOCATABLE" library target.
+     # The "SHARED" target would be similar, but that unavoidably adds
+@@ -7304,7 +7330,7 @@ function(add_llext_target target_name)
+       ${LLEXT_APPEND_FLAGS}
+     )
+ 
+-  elseif(CONFIG_LLEXT_TYPE_ELF_SHAREDLIB)
++  elseif(llext_type STREQUAL "SHAREDLIB")
+ 
+     # Create a shared library
+     add_library(${llext_lib_target} EXCLUDE_FROM_ALL SHARED ${source_files})
+@@ -7318,6 +7344,74 @@ function(add_llext_target target_name)
+       ${LLEXT_APPEND_FLAGS}
+     )
+ 
++  elseif(llext_type STREQUAL "SHARED")
++
++    # A position-independent shared object for a dynamic linker: no text
++    # relocations, everything bound through the GOT, the relocated part of the
++    # data read-only after loading, a SysV hash table for symbol lookup.
++    set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS TRUE)
++    add_library(${llext_lib_target} EXCLUDE_FROM_ALL SHARED ${source_files})
++    get_filename_component(llext_output_name ${llext_pkg_output} NAME)
++    if(NOT DEFINED LLEXT_SONAME)
++      set(LLEXT_SONAME ${llext_output_name})
++    endif()
++    # The link output is an intermediate; the packaging step produces OUTPUT.
++    set_target_properties(${llext_lib_target} PROPERTIES
++      LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/llext
++      OUTPUT_NAME ${llext_lib_target}
++      PREFIX ""
++      SUFFIX ".so"
++    )
++    set(llext_lib_output $<TARGET_FILE:${llext_lib_target}>)
++    target_compile_options(${llext_lib_target} PRIVATE -fPIC)
++
++    # The bare-metal GNU linkers of the SDK are uneven here: the x86_64
++    # driver drops -shared (so it is passed to the linker directly), the
++    # RISC-V linker refuses it, the AArch64 one ignores -z relro. LLVM's lld,
++    # which the SDK ships, links a shared object for every target, so it is
++    # preferred when present and the GNU linker is the fallback.
++    if(NOT DEFINED LLEXT_SHARED_LINKER)
++      if(DEFINED LLVMLLD_LINKER AND EXISTS "${LLVMLLD_LINKER}")
++        set(LLEXT_SHARED_LINKER ${LLVMLLD_LINKER})
++      else()
++        find_program(LLEXT_SHARED_LINKER ld.lld
++          HINTS ${ZEPHYR_SDK_INSTALL_DIR}/llvm/bin ${TOOLCHAIN_HOME}
++        )
++      endif()
++    endif()
++    if(LLEXT_SHARED_LINKER)
++      get_filename_component(llext_shared_linker_dir ${LLEXT_SHARED_LINKER} DIRECTORY)
++      set(llext_shared_linker_flags -fuse-ld=lld -B${llext_shared_linker_dir}/)
++    else()
++      set(llext_shared_linker_flags)
++    endif()
++    target_link_options(${llext_lib_target} PRIVATE
++      ${LLEXT_APPEND_FLAGS}
++      ${llext_shared_linker_flags}
++      -shared -Wl,-shared -nostdlib -nostartfiles
++      -Wl,-soname,${LLEXT_SONAME}
++      -Wl,-z,now -Wl,-z,relro -Wl,-z,text
++      -Wl,--hash-style=sysv -Wl,--build-id=none
++    )
++    set(llext_check_cmd
++      ${PYTHON_EXECUTABLE} ${ZEPHYR_BASE}/scripts/build/llext_check_shared.py
++      --soname ${LLEXT_SONAME}
++    )
++    foreach(needed ${LLEXT_NEEDED})
++      get_target_property(needed_lib ${needed} lib_target)
++      if(NOT needed_lib)
++        message(FATAL_ERROR "add_llext_target: NEEDED ${needed} is not an llext target")
++      endif()
++      target_link_libraries(${llext_lib_target} PRIVATE ${needed_lib})
++      get_target_property(needed_output ${needed} pkg_output)
++      get_filename_component(needed_name ${needed_output} NAME)
++      list(APPEND llext_check_cmd --needed ${needed_name})
++    endforeach()
++    list(APPEND llext_check_cmd ${llext_pkg_output})
++
++  endif()
++  if(NOT DEFINED llext_check_cmd)
++    set(llext_check_cmd ${CMAKE_COMMAND} -E true)
+   endif()
+ 
+   target_compile_definitions(${llext_lib_target} PRIVATE
+@@ -7410,6 +7504,7 @@ function(add_llext_target target_name)
+             $<TARGET_PROPERTY:bintools,elfconvert_flag_outfile>${llext_pkg_output}
+             $<TARGET_PROPERTY:bintools,elfconvert_flag_final>
+     COMMAND ${slid_inject_cmd}
++    COMMAND ${llext_check_cmd}
+     DEPENDS ${llext_pkg_input}
+     COMMAND_EXPAND_LISTS
+   )
+diff --git a/scripts/build/llext_check_shared.py b/scripts/build/llext_check_shared.py
+new file mode 100644
+index 00000000000..631870e10da
+--- /dev/null
++++ b/scripts/build/llext_check_shared.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++"""Check the shape of a shared object built by add_llext_target(TYPE SHARED).
++
++Usage: llext_check_shared.py --soname NAME [--needed LIB ...] FILE
++
++Fails when the file is not ET_DYN, lacks PT_DYNAMIC, carries text relocations,
++is not bound at load time, maps a segment both writable and executable, or has
++a different SONAME or DT_NEEDED list than the build asked for.
++"""
++
++import argparse
++import collections
++import sys
++
++from elftools.elf.elffile import ELFFile
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--soname", required=True)
++    parser.add_argument("--needed", action="append", default=[])
++    parser.add_argument("file")
++    args = parser.parse_args()
++
++    errors = []
++    with open(args.file, "rb") as f:
++        elf = ELFFile(f)
++        if elf["e_type"] != "ET_DYN":
++            errors.append(f"e_type is {elf['e_type']}, not ET_DYN")
++
++        dynamic = None
++        relro = False
++        for seg in elf.iter_segments():
++            if seg["p_type"] == "PT_DYNAMIC":
++                dynamic = seg
++            elif seg["p_type"] == "PT_GNU_RELRO":
++                relro = True
++            elif seg["p_type"] == "PT_LOAD":
++                if seg["p_flags"] & 0x1 and seg["p_flags"] & 0x2:
++                    errors.append("a PT_LOAD segment is both writable and executable")
++            elif seg["p_type"] == "PT_GNU_STACK" and seg["p_flags"] & 0x1:
++                errors.append("PT_GNU_STACK asks for an executable stack")
++        if dynamic is None:
++            errors.append("no PT_DYNAMIC segment")
++        if not relro:
++            errors.append("no PT_GNU_RELRO segment")
++
++        tags = collections.defaultdict(list)
++        if dynamic is not None:
++            for tag in dynamic.iter_tags():
++                tags[tag.entry.d_tag].append(tag)
++
++        if "DT_TEXTREL" in tags:
++            errors.append("DT_TEXTREL: text relocations")
++        flags = tags["DT_FLAGS"][0].entry.d_val if tags["DT_FLAGS"] else 0
++        flags_1 = tags["DT_FLAGS_1"][0].entry.d_val if tags["DT_FLAGS_1"] else 0
++        if flags & 0x4:
++            errors.append("DF_TEXTREL: text relocations")
++        if not (flags & 0x8 or flags_1 & 0x1):
++            errors.append("not bound at load time (no DF_BIND_NOW / DF_1_NOW)")
++        if "DT_HASH" not in tags and "DT_GNU_HASH" not in tags:
++            errors.append("no symbol hash table")
++
++        soname = tags["DT_SONAME"][0].soname if tags["DT_SONAME"] else None
++        if soname != args.soname:
++            errors.append(f"DT_SONAME is {soname!r}, expected {args.soname!r}")
++        needed = [t.needed for t in tags["DT_NEEDED"]]
++        if needed != args.needed:
++            errors.append(f"DT_NEEDED is {needed}, expected {args.needed}")
++
++        kinds = collections.Counter()
++        for sect in elf.iter_sections():
++            if sect["sh_type"] in ("SHT_RELA", "SHT_REL"):
++                for rel in sect.iter_relocations():
++                    kinds[rel["r_info_type"]] += 1
++
++    for e in errors:
++        print(f"{args.file}: {e}", file=sys.stderr)
++    if errors:
++        return 1
++    summary = ", ".join(f"type {k}: {v}" for k, v in sorted(kinds.items()))
++    print(f"{args.file}: ok ({len(needed)} needed; relocations: {summary or 'none'})")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/subsys/llext/dynamic/CMakeLists.txt b/tests/subsys/llext/dynamic/CMakeLists.txt
+new file mode 100644
+index 00000000000..551a9b4f589
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/CMakeLists.txt
+@@ -0,0 +1,25 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++cmake_minimum_required(VERSION 3.28.0)
++find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
++project(llext_dynamic)
++
++target_sources(app PRIVATE src/main.c)
++
++# The corpus: a dependency-free shared object, and one that needs it.
++add_llext_target(libdep
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libdep.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libdep.c
++  TYPE    SHARED
++)
++add_llext_target(libuser
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libuser.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libuser.c
++  TYPE    SHARED
++  NEEDED  libdep
++)
++generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libdep.so
++  ${ZEPHYR_BINARY_DIR}/include/generated/libdep.inc)
++generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libuser.so
++  ${ZEPHYR_BINARY_DIR}/include/generated/libuser.inc)
+diff --git a/tests/subsys/llext/dynamic/prj.conf b/tests/subsys/llext/dynamic/prj.conf
+new file mode 100644
+index 00000000000..25b1c26984f
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/prj.conf
+@@ -0,0 +1,4 @@
++CONFIG_ZTEST=y
++CONFIG_LLEXT=y
++CONFIG_LLEXT_TYPE_ELF_SHAREDLIB=y
++CONFIG_LLEXT_HEAP_SIZE=64
+diff --git a/tests/subsys/llext/dynamic/src/libdep.c b/tests/subsys/llext/dynamic/src/libdep.c
+new file mode 100644
+index 00000000000..0bd2985a8f2
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/src/libdep.c
+@@ -0,0 +1,25 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* A shared object with no dependencies: code, relocated data, bss. */
++
++#include <stdint.h>
++
++int dep_counter;
++static int dep_hidden = 5;
++int *dep_pointer = &dep_hidden;            /* an R_*_RELATIVE in .data */
++const char dep_name[] = "libdep";
++
++int dep_add(int a, int b)
++{
++	dep_counter++;
++	return a + b + *dep_pointer - 5;
++}
++
++const char *dep_who(void)
++{
++	return dep_name;
++}
+diff --git a/tests/subsys/llext/dynamic/src/libuser.c b/tests/subsys/llext/dynamic/src/libuser.c
+new file mode 100644
+index 00000000000..f900a63087c
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/src/libuser.c
+@@ -0,0 +1,15 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* A shared object that needs libdep: a GOT entry and a PLT slot per import. */
++
++extern int dep_add(int a, int b);
++extern int dep_counter;
++
++int user_twice(int a)
++{
++	return dep_add(a, a) + dep_counter * 0;
++}
+diff --git a/tests/subsys/llext/dynamic/src/main.c b/tests/subsys/llext/dynamic/src/main.c
+new file mode 100644
+index 00000000000..f12a3bf0010
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/src/main.c
+@@ -0,0 +1,36 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/ztest.h>
++#include <string.h>
++
++#include <zephyr/llext/elf.h>
++
++static const uint8_t libdep_so[] __aligned(8) = {
++#include "libdep.inc"
++};
++
++static const uint8_t libuser_so[] __aligned(8) = {
++#include "libuser.inc"
++};
++
++/* the corpus is two shared objects of this build's class and machine */
++ZTEST(llext_dynamic, test_llext_corpus)
++{
++	const elf_ehdr_t *dep = (const elf_ehdr_t *)libdep_so;
++	const elf_ehdr_t *user = (const elf_ehdr_t *)libuser_so;
++
++	zassert_mem_equal(dep->e_ident, "\177ELF", 4);
++	zassert_mem_equal(user->e_ident, "\177ELF", 4);
++	zassert_equal(dep->e_type, ET_DYN);
++	zassert_equal(user->e_type, ET_DYN);
++	zassert_equal(dep->e_machine, user->e_machine);
++	zassert_equal(dep->e_ident[4], sizeof(void *) == 8 ? 2 : 1);
++	zassert_true(dep->e_phnum > 0);
++	zassert_true(user->e_phnum > 0);
++}
++
++ZTEST_SUITE(llext_dynamic, NULL, NULL, NULL, NULL, NULL);
+diff --git a/tests/subsys/llext/dynamic/testcase.yaml b/tests/subsys/llext/dynamic/testcase.yaml
+new file mode 100644
+index 00000000000..6a727dd290c
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/testcase.yaml
+@@ -0,0 +1,11 @@
++common:
++  tags: llext
++  harness: ztest
++tests:
++  llext.dynamic:
++    platform_allow:
++      - qemu_x86_64
++      - qemu_cortex_a53
++      - qemu_riscv64
++    integration_platforms:
++      - qemu_riscv64

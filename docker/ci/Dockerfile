@@ -63,7 +63,8 @@ RUN python3 -m venv /opt/venv && pip install --no-cache-dir -U pip wheel west
 
 # Single layer so the throwaway /ws workspace does not bloat the image:
 # west-update a pristine workspace, install its Python requirements, install
-# the SDK it pins, then keep only the workspace tarball + bake metadata.
+# the SDK it pins (LLVM too: its lld links the llext shared objects), then
+# keep only the workspace tarball + bake metadata.
 COPY west.yml scripts/ci/requirements-coverage.txt .github/pip-constraints.txt /tmp/bake/
 RUN set -eux; \
     mkdir -p /ws/modules/lib/posix /ws/.west /repo-cache /opt/posix-next-ci; \
@@ -83,6 +84,7 @@ RUN set -eux; \
     rm -f "${SDK_FILE}"; \
     cd /opt/zephyr-sdk; \
     for toolchain in ${TOOLCHAINS}; do ./setup.sh -t "${toolchain}"; done; \
+    ./setup.sh -l; \
     if [ ! -d sysroots ]; then ./setup.sh -h; fi; \
     ./setup.sh -c; \
     cd /ws; \
