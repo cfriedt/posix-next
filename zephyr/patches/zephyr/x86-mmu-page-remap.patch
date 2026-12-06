@@ -1,0 +1,71 @@
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index c3da7532ef7..3650600140a 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -19,6 +19,7 @@ config CPU_ATOM
+ 	select ARCH_HAS_STACK_PROTECTION if X86_MMU
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select X86_CPU_HAS_MMX
+ 	select X86_CPU_HAS_SSE
+@@ -34,6 +35,7 @@ config CPU_APOLLO_LAKE
+ 	select ARCH_HAS_STACK_PROTECTION if X86_MMU
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select X86_MMU
+ 	select X86_CPU_HAS_MMX
+@@ -53,6 +55,7 @@ config CPU_LAKEMONT_VALUE
+ 	select ARCH_HAS_STACK_PROTECTION if X86_MMU
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select CPU_HAS_DCACHE
+ 	help
+@@ -64,6 +67,7 @@ config CPU_LAKEMONT_PERF
+ 	select ARCH_HAS_STACK_PROTECTION if X86_MMU
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select X86_CPU_HAS_MMX
+ 	select X86_CPU_HAS_SSE
+diff --git a/arch/x86/core/x86_mmu.c b/arch/x86/core/x86_mmu.c
+index b3f9c6fae28..4ca9e77aba3 100644
+--- a/arch/x86/core/x86_mmu.c
++++ b/arch/x86/core/x86_mmu.c
+@@ -1912,6 +1912,30 @@ int arch_mem_domain_page_attr_set(struct k_mem_domain *domain, void *virt, size_
+ }
+ #endif /* CONFIG_MEM_WRITE_FAULT_HOOK */
+ 
++#ifdef CONFIG_MEM_PAGE_REMAP
++int arch_mem_domain_page_remap(struct k_mem_domain *domain, void *virt, uintptr_t phys,
++			       k_mem_partition_attr_t attr)
++{
++	pentry_t entry = (pentry_t)phys | attr | MMU_P;
++	int ret;
++
++	CHECKIF((((uintptr_t)virt | phys) % CONFIG_MMU_PAGE_SIZE) != 0U) {
++		return -EINVAL;
++	}
++
++	/* the whole entry, address included; flushed locally and on the other CPUs */
++	K_SPINLOCK(&x86_mmu_lock) {
++		ret = page_map_set(domain->arch.ptables, virt, entry, NULL, MASK_ALL,
++				   OPTION_USER | OPTION_FLUSH);
++	}
++#ifdef CONFIG_SMP
++	tlb_shootdown();
++#endif
++
++	return ret;
++}
++#endif /* CONFIG_MEM_PAGE_REMAP */
++
+ /* Invoked from memory domain API calls, as well as during thread creation */
+ int arch_mem_domain_thread_add(struct k_thread *thread)
+ {
