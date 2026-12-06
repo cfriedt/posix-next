@@ -1,0 +1,514 @@
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+index b30d004438e..2408e4f1e90 100644
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -907,6 +907,7 @@ config RISCV_MMU
+ 	select ARCH_HAS_STACK_PROTECTION
+ 	select ARCH_HAS_PROCESS_VM if USERSPACE
+ 	select ARCH_HAS_FORK_RESUME if USERSPACE
++	select ARCH_HAS_MEM_PAGE_REMAP if USERSPACE
+ 	select ARCH_MEM_DOMAIN_DATA if USERSPACE
+ 	select ARCH_MEM_DOMAIN_SYNCHRONOUS_API if USERSPACE
+ 	select ARCH_HAS_RESERVED_PAGE_FRAMES
+@@ -919,6 +920,19 @@ config RISCV_MMU
+ 	  Only enable this if your RISC-V processor supports Supervisor
+ 	  mode and has an MMU (supports Sv39, Sv48, or Sv57).
+ 
++config RISCV_MMU_KERNEL_VIEW
++	bool
++	default y if PROCESS_VM || MEM_PAGE_REMAP
++	depends on RISCV_MMU && USERSPACE
++	select MEM_DOMAIN_HAS_THREAD_LIST if MEM_PAGE_REMAP
++	help
++	  Threads of a memory domain whose pages diverge from the kernel's
++	  tables (a forked address space, a remapped page) trap into a kernel
++	  view of that domain: its own tables with the kernel text kept
++	  supervisor-only, so their system calls read and write the domain's
++	  frames. The view is built with the first divergence; a remap into a
++	  live domain switches its member threads to it.
++
+ if RISCV_MMU
+ 
+ choice RISCV_MMU_MODE
+diff --git a/arch/riscv/core/isr.S b/arch/riscv/core/isr.S
+index ef277706e73..4738c18f43f 100644
+--- a/arch/riscv/core/isr.S
++++ b/arch/riscv/core/isr.S
+@@ -217,14 +217,14 @@ SECTION_FUNC(exception.entry, _isr_wrapper)
+ 
+ #ifdef CONFIG_RISCV_MMU
+ 	/* Switch to kernel address space before touching any kernel data. */
+-#ifdef CONFIG_PROCESS_VM
+-	/* the kernel's view of the current process (z_mem_domain_clone_remap) */
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
++	/* the kernel's view of the current thread's address space */
+ 	lr t1, ___cpu_t_current_OFFSET(s0)
+ 	lr t1, _thread_offset_to_ksatp(t1)
+ #else
+ 	la t1, z_riscv_kernel_satp_val
+ 	lr t1, 0(t1)
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 	csrw satp, t1
+ 	RISCV_MMU_SWITCH_FENCE
+ #endif /* CONFIG_RISCV_MMU */
+diff --git a/arch/riscv/core/mmu.c b/arch/riscv/core/mmu.c
+index a6de4a2f790..2d30c8fd181 100644
+--- a/arch/riscv/core/mmu.c
++++ b/arch/riscv/core/mmu.c
+@@ -529,6 +529,45 @@ static bool kernel_page_phys(uintptr_t va, uintptr_t *phys)
+ 	return false;
+ }
+ 
++/* the leaf-level entry @a root holds for @a va, when the walk reaches the leaf table */
++static pte_t *table_leaf(uint64_t *root, uintptr_t va)
++{
++	uint64_t *table = root;
++
++	for (int level = 0; level < PGTABLE_LEVELS - 1; level++) {
++		pte_t pte = table[VPN(va, level)];
++
++		if (!pte_is_valid(pte) || !pte_is_table(pte)) {
++			return NULL;
++		}
++		table = (uint64_t *)pte_to_phys(pte);
++	}
++
++	return &table[VPN(va, PGTABLE_LEVELS - 1)];
++}
++
++#ifdef CONFIG_MEM_WRITE_FAULT_HOOK
++/*
++ * The frame @a root maps @a va to: the domain's own leaf when it has one (a
++ * remapped page keeps its frame), else the kernel's, else the identity
++ * mapping.
++ */
++static uintptr_t table_page_phys(uint64_t *root, uintptr_t va)
++{
++	pte_t *leaf = table_leaf(root, va);
++	uintptr_t phys;
++
++	if ((leaf != NULL) && pte_is_valid(*leaf) && pte_is_leaf(*leaf)) {
++		return pte_to_phys(*leaf);
++	}
++	if (kernel_page_phys(va, &phys)) {
++		return phys;
++	}
++
++	return va;
++}
++#endif /* CONFIG_MEM_WRITE_FAULT_HOOK */
++
+ /*
+  * Map [va, va+size) into @a root for user access at the frames the kernel
+  * maps there, page by page: memory-mapped ranges such as a k_mem_map()
+@@ -1231,11 +1270,11 @@ static void sync_domains(uintptr_t va, size_t size)
+ 			CONTAINER_OF(node, struct arch_mem_domain, node);
+ 
+ 		sync_table_range(kernel_root_table, arch_domain->ptables, 0, va, va + size);
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 		if (arch_domain->kptables != NULL) {
+ 			sync_table_range(kernel_root_table, arch_domain->kptables, 0, va, va + size);
+ 		}
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 	}
+ }
+ 
+@@ -1304,11 +1343,11 @@ static void sync_domain_leaves(uintptr_t va, size_t size)
+ 			CONTAINER_OF(node, struct arch_mem_domain, node);
+ 
+ 		sync_root_leaves(arch_domain->ptables, arch_domain->asid, va, size);
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 		if (arch_domain->kptables != NULL) {
+ 			sync_root_leaves(arch_domain->kptables, arch_domain->kasid, va, size);
+ 		}
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 	}
+ }
+ 
+@@ -1361,9 +1400,9 @@ int arch_mem_domain_init(struct k_mem_domain *domain)
+ 	}
+ 
+ 	domain->arch.asid = alloc_asid();
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 	domain->arch.kptables = NULL;
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 
+ 	sys_slist_append(&domain_list, &domain->arch.node);
+ 
+@@ -1444,7 +1483,7 @@ static int ensure_private_tables(uint64_t *domain_root, uintptr_t va, size_t siz
+ 	return 0;
+ }
+ 
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ /* A private copy of a page table, PTE count included. Must hold xlat_lock. */
+ static uint64_t *copy_table(const uint64_t *src)
+ {
+@@ -1574,6 +1613,21 @@ done:
+ 	return 0;
+ }
+ 
++/* the SATP a thread of @a domain traps into: the kernel view when there is one */
++static uintptr_t kernel_view_satp(const struct k_mem_domain *domain)
++{
++	if (domain->arch.kptables == NULL) {
++		return z_riscv_kernel_satp();
++	}
++
++	return ((uintptr_t)SATP_MODE << SATP_MODE_SHIFT) |
++	       ((uintptr_t)domain->arch.kasid << SATP_ASID_SHIFT) |
++	       ((uintptr_t)domain->arch.kptables >> PAGE_SIZE_SHIFT);
++}
++
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
++
++#ifdef CONFIG_PROCESS_VM
+ /*
+  * Repoint the mappings of [virt, virt+size) in @a domain at fresh physical
+  * memory starting at @a phys, as writable user memory, in the user and the
+@@ -1723,14 +1777,14 @@ int arch_mem_domain_partition_remove(struct k_mem_domain *domain, uint32_t parti
+ 	restore_kernel_ptes(domain->arch.ptables, part->start, part->size);
+ 
+ 	SFENCE_VMA_ASID(domain->arch.asid);
+-#ifdef CONFIG_PROCESS_VM
+-	/* the clone remap put the copies in the kernel view as user pages */
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
++	/* the diverged pages are in the kernel view as user pages */
+ 	if (domain->arch.kptables != NULL) {
+ 		unmap_private_pages(domain->arch.kptables, part->start, part->size);
+ 		restore_kernel_ptes(domain->arch.kptables, part->start, part->size);
+ 		SFENCE_VMA_ASID(domain->arch.kasid);
+ 	}
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 
+ 	k_spin_unlock(&xlat_lock, key);
+ 
+@@ -1738,20 +1792,37 @@ int arch_mem_domain_partition_remove(struct k_mem_domain *domain, uint32_t parti
+ }
+ 
+ #ifdef CONFIG_MEM_WRITE_FAULT_HOOK
++/* give the pages of [va, va+size) in @a root new flags, each on the frame it has */
++static int reattr_range(uint64_t *root, uintptr_t va, size_t size, pte_t pte_flags)
++{
++	const uintptr_t end = va + size;
++	int ret;
++
++	ret = ensure_private_tables(root, va, size);
++	for (; (ret == 0) && (va < end); va += PAGE_SIZE) {
++		ret = map_pages_into(root, va, table_page_phys(root, va), PAGE_SIZE, pte_flags);
++	}
++
++	return ret;
++}
++
+ int arch_mem_domain_page_attr_set(struct k_mem_domain *domain, void *virt, size_t size,
+ 				  k_mem_partition_attr_t attr)
+ {
++	pte_t pte_flags = partition_attr_to_pte(attr);
+ 	k_spinlock_key_t key;
+ 	int ret;
+ 
+ 	key = k_spin_lock(&xlat_lock);
+ 
+-	ret = ensure_private_tables(domain->arch.ptables, (uintptr_t)virt, size);
+-	if (ret == 0) {
+-		ret = map_user_range(domain->arch.ptables, (uintptr_t)virt, size,
+-				     partition_attr_to_pte(attr));
+-		SFENCE_VMA_ASID(domain->arch.asid);
++	ret = reattr_range(domain->arch.ptables, (uintptr_t)virt, size, pte_flags);
++	SFENCE_VMA_ASID(domain->arch.asid);
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
++	if ((ret == 0) && (domain->arch.kptables != NULL)) {
++		ret = reattr_range(domain->arch.kptables, (uintptr_t)virt, size, pte_flags);
++		SFENCE_VMA_ASID(domain->arch.kasid);
+ 	}
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 
+ 	k_spin_unlock(&xlat_lock, key);
+ 
+@@ -1759,6 +1830,64 @@ int arch_mem_domain_page_attr_set(struct k_mem_domain *domain, void *virt, size_
+ }
+ #endif /* CONFIG_MEM_WRITE_FAULT_HOOK */
+ 
++#ifdef CONFIG_MEM_PAGE_REMAP
++/* the domain's threads trap into its kernel view from now on */
++static void kernel_view_apply(struct k_mem_domain *domain)
++{
++	uintptr_t ksatp = kernel_view_satp(domain);
++	struct k_thread *thread;
++
++	SYS_DLIST_FOR_EACH_CONTAINER(&domain->thread_mem_domain_list, thread,
++				     mem_domain_info.thread_mem_domain_node) {
++		thread->arch.ksatp = ksatp;
++	}
++}
++
++int arch_mem_domain_page_remap(struct k_mem_domain *domain, void *virt, uintptr_t phys,
++			       k_mem_partition_attr_t attr)
++{
++	uintptr_t va = (uintptr_t)virt;
++	pte_t pte_flags = partition_attr_to_pte(attr);
++	k_spinlock_key_t dkey;
++	k_spinlock_key_t key;
++	int ret = 0;
++
++	if (((va | phys) % PAGE_SIZE) != 0U) {
++		return -EINVAL;
++	}
++
++	/* the thread list is the kernel's: its lock first, then the tables' */
++	dkey = k_spin_lock(&z_mem_domain_lock);
++	key = k_spin_lock(&xlat_lock);
++
++	/* system calls of the domain's threads must see the frame too: a kernel view */
++	if (domain->arch.kptables == NULL) {
++		ret = kernel_view_init(domain);
++		if (ret == 0) {
++			kernel_view_apply(domain);
++		}
++	}
++	if (ret == 0) {
++		ret = ensure_private_tables(domain->arch.ptables, va, PAGE_SIZE);
++	}
++	if (ret == 0) {
++		ret = ensure_private_tables(domain->arch.kptables, va, PAGE_SIZE);
++	}
++	if (ret == 0) {
++		ret = map_pages_into(domain->arch.ptables, va, phys, PAGE_SIZE, pte_flags);
++	}
++	if (ret == 0) {
++		ret = map_pages_into(domain->arch.kptables, va, phys, PAGE_SIZE, pte_flags);
++	}
++	/* map_pages_into() fenced the page on this hart; others: see arch_mem_map() */
++
++	k_spin_unlock(&xlat_lock, key);
++	k_spin_unlock(&z_mem_domain_lock, dkey);
++
++	return ret;
++}
++#endif /* CONFIG_MEM_PAGE_REMAP */
++
+ int arch_mem_domain_thread_add(struct k_thread *thread)
+ {
+ 	struct k_mem_domain *domain = thread->mem_domain_info.mem_domain;
+@@ -1766,15 +1895,10 @@ int arch_mem_domain_thread_add(struct k_thread *thread)
+ 	thread->arch.satp = ((uintptr_t)SATP_MODE << SATP_MODE_SHIFT) |
+ 			    ((uintptr_t)domain->arch.asid << SATP_ASID_SHIFT) |
+ 			    ((uintptr_t)domain->arch.ptables >> PAGE_SIZE_SHIFT);
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 	/* system calls run on the kernel's view of a diverged address space */
+-	thread->arch.ksatp = z_riscv_kernel_satp();
+-	if (domain->arch.kptables != NULL) {
+-		thread->arch.ksatp = ((uintptr_t)SATP_MODE << SATP_MODE_SHIFT) |
+-				     ((uintptr_t)domain->arch.kasid << SATP_ASID_SHIFT) |
+-				     ((uintptr_t)domain->arch.kptables >> PAGE_SIZE_SHIFT);
+-	}
+-#endif /* CONFIG_PROCESS_VM */
++	thread->arch.ksatp = kernel_view_satp(domain);
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 
+ 	/*
+ 	 * Ensure the thread's user stack is mapped with PTE_USER in the
+@@ -1815,9 +1939,9 @@ int arch_mem_domain_thread_remove(struct k_thread *thread)
+ 
+ 	/* Revert to kernel page tables */
+ 	thread->arch.satp = z_riscv_kernel_satp();
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 	thread->arch.ksatp = thread->arch.satp;
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 
+ 	return 0;
+ }
+@@ -1866,12 +1990,12 @@ int arch_mem_domain_destroy(struct k_mem_domain *domain)
+ 
+ 	sys_slist_find_and_remove(&domain_list, &domain->arch.node);
+ 
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 	if (domain->arch.kptables != NULL) {
+ 		release_root(domain->arch.kptables);
+ 		domain->arch.kptables = NULL;
+ 	}
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 	release_root(ptables);
+ 	domain->arch.ptables = NULL;
+ 
+@@ -1976,7 +2100,10 @@ void z_riscv_mmu_switch_stack_perms(struct k_thread *old_thread,
+ int arch_buffer_validate(const void *addr, size_t size, int write)
+ {
+ 	uintptr_t start = (uintptr_t)addr;
+-	int ret = -1;
++	struct k_mem_domain *domain = _current->mem_domain_info.mem_domain;
++	uintptr_t end;
++	k_spinlock_key_t key;
++	int ret = 0;
+ 
+ 	if (IS_WITHIN(start, size,
+ 		      _current->stack_info.start, _current->stack_info.size)) {
+@@ -1991,32 +2118,32 @@ int arch_buffer_validate(const void *addr, size_t size, int write)
+ 			return 0;
+ 		}
+ 	}
++	if (size == 0U) {
++		/* a zero-length buffer names no memory */
++		return 0;
++	}
++	if ((start + size < start) || (domain == NULL)) {
++		return -1;
++	}
+ 
+-	struct k_mem_domain *domain = _current->mem_domain_info.mem_domain;
+-	int p_idx, remaining_partitions;
+-	k_spinlock_key_t key = k_spin_lock(&z_mem_domain_lock);
+-
+-	remaining_partitions = domain->num_partitions;
+-	for (p_idx = 0; remaining_partitions > 0; p_idx++) {
+-		struct k_mem_partition *part = &domain->partitions[p_idx];
+-
+-		if (part->size == 0) {
+-			continue;
+-		}
+-
+-		remaining_partitions--;
+-
+-		if (!IS_WITHIN(start, size, part->start, part->size)) {
+-			continue;
+-		}
++	/*
++	 * The domain's own page tables are the truth: a page of a partition may
++	 * have been pointed elsewhere, or made read-only until it is copied.
++	 */
++	end = ROUND_UP(start + size, PAGE_SIZE);
++	key = k_spin_lock(&xlat_lock);
++	for (uintptr_t va = ROUND_DOWN(start, PAGE_SIZE); va < end; va += PAGE_SIZE) {
++		pte_t *leaf = table_leaf(domain->arch.ptables, va);
++		pte_t pte = (leaf != NULL) ? *leaf : 0;
+ 
+-		if ((part->attr.pmp_attr & (write ? PMP_W : PMP_R)) != 0) {
+-			ret = 0;
++		if (!pte_is_valid(pte) || !pte_is_leaf(pte) || ((pte & PTE_USER) == 0) ||
++		    ((pte & (write ? PTE_WRITE : PTE_READ)) == 0)) {
++			ret = -1;
++			break;
+ 		}
+-		break;
+ 	}
++	k_spin_unlock(&xlat_lock, key);
+ 
+-	k_spin_unlock(&z_mem_domain_lock, key);
+ 	return ret;
+ }
+ 
+diff --git a/arch/riscv/core/offsets/offsets.c b/arch/riscv/core/offsets/offsets.c
+index d2339e08b04..962e35ed22a 100644
+--- a/arch/riscv/core/offsets/offsets.c
++++ b/arch/riscv/core/offsets/offsets.c
+@@ -117,8 +117,10 @@ GEN_OFFSET_SYM(_thread_arch_t, syscall_abi);
+ 
+ #ifdef CONFIG_RISCV_MMU
+ GEN_OFFSET_SYM(_thread_arch_t, satp);
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ GEN_OFFSET_SYM(_thread_arch_t, ksatp);
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
++#ifdef CONFIG_PROCESS_VM
+ GEN_ABSOLUTE_SYM(__thread_fork_s_OFFSET, offsetof(struct k_thread, arch.fork_s));
+ #endif /* CONFIG_PROCESS_VM */
+ #endif
+diff --git a/arch/riscv/core/switch.S b/arch/riscv/core/switch.S
+index 2473f40ded7..456f2f183e2 100644
+--- a/arch/riscv/core/switch.S
++++ b/arch/riscv/core/switch.S
+@@ -73,7 +73,7 @@ SECTION_FUNC(TEXT, z_riscv_switch)
+ 	/* Get the new thread's stack pointer */
+ 	lr sp, _thread_offset_to_sp(a0)
+ 
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 	/* run on the incoming thread's kernel view of its address space */
+ 	lr t0, _thread_offset_to_ksatp(a0)
+ 	csrr t1, satp
+@@ -81,7 +81,7 @@ SECTION_FUNC(TEXT, z_riscv_switch)
+ 	csrw satp, t0
+ 	RISCV_MMU_SWITCH_FENCE
+ 1:
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ 
+ #ifdef CONFIG_CUSTOM_STACK_GUARD
+ #ifdef CONFIG_USERSPACE
+diff --git a/arch/riscv/core/thread.c b/arch/riscv/core/thread.c
+index e1b4706f578..07aaa0d5f99 100644
+--- a/arch/riscv/core/thread.c
++++ b/arch/riscv/core/thread.c
+@@ -140,9 +140,9 @@ void arch_new_thread(struct k_thread *thread, k_thread_stack_t *stack,
+ 
+ #ifdef CONFIG_RISCV_MMU
+ 	thread->arch.satp = z_riscv_kernel_satp();
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 	thread->arch.ksatp = thread->arch.satp;
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ #endif
+ 
+ #ifdef CONFIG_RISCV_MMU_STACK_GUARD
+diff --git a/arch/riscv/include/offsets_short_arch.h b/arch/riscv/include/offsets_short_arch.h
+index 5b0998abfef..f5b2b19afe5 100644
+--- a/arch/riscv/include/offsets_short_arch.h
++++ b/arch/riscv/include/offsets_short_arch.h
+@@ -75,7 +75,7 @@
+ #ifdef CONFIG_RISCV_MMU
+ #define _thread_offset_to_satp \
+ 	(___thread_t_arch_OFFSET + ___thread_arch_t_satp_OFFSET)
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ #define _thread_offset_to_ksatp \
+ 	(___thread_t_arch_OFFSET + ___thread_arch_t_ksatp_OFFSET)
+ #endif
+diff --git a/include/zephyr/arch/riscv/arch.h b/include/zephyr/arch/riscv/arch.h
+index 51096798160..b5ffc9253c6 100644
+--- a/include/zephyr/arch/riscv/arch.h
++++ b/include/zephyr/arch/riscv/arch.h
+@@ -316,10 +316,10 @@ struct arch_mem_domain {
+ 	uint64_t *ptables; /* root page table for this domain */
+ 	uint16_t asid; /* ASID assigned to this domain */
+ 	sys_snode_t node; /* domain list linkage for kernel mapping sync */
+-#ifdef CONFIG_PROCESS_VM
+-	uint64_t *kptables; /* the kernel's view of the domain (z_mem_domain_clone_remap) */
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
++	uint64_t *kptables; /* the kernel's view of the domain, once its pages diverge */
+ 	uint16_t kasid;
+-#endif /* CONFIG_PROCESS_VM */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
+ #else
+ 	unsigned int pmp_update_nr;
+ #endif
+diff --git a/include/zephyr/arch/riscv/thread.h b/include/zephyr/arch/riscv/thread.h
+index d18c391097f..3ede9d89e46 100644
+--- a/include/zephyr/arch/riscv/thread.h
++++ b/include/zephyr/arch/riscv/thread.h
+@@ -94,8 +94,10 @@ struct _thread_arch {
+ #endif
+ #ifdef CONFIG_RISCV_MMU
+ 	uintptr_t satp; /* SATP value for this thread's address space */
+-#ifdef CONFIG_PROCESS_VM
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+ 	uintptr_t ksatp; /* SATP of the kernel's view of that address space */
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
++#ifdef CONFIG_PROCESS_VM
+ 	/* caller's s1..s11 banked at syscall entry (fork frame seed) */
+ 	unsigned long fork_s[11];
+ #endif /* CONFIG_PROCESS_VM */

@@ -3895,3 +3895,32 @@ patches:
       tenth fork 2.14M cycles; the sigrt stressor's bogo ops +40%.
       The banking happens before the entry enables IRQs, while s0 still names
       this CPU (#152).
+  - path: zephyr/riscv-mmu-page-remap.patch
+    sha256sum: 4310055b79607c9696b2bb73ea5faced6104aa189729c84f28b64b2d4e340ea0
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-06
+    upstreamable: true
+    comments: |
+      riscv: arch_mem_domain_page_remap() for CONFIG_MEM_PAGE_REMAP. Threads of
+      a RISC-V domain trap into a kernel view of their address space only once
+      it diverges from the kernel's tables; that view existed for forked
+      address spaces (CONFIG_PROCESS_VM) and now stands on its own as
+      RISCV_MMU_KERNEL_VIEW (default y with PROCESS_VM or MEM_PAGE_REMAP), with
+      the ksatp field, the trap-entry and switch SATP loads, the sync and
+      teardown paths and kernel_view_init() moved under it; the fork frame seed
+      stays under PROCESS_VM. A remap into a domain without a view builds one
+      and switches the domain's member threads to it (the domain thread list,
+      selected along), then installs the frame in the user view and the kernel
+      view alike, with private intermediate tables. The leaf is fenced on the
+      calling hart; other harts remain the TODO of arch_mem_map().
+      arch_mem_domain_page_attr_set() keeps the frame each page has (a remapped
+      page's own, else the kernel's, else the identity mapping) and applies the
+      change to the kernel view as well, through the shared reattr_range().
+      arch_buffer_validate() accepts a zero-length buffer at any address, as
+      x86 and arm64 do: a sendto() of nothing from user mode oopsed in the
+      verifier.
+      arch_buffer_validate() now walks the domain's own page tables
+      instead of trusting the partition attributes: a page a remap made
+      read-only until copied, or pointed elsewhere, is judged as it is.
