@@ -1,0 +1,54 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 4be11302fcb..62a7213c4e6 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -162,6 +162,7 @@ config X86
+ 	  x86 architecture
+ 
+ config RISCV
++	select ARCH_HAS_EXEC_JUMP
+ 	select ARCH_HAS_LLEXT_DYNAMIC_RELOC
+ 	bool
+ 	select ARCH_HAS_SIGNAL_FAULT if USERSPACE
+diff --git a/arch/riscv/core/CMakeLists.txt b/arch/riscv/core/CMakeLists.txt
+index a95827cf9d1..5c535e7e0eb 100644
+--- a/arch/riscv/core/CMakeLists.txt
++++ b/arch/riscv/core/CMakeLists.txt
+@@ -14,6 +14,7 @@ zephyr_library_sources(
+   switch.S
+   thread.c
+ )
++zephyr_library_sources_ifdef(CONFIG_ARCH_HAS_EXEC_JUMP exec_jump.c)
+ 
+ if((CONFIG_MP_MAX_NUM_CPUS GREATER 1) OR (CONFIG_SMP))
+   zephyr_library_sources(smp.c)
+diff --git a/arch/riscv/core/exec_jump.c b/arch/riscv/core/exec_jump.c
+new file mode 100644
+index 00000000000..0cd6ca1af4a
+--- /dev/null
++++ b/arch/riscv/core/exec_jump.c
+@@ -0,0 +1,24 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/kernel.h>
++
++#include <kernel_arch_interface.h>
++
++FUNC_NORETURN void arch_exec_jump(uintptr_t sp, uintptr_t entry)
++{
++	register uintptr_t a0 __asm__("a0") = sp;
++	register uintptr_t a1 __asm__("a1") = entry;
++
++	/* a0: no finalizer for the program to register */
++	__asm__ volatile("mv sp, a0\n\t"
++			 "li a0, 0\n\t"
++			 "jr a1\n\t"
++			 :
++			 : "r"(a0), "r"(a1)
++			 : "memory");
++	CODE_UNREACHABLE;
++}
