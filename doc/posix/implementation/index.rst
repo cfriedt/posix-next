@@ -2080,3 +2080,103 @@ Mappings
    partition that covers a mapping is unlocked around it. Locking is a property of pages, not
    of the process: pages shared with another process through a partition are locked and
    unlocked for both.
+
+.. _posix_dynamic_linking_design:
+
+Dynamic Linking
+===============
+
+The :ref:`POSIX_DYNAMIC_LINKING <posix_option_group_dynamic_linking>` Option Group is three
+layers, each usable without the ones above it. :c:func:`dlopen`, :c:func:`dlsym`,
+:c:func:`dlclose` and :c:func:`dlerror` are one-line wrappers over the Zephyr-native
+``<zephyr/llext/dlfcn.h>`` (:kconfig:option:`CONFIG_LLEXT_DLFCN`), the same values for
+``RTLD_*`` and ``LLEXT_RTLD_*`` included, so that an application wanting no POSIX symbols links
+against the native names alone and either set binds to the same object. That layer gives the
+system calls of the kernel linker (:kconfig:option:`CONFIG_LLEXT_DL`) the shape of ``<dlfcn.h>``:
+opaque handles, the error as text per thread, and the running of constructors and destructors,
+which the kernel reports but never calls. The kernel linker maps, binds and reference counts the
+objects, over the page cache and the per-domain page remapping that let every process share an
+object's text pages (:kconfig:option:`CONFIG_ZVFS_PAGE_CACHE`).
+
+.. graphviz::
+   :caption: the POSIX functions over the native layer over the kernel linker
+
+   digraph {
+       node [shape=rect, style="rounded,filled"];
+       rankdir=LR;
+
+       posix  [label="dlopen / dlsym / dlclose / dlerror\n<dlfcn.h>", fillcolor="#d5e8d4"];
+       native [label="llext_dlopen / llext_dlsym / llext_dlclose / llext_dlerror\n<zephyr/llext/dlfcn.h>: handles, errors, constructors", fillcolor="#ffe6cc"];
+       dl     [label="llext_dl_open / llext_dl_sym / llext_dl_sym_next\nllext_dl_info / llext_dl_close\nkernel linker: map, bind, count", fillcolor="#dae8fc"];
+       pc     [label="zvfs page cache\nper-domain page remap", fillcolor="#dae8fc"];
+       ldso   [label="ld.so\nexports both sets of names", fillcolor="#f8cecc"];
+
+       posix -> native -> dl -> pc;
+       ldso -> pc [label="MAP_FIXED"];
+   }
+
+Scope and binding
+   A handle names the object and the objects it needs, breadth first. ``RTLD_DEFAULT`` and
+   ``dlopen(NULL)`` name the process's global scope: the executable and its needed objects, then
+   every object opened with ``RTLD_GLOBAL``, in load order, then the kernel's exported symbols.
+   ``RTLD_NEXT`` names the objects loaded after the one holding the caller's return address, in
+   load order, then the kernel's exports; a caller in no object, the statically linked image for
+   one, is before every object. Relocations bind in the same order at open, so an executable may
+   interpose a library's or the kernel's definition, as on Linux. Only ``STB_GLOBAL`` and
+   ``STB_WEAK`` definitions with default or protected visibility are found.
+
+Constructors and destructors
+   The kernel never calls into an object: :c:func:`dlopen` runs ``DT_INIT`` and
+   ``DT_INIT_ARRAY`` of the objects its open loaded, needed objects first, which the open's
+   return value and the load-order numbers of ``llext_dl_info()`` identify, and runs nothing for
+   an object that was open already. :c:func:`dlclose` works out from the reference counts of the
+   handle's closure which objects its reference was the last on, runs their ``DT_FINI_ARRAY``
+   (in reverse) and ``DT_FINI``, the newest object's first, while everything is still mapped,
+   and then closes.
+
+Errors
+   :c:func:`dlerror` returns the text of the last failure of the calling thread, once; a call
+   that succeeds does not clear it, as the standard requires (glibc clears it). The text is
+   ``<file>: <strerror>`` for an open, ``undefined symbol: <name>`` for a lookup and
+   ``invalid handle`` for a handle the process does not hold, including one closed, in a
+   per-thread buffer of :kconfig:option:`CONFIG_LLEXT_DLFCN_ERROR_MAX` bytes; thread-local
+   storage is therefore required.
+
+``LD_LIBRARY_PATH``
+   The kernel finds a needed object, and a bare name given to :c:func:`dlopen`, among the
+   objects the process has open and then in the directories of
+   :kconfig:option:`CONFIG_LLEXT_DL_LIBRARY_PATH`. With
+   :kconfig:option:`CONFIG_POSIX_DYNAMIC_LINKING_LD_LIBRARY_PATH` the POSIX wrapper tries the
+   directories of the caller's ``LD_LIBRARY_PATH`` first, for a bare name only; this is the one
+   thing the wrapper adds. Off, nothing of it is built.
+
+Interpreted executables
+   An executable that names the :ref:`user-mode dynamic linker <ldso>` as its program
+   interpreter is relocated and bound by that linker in its own address space, through
+   ``MAP_FIXED`` mappings, and the kernel linker holds its instances only as mappings, in no
+   scope. The linker exports the four POSIX names and the four native ones itself, so a program's
+   references bind to it, and the kernel's exports come after the process's objects in every
+   lookup, as they do under the kernel linker.
+
+Memory
+   The page cache keeps every page resident, so it excludes demand paging; the memory locking
+   Option Groups imply :kconfig:option:`CONFIG_DEMAND_PAGING` where the architecture has it, and
+   a PSE54 configuration that links dynamically sets it to ``n``. With
+   :kconfig:option:`CONFIG_ZVFS_PAGE_CACHE_RETAIN` and
+   :kconfig:option:`CONFIG_LLEXT_DL_RETAIN_IMAGES` an object's pages and parsed tables outlive
+   its last instance, so a command run again, or a library opened again, is neither read nor
+   checked again while its file is unchanged.
+
+Without an MMU
+   The kernel linker's other backing, :kconfig:option:`CONFIG_LLEXT_DL_COPIED`, reads an object
+   into one allocation of the llext heap laid out as the file is, protected as two partitions of
+   the process's memory domain, executable up to the first writable segment and writable from
+   there. Nothing is shared between processes but the parsed file, the range marked read-only
+   after relocation stays writable, there is no interpreted executable, and the protection unit's
+   regions bound how many objects a process has open: several on a RISC-V PMP with sixteen
+   slots; a unit that wants power-of-two regions gets the object placed with its first writable
+   segment at the middle of a range twice its larger part. The POSIX layer is the same.
+
+Not provided
+   Lazy binding: ``RTLD_LAZY`` is accepted and binds at open. Objects with thread-local storage
+   are refused at open. ``dladdr()`` and ``dlinfo()`` are not POSIX and are not provided.
