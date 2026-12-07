@@ -5310,3 +5310,42 @@ patches:
       ELF dynamic tag DT_INIT that <zephyr/llext/elf.h> defines next:
       every 32-bit x86 build including both failed with "DT_INIT
       redefined". The unused macro goes.
+  - path: zephyr/llext-dynamic.patch
+    sha256sum: abcf9ff47b15290847cffa5fdc72a98982deaca5a3d9cf6522212f61fbaf6124
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-06
+    upstreamable: true
+    comments: |
+      llext: CONFIG_LLEXT_DYNAMIC (depends on ARCH_HAS_LLEXT_DYNAMIC_RELOC): a
+      parser for position-independent shared objects, the front end of the
+      loaders that map them. llext_dyn_parse() reads the ELF header, the
+      program headers, the dynamic section, the dynamic symbol, string and
+      hash tables through a struct llext_loader into bounded memory, every
+      offset and size checked against the file size with overflow-safe
+      arithmetic, and walks every dynamic relocation once. Refused with
+      -ENOEXEC: anything not ET_DYN of this machine and class; PT_LOADs out
+      of order, overlapping, not page-congruent or writable and executable;
+      an executable PT_GNU_STACK; PT_TLS; a missing or misplaced PT_DYNAMIC;
+      DT_TEXTREL; symbol or hash entries out of range; relocations outside a
+      writable segment's file bytes, naming no symbol, or of a type the
+      architecture does not classify. -E2BIG for more than the configured
+      segments, needed libraries, writable bytes or table bytes. The result
+      answers llext_dyn_sym() (SysV hash or scan), llext_dyn_reloc()
+      (numbered across DT_RELA/DT_REL then DT_JMPREL), llext_dyn_segment()
+      and llext_dyn_file_offset(). Each architecture classifies its dynamic
+      relocation types through arch_elf_dyn_reloc_kind() (relative, symbol,
+      jump slot). elf.h gains the identification, machine, segment, dynamic
+      tag and flag constants and the elf_dyn_t type, and its struct elf64_phdr
+      takes the ELF64 field order: upstream's copy had the ELF32 order with
+      64-bit fields and was never used. tests/subsys/llext/dynamic grows into
+      the parser's suite: a corpus of two objects, the malformed variants of
+      one that gen_bad_elf.py emits at build time (44, each with the expected
+      error), a fuzz pass, and one ZTEST per function. doc/services/llext
+      describes it.
+
+      llext_dyn_reloc_next() reads the relocation tables a chunk of 16 entries
+      at a time through struct llext_dyn_reloc_iter, so a pass over them costs
+      one read per chunk; the parser's check and llext_dyn_reloc() go through
+      it.

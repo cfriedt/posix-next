@@ -1,0 +1,2244 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 4e4948d4c58..f478e254a68 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -1249,6 +1249,13 @@ config ARCH_HAS_MEM_WRITE_FAULT
+ 	  z_mem_write_fault() before treating them as fatal, and if it
+ 	  implements arch_mem_domain_page_attr_set().
+ 
++config ARCH_HAS_LLEXT_DYNAMIC_RELOC
++	bool
++	help
++	  This hidden configuration should be selected by the architecture if
++	  it implements arch_elf_dyn_reloc_kind(), classifying the dynamic
++	  relocation types of its position-independent shared objects.
++
+ config ARCH_HAS_MEM_PAGE_REMAP
+ 	bool
+ 	help
+diff --git a/doc/services/llext/api.rst b/doc/services/llext/api.rst
+index c4227ca2d8a..b5903a8d7e7 100644
+--- a/doc/services/llext/api.rst
++++ b/doc/services/llext/api.rst
+@@ -7,4 +7,6 @@ API Reference
+ 
+ .. doxygengroup:: llext_loader_apis
+ 
++.. doxygengroup:: llext_dynamic
++
+ .. doxygengroup:: llext_inspect_apis
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index 7da0b9e6cf5..cc529d7aba1 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -115,3 +115,46 @@ If any of this happens, the following tips may help understand the issue:
+ 
+ If the issue persists, please open an issue in the GitHub repository, including
+ all the above information.
++
++Position-independent shared objects
++===================================
++
++With :kconfig:option:`CONFIG_LLEXT_DYNAMIC` the subsystem reads shared objects
++built as a dynamic linker expects them: ``ET_DYN`` files with a dynamic section,
++compiled position-independent, bound at load time and free of relocations into
++their text, which is what ``add_llext_target(... TYPE SHARED)`` produces.
++:c:func:`llext_dyn_parse` reads the ELF header, the program headers, the dynamic
++section, the dynamic symbol and string tables and the hash table through a
++:c:struct:`llext_loader`, each offset and size checked against the size of the
++file before it is used, and walks every dynamic relocation once. Nothing is
++mapped: the result, a :c:struct:`llext_dyn`, is what a loader needs to map the
++object into an address space and bind it, and :c:func:`llext_dyn_sym`,
++:c:func:`llext_dyn_reloc`, :c:func:`llext_dyn_segment` and
++:c:func:`llext_dyn_file_offset` answer its questions until
++:c:func:`llext_dyn_free` releases the tables.
++
++The parser accepts an object of this machine and class whose ``PT_LOAD``
++segments are in ascending order, do not overlap, are congruent to their file
++offsets modulo the page and are never writable and executable at once; whose
++``PT_GNU_STACK`` is not executable and which has no ``PT_TLS``; whose dynamic
++section names the symbol and string tables with entries of the expected size
++and carries no ``DT_TEXTREL``; whose symbol names are inside the string table
++and whose defined symbols lie inside the object; whose hash table names only
++symbols that exist; and whose relocations write a pointer into the file-backed
++part of a writable segment, name a symbol in range, and are of a kind the
++architecture classifies through ``arch_elf_dyn_reloc_kind()``: relative to the
++load address, the address of a symbol plus an addend, or the address of a symbol
++in a PLT slot. Anything else is refused with ``-ENOEXEC``. An object that is
++well formed but asks for more than the configuration allows is refused with
++``-E2BIG``: more than :kconfig:option:`CONFIG_LLEXT_DYNAMIC_MAX_LOAD` loadable
++segments, more than :kconfig:option:`CONFIG_LLEXT_DYNAMIC_MAX_NEEDED` needed
++libraries, more than :kconfig:option:`CONFIG_LLEXT_DYNAMIC_RW_MAX` writable
++bytes, or dynamic linking tables larger than
++:kconfig:option:`CONFIG_LLEXT_DYNAMIC_METADATA_MAX`. A needed library is a bare
++name unless :kconfig:option:`CONFIG_LLEXT_DYNAMIC_NEEDED_PATHS` is set.
++
++:zephyr_file:`tests/subsys/llext/dynamic` exercises the parser against a corpus
++of two shared objects built by the test and against malformed variants of one of
++them that :zephyr_file:`tests/subsys/llext/dynamic/gen_bad_elf.py` derives at
++build time, one per thing the parser refuses, plus random damage that must be
++refused or survived but never fatal.
+diff --git a/include/zephyr/llext/dynamic.h b/include/zephyr/llext/dynamic.h
+new file mode 100644
+index 00000000000..c1b1e6a2acd
+--- /dev/null
++++ b/include/zephyr/llext/dynamic.h
+@@ -0,0 +1,274 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_INCLUDE_LLEXT_DYNAMIC_H_
++#define ZEPHYR_INCLUDE_LLEXT_DYNAMIC_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <zephyr/llext/elf.h>
++#include <zephyr/llext/loader.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Position-independent shared objects
++ * @defgroup llext_dynamic LLEXT dynamic objects
++ * @ingroup llext_apis
++ * @{
++ */
++
++/** The kinds of dynamic relocation a position-independent object bound at load time carries */
++enum llext_dyn_reloc_kind {
++	/** No operation */
++	LLEXT_DYN_RELOC_NONE,
++	/** The load address plus the addend */
++	LLEXT_DYN_RELOC_RELATIVE,
++	/** The address of the symbol plus the addend */
++	LLEXT_DYN_RELOC_SYMBOL,
++	/** The address of the symbol, in a procedure linkage table slot */
++	LLEXT_DYN_RELOC_JUMP_SLOT,
++	/** Not a relocation of a position-independent object bound at load time */
++	LLEXT_DYN_RELOC_UNSUPPORTED,
++};
++
++/** A loadable segment of the object */
++struct llext_dyn_segment {
++	/** Virtual address in the object's own address space, which starts at zero */
++	elf_addr vaddr;
++	/** Offset of the segment's bytes in the file */
++	elf_word offset;
++	/** Bytes taken from the file */
++	elf_word filesz;
++	/** Bytes in memory; the rest after filesz are zero */
++	elf_word memsz;
++	/** PF_R, PF_W, PF_X */
++	uint32_t flags;
++};
++
++/** One dynamic relocation, as read from the object's tables */
++struct llext_dyn_rel {
++	/** Virtual address the relocation writes to */
++	elf_addr offset;
++	/** Addend; for a relocation without one, the value already at the offset */
++	elf_word addend;
++	/** Index of the symbol in the dynamic symbol table, 0 for none */
++	elf_word sym;
++	/** Architecture-specific relocation type */
++	elf_word type;
++	/** The relocation carries an addend of its own */
++	bool has_addend;
++};
++
++/**
++ * A parsed position-independent shared object: its headers, and the dynamic
++ * linking tables read from the file into memory. Nothing is mapped.
++ */
++struct llext_dyn {
++	/** The ELF header */
++	elf_ehdr_t ehdr;
++	/** PT_LOAD segments in ascending address order */
++	struct llext_dyn_segment load[CONFIG_LLEXT_DYNAMIC_MAX_LOAD];
++	/** Number of segments in @ref load */
++	uint8_t nload;
++	/** Number of entries in @ref needed */
++	uint8_t nneeded;
++	/** DT_REL rather than DT_RELA relocations */
++	bool rel_no_addend;
++	/** DT_PLTREL names DT_REL rather than DT_RELA */
++	bool plt_no_addend;
++	/** End of the object's address space, page rounded */
++	elf_addr vaddr_end;
++	/** Bytes of the writable segments in memory */
++	elf_word rw_size;
++	/** PT_GNU_RELRO range, read-only once relocated; size 0 when none */
++	elf_addr relro_vaddr;
++	elf_word relro_size;
++	/** PT_INTERP string: file offset and length including the terminating NUL; 0 when none */
++	elf_word interp_offset;
++	elf_word interp_len;
++	/** Dynamic symbols, with their count */
++	elf_sym_t *syms;
++	elf_word nsyms;
++	/** Dynamic string table, NUL-terminated at strsz - 1 */
++	char *strs;
++	elf_word strsz;
++	/** SysV hash table (nbucket, nchain, buckets, chains); NULL when the object has none */
++	uint32_t *hash;
++	/** Relocation tables: file offsets and entry counts; DT_RELA/DT_REL first, DT_JMPREL second */
++	elf_word rela_offset;
++	elf_word rela_count;
++	elf_word jmprel_offset;
++	elf_word jmprel_count;
++	/** DT_INIT, DT_FINI: virtual addresses, 0 when none */
++	elf_addr init;
++	elf_addr fini;
++	/** DT_INIT_ARRAY, DT_FINI_ARRAY: virtual addresses and entry counts */
++	elf_addr init_array;
++	elf_word init_count;
++	elf_addr fini_array;
++	elf_word fini_count;
++	/** DT_FLAGS and DT_FLAGS_1 */
++	elf_word flags;
++	elf_word flags_1;
++	/** DT_SONAME: string table offset, 0 when none */
++	elf_word soname;
++	/** DT_NEEDED entries: string table offsets */
++	elf_word needed[CONFIG_LLEXT_DYNAMIC_MAX_NEEDED];
++};
++
++/**
++ * @brief Read and check a position-independent shared object
++ *
++ * Reads the ELF header, the program headers, the dynamic section, the dynamic
++ * symbol and string tables and the hash table through @p ldr, every offset
++ * and size checked against @p file_size before it is used, and walks every
++ * dynamic relocation once. The object must be ET_DYN of this machine and
++ * class, position-independent (no DT_TEXTREL), with page-congruent,
++ * ascending, non-overlapping PT_LOAD segments, none both writable and
++ * executable, no PT_TLS and no executable PT_GNU_STACK; relocations must
++ * write into a file-backed writable segment, name a symbol in range and be
++ * of a kind the architecture classifies.
++ *
++ * @param ldr Loader positioned anywhere; prepared by the caller
++ * @param file_size Size of the file behind the loader
++ * @param dyn Receives the parsed object; valid only when 0 is returned,
++ *            released with llext_dyn_free()
++ *
++ * @retval 0 on success
++ * @retval -ENOEXEC the object is malformed, or not a shape this loader accepts
++ * @retval -E2BIG the object exceeds a configured limit
++ * @retval -ENOMEM no memory for the tables
++ * @retval -EIO the loader failed to read
++ */
++int llext_dyn_parse(struct llext_loader *ldr, size_t file_size, struct llext_dyn *dyn);
++
++/**
++ * @brief Release the tables of a parsed object
++ *
++ * @param dyn Object parsed by llext_dyn_parse(); may be called on one it rejected
++ */
++void llext_dyn_free(struct llext_dyn *dyn);
++
++/**
++ * @brief A string of the object's dynamic string table
++ *
++ * @param dyn Parsed object
++ * @param off Offset in the string table
++ *
++ * @return The string, or NULL when @p off is out of range
++ */
++const char *llext_dyn_str(const struct llext_dyn *dyn, elf_word off);
++
++/**
++ * @brief A symbol the object defines, by name
++ *
++ * Looks the name up through the hash table when the object has one, else by
++ * scanning. Only global and weak symbols of default or protected visibility
++ * that the object defines are found.
++ *
++ * @param dyn Parsed object
++ * @param name Symbol name
++ *
++ * @return The symbol, or NULL when the object does not define it
++ */
++const elf_sym_t *llext_dyn_sym(const struct llext_dyn *dyn, const char *name);
++
++/**
++ * @brief The segment a range of the object's address space lies in
++ *
++ * @param dyn Parsed object
++ * @param vaddr Start of the range
++ * @param size Size of the range
++ *
++ * @return The segment holding the whole range in memory, or NULL
++ */
++const struct llext_dyn_segment *llext_dyn_segment(const struct llext_dyn *dyn, elf_addr vaddr,
++						  size_t size);
++
++/**
++ * @brief The file offset of a file-backed range of the object's address space
++ *
++ * @param dyn Parsed object
++ * @param vaddr Start of the range
++ * @param size Size of the range
++ * @param[out] offset File offset of the range
++ *
++ * @retval 0 on success
++ * @retval -ENOEXEC the range is not wholly inside the file-backed part of one segment
++ */
++int llext_dyn_file_offset(const struct llext_dyn *dyn, elf_addr vaddr, size_t size,
++			  elf_word *offset);
++
++/**
++ * @brief Read one dynamic relocation
++ *
++ * The relocations are numbered across both tables: those of DT_RELA (or
++ * DT_REL) first, then those of DT_JMPREL.
++ *
++ * @param ldr Loader of the object
++ * @param dyn Parsed object
++ * @param index Relocation number, below rela_count + jmprel_count
++ * @param[out] rel The relocation
++ *
++ * @retval 0 on success
++ * @retval -EINVAL @p index is out of range
++ * @retval -EIO the loader failed to read
++ */
++int llext_dyn_reloc(struct llext_loader *ldr, const struct llext_dyn *dyn, elf_word index,
++		    struct llext_dyn_rel *rel);
++
++/** Entries of one relocation table read in one go */
++#define LLEXT_DYN_RELOC_CHUNK 16
++
++/**
++ * A reader of consecutive relocations: a chunk of a table at a time, so a
++ * pass over the tables costs one read per chunk rather than one per entry.
++ * Zero-initialized before the first llext_dyn_reloc_next().
++ */
++struct llext_dyn_reloc_iter {
++	/** The chunk, as the file holds it */
++	elf_rela_t buf[LLEXT_DYN_RELOC_CHUNK];
++	/** Number of the first relocation in the chunk */
++	elf_word first;
++	/** Relocations in the chunk, 0 before the first read */
++	elf_word count;
++	/** The chunk's entries carry addends */
++	bool has_addend;
++};
++
++/**
++ * @brief Read one dynamic relocation through a reader
++ *
++ * The same as llext_dyn_reloc(), reading the file only when @p index lies
++ * outside the chunk the reader holds.
++ *
++ * @param ldr Loader of the object
++ * @param dyn Parsed object
++ * @param it The reader
++ * @param index Relocation number, below rela_count + jmprel_count
++ * @param[out] rel The relocation
++ *
++ * @retval 0 on success
++ * @retval -EINVAL @p index is out of range
++ * @retval -EIO the loader failed to read
++ */
++int llext_dyn_reloc_next(struct llext_loader *ldr, const struct llext_dyn *dyn,
++			 struct llext_dyn_reloc_iter *it, elf_word index, struct llext_dyn_rel *rel);
++
++/**
++ * @}
++ */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ZEPHYR_INCLUDE_LLEXT_DYNAMIC_H_ */
+diff --git a/include/zephyr/llext/elf.h b/include/zephyr/llext/elf.h
+index f9a51fb41a7..bdf0f0d54d1 100644
+--- a/include/zephyr/llext/elf.h
++++ b/include/zephyr/llext/elf.h
+@@ -65,6 +65,32 @@ typedef uint64_t elf64_xword;
+  */
+ #define EI_NIDENT 16
+ 
++/**
++ * @name ELF identification bytes
++ * @{
++ */
++#define EI_CLASS    4 /**< File class byte index */
++#define EI_DATA     5 /**< Data encoding byte index */
++#define EI_VERSION  6 /**< File version byte index */
++#define ELFCLASS32  1 /**< 32-bit objects */
++#define ELFCLASS64  2 /**< 64-bit objects */
++#define ELFDATA2LSB 1 /**< Little-endian data encoding */
++#define ELFDATA2MSB 2 /**< Big-endian data encoding */
++#define EV_CURRENT  1 /**< Current ELF version */
++/** @} */
++
++/**
++ * @name Machine types
++ * @{
++ */
++#define EM_386     3   /**< Intel 80386 */
++#define EM_ARM     40  /**< ARM 32-bit */
++#define EM_X86_64  62  /**< AMD x86-64 */
++#define EM_XTENSA  94  /**< Tensilica Xtensa */
++#define EM_AARCH64 183 /**< ARM 64-bit */
++#define EM_RISCV   243 /**< RISC-V */
++/** @} */
++
+ /**
+  * @brief ELF Header(32-bit)
+  */
+@@ -261,6 +287,15 @@ struct elf64_sym {
+ #define SHN_UNDEF 0             /**< Undefined section */
+ #define SHN_LORESERVE 0xff00    /**< Start of reserved section numbers */
+ #define SHN_ABS 0xfff1          /**< Special value for absolute symbols */
++
++/**
++ * @brief Symbol visibility, the low bits of st_other
++ */
++#define ELF_ST_VISIBILITY(o) ((o) & 0x3)
++#define STV_DEFAULT 0   /**< Visibility of the binding */
++#define STV_INTERNAL 1  /**< Processor specific hidden class */
++#define STV_HIDDEN 2    /**< Not visible to other components */
++#define STV_PROTECTED 3 /**< Visible but not preemptible */
+ #define SHN_COMMON 0xfff2       /**< Common block */
+ #define SHN_HIRESERVE 0xffff    /**< End of reserved section numbers */
+ 
+@@ -271,6 +306,7 @@ struct elf64_sym {
+ #define STT_SECTION 3           /**< Section */
+ #define STT_FILE 4              /**< File name */
+ #define STT_COMMON 5            /**< Common block */
++#define STT_TLS 6               /**< Thread-local storage */
+ #define STT_LOOS 10             /**< Start of OS specific */
+ #define STT_HIOS 12             /**< End of OS specific */
+ #define STT_LOPROC 13           /**< Start of processor specific */
+@@ -421,19 +457,88 @@ struct elf32_phdr {
+  */
+ struct elf64_phdr {
+ 	elf64_word p_type;      /**< Type of segment */
++	elf64_word p_flags;     /**< Segment flags */
+ 	elf64_off p_offset;     /**< Offset in file */
+ 	elf64_addr p_vaddr;     /**< Virtual address in memory */
+ 	elf64_addr p_paddr;     /**< Physical address (usually reserved) */
+ 	elf64_xword p_filesz;   /**< Size of segment in file */
+ 	elf64_xword p_memsz;    /**< Size of segment in memory */
+-	elf64_word p_flags;     /**< Segment flags */
+ 	elf64_xword p_align;    /**< Alignment of segment */
+ };
+ 
+ /**
+- * @brief Program segment type
++ * @name Program segment types
++ * @{
++ */
++#define PT_NULL         0          /**< Unused entry */
++#define PT_LOAD         1          /**< Loadable segment */
++#define PT_DYNAMIC      2          /**< Dynamic linking information */
++#define PT_INTERP       3          /**< Path of the program interpreter */
++#define PT_NOTE         4          /**< Auxiliary information */
++#define PT_PHDR         6          /**< The program header table itself */
++#define PT_TLS          7          /**< Thread-local storage template */
++#define PT_GNU_EH_FRAME 0x6474e550 /**< Exception handling frame index */
++#define PT_GNU_STACK    0x6474e551 /**< Stack permissions */
++#define PT_GNU_RELRO    0x6474e552 /**< Read-only after relocation */
++/** @} */
++
++/**
++ * @name Program segment flags
++ * @{
++ */
++#define PF_X 1 /**< Executable */
++#define PF_W 2 /**< Writable */
++#define PF_R 4 /**< Readable */
++/** @} */
++
++/**
++ * @name Dynamic section tags
++ * @{
++ */
++#define DT_NULL         0          /**< End of the dynamic section */
++#define DT_NEEDED       1          /**< Name of a needed library (string table offset) */
++#define DT_PLTRELSZ     2          /**< Size of the PLT relocations */
++#define DT_PLTGOT       3          /**< Address of the PLT/GOT */
++#define DT_HASH         4          /**< Address of the symbol hash table */
++#define DT_STRTAB       5          /**< Address of the string table */
++#define DT_SYMTAB       6          /**< Address of the symbol table */
++#define DT_RELA         7          /**< Address of the Rela relocations */
++#define DT_RELASZ       8          /**< Size of the Rela relocations */
++#define DT_RELAENT      9          /**< Size of one Rela relocation */
++#define DT_STRSZ        10         /**< Size of the string table */
++#define DT_SYMENT       11         /**< Size of one symbol table entry */
++#define DT_INIT         12         /**< Address of the initialization function */
++#define DT_FINI         13         /**< Address of the termination function */
++#define DT_SONAME       14         /**< Name of the shared object (string table offset) */
++#define DT_RPATH        15         /**< Library search path (deprecated) */
++#define DT_SYMBOLIC     16         /**< Start symbol search here */
++#define DT_REL          17         /**< Address of the Rel relocations */
++#define DT_RELSZ        18         /**< Size of the Rel relocations */
++#define DT_RELENT       19         /**< Size of one Rel relocation */
++#define DT_PLTREL       20         /**< Type of the PLT relocations (DT_REL or DT_RELA) */
++#define DT_DEBUG        21         /**< For debugging */
++#define DT_TEXTREL      22         /**< Relocations modify a non-writable segment */
++#define DT_JMPREL       23         /**< Address of the PLT relocations */
++#define DT_BIND_NOW     24         /**< Process all relocations before executing */
++#define DT_INIT_ARRAY   25         /**< Address of the array of initialization functions */
++#define DT_FINI_ARRAY   26         /**< Address of the array of termination functions */
++#define DT_INIT_ARRAYSZ 27         /**< Size of the initialization array */
++#define DT_FINI_ARRAYSZ 28         /**< Size of the termination array */
++#define DT_RUNPATH      29         /**< Library search path */
++#define DT_FLAGS        30         /**< DF_* flags */
++#define DT_GNU_HASH     0x6ffffef5 /**< Address of the GNU-style hash table */
++#define DT_RELACOUNT    0x6ffffff9 /**< Number of relative Rela relocations */
++#define DT_FLAGS_1      0x6ffffffb /**< DF_1_* flags */
++/** @} */
++
++/**
++ * @name DT_FLAGS and DT_FLAGS_1 values
++ * @{
+  */
+-#define PT_LOAD 1
++#define DF_TEXTREL  0x4 /**< Relocations modify a non-writable segment */
++#define DF_BIND_NOW 0x8 /**< Process all relocations before executing */
++#define DF_1_NOW    0x1 /**< Process all relocations before executing */
++/** @} */
+ 
+ /**
+  * @brief Dynamic section entry(32-bit)
+@@ -477,6 +582,8 @@ typedef struct elf64_rel elf_rel_t;
+ typedef struct elf64_rela elf_rela_t;
+ /** Machine sized symbol struct */
+ typedef struct elf64_sym elf_sym_t;
++/** Machine sized dynamic section entry */
++typedef struct elf64_dyn elf_dyn_t;
+ /** Machine sized macro alias for obtaining a relocation symbol */
+ #define ELF_R_SYM ELF64_R_SYM
+ /** Machine sized macro alias for obtaining a relocation type */
+@@ -504,6 +611,8 @@ typedef struct elf32_rel elf_rel_t;
+ typedef struct elf32_rela elf_rela_t;
+ /** Machine sized symbol struct */
+ typedef struct elf32_sym elf_sym_t;
++/** Machine sized dynamic section entry */
++typedef struct elf32_dyn elf_dyn_t;
+ /** Machine sized macro alias for obtaining a relocation symbol */
+ #define ELF_R_SYM ELF32_R_SYM
+ /** Machine sized macro alias for obtaining a relocation type */
+diff --git a/include/zephyr/llext/llext_internal.h b/include/zephyr/llext/llext_internal.h
+index ce7fe400d45..04c228d5380 100644
+--- a/include/zephyr/llext/llext_internal.h
++++ b/include/zephyr/llext/llext_internal.h
+@@ -12,6 +12,9 @@ extern "C" {
+ #endif
+ 
+ #include <zephyr/llext/llext.h>
++#ifdef CONFIG_LLEXT_DYNAMIC
++#include <zephyr/llext/dynamic.h>
++#endif
+ 
+ /**
+  * @file
+@@ -126,6 +129,23 @@ int arch_elf_relocate_local(struct llext_loader *loader, struct llext *ext, cons
+ int arch_elf_relocate_global(struct llext_loader *loader, struct llext *ext, const elf_rela_t *rel,
+ 			     const elf_sym_t *sym, uint8_t *rel_addr, const void *link_addr);
+ 
++#ifdef CONFIG_LLEXT_DYNAMIC
++/**
++ * @brief Classify a dynamic relocation type of this architecture
++ *
++ * The dynamic relocations of a position-independent shared object bound at
++ * load time come in three kinds: relative to the load address, the address of
++ * a symbol plus an addend, and the address of a symbol in a PLT slot. Each is
++ * applied by the common code at the pointer size of the architecture.
++ *
++ * @param type Relocation type from the relocation's r_info
++ *
++ * @return The kind, LLEXT_DYN_RELOC_NONE for a no-op type, or
++ *         LLEXT_DYN_RELOC_UNSUPPORTED for anything else
++ */
++enum llext_dyn_reloc_kind arch_elf_dyn_reloc_kind(elf_word type);
++#endif /* CONFIG_LLEXT_DYNAMIC */
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/subsys/llext/CMakeLists.txt b/subsys/llext/CMakeLists.txt
+index 85c95a76a85..e2605b3349a 100644
+--- a/subsys/llext/CMakeLists.txt
++++ b/subsys/llext/CMakeLists.txt
+@@ -16,6 +16,7 @@ if(CONFIG_LLEXT)
+     buf_loader.c
+   )
+   zephyr_library_sources_ifdef(CONFIG_FILE_SYSTEM fs_loader.c)
++  zephyr_library_sources_ifdef(CONFIG_LLEXT_DYNAMIC llext_dynamic.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_SHELL shell.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_EXPERIMENTAL llext_experimental.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_HEAP_K_HEAP llext_kheap.c)
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+index 720aeafbb23..2d0ebb93ea3 100644
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -43,6 +43,56 @@ config LLEXT_TYPE_ELF_SHAREDLIB
+ 
+ endchoice
+ 
++config LLEXT_DYNAMIC
++	bool "Position-independent shared objects"
++	depends on ARCH_HAS_LLEXT_DYNAMIC_RELOC
++	help
++	  Parse shared objects built as a dynamic linker expects them: ET_DYN
++	  with a dynamic section, position-independent, bound at load time, no
++	  relocation into text. The program headers, the dynamic section, the
++	  dynamic symbol table with its hash, and the dynamic relocations are
++	  read and checked against the file before anything is mapped. This is
++	  the front end of the shared-object loaders, which select it.
++
++if LLEXT_DYNAMIC
++
++config LLEXT_DYNAMIC_MAX_LOAD
++	int "Loadable segments of one object"
++	default 6
++	range 1 16
++	help
++	  Most PT_LOAD program headers accepted in one object. A linker emits
++	  two to four.
++
++config LLEXT_DYNAMIC_MAX_NEEDED
++	int "Needed libraries of one object"
++	default 8
++	range 0 32
++	help
++	  Most DT_NEEDED entries accepted in one object.
++
++config LLEXT_DYNAMIC_RW_MAX
++	int "Writable bytes of one object"
++	default 1048576
++	help
++	  Most bytes the writable segments of one object may ask for in
++	  memory, file-backed and zero-filled together.
++
++config LLEXT_DYNAMIC_METADATA_MAX
++	int "Dynamic linking tables of one object"
++	default 65536
++	help
++	  Most bytes of dynamic symbol table, string table and hash table read
++	  from one object.
++
++config LLEXT_DYNAMIC_NEEDED_PATHS
++	bool "Accept a path as a needed library name"
++	help
++	  Accept a DT_NEEDED entry containing a slash. Without this a needed
++	  library is a bare name, resolved on the search path.
++
++endif # LLEXT_DYNAMIC
++
+ config LLEXT_REGION_BLOCKS
+ 	bool "Allocate extension regions as two blocks"
+ 	help
+diff --git a/subsys/llext/llext_dynamic.c b/subsys/llext/llext_dynamic.c
+new file mode 100644
+index 00000000000..143c03b6b9a
+--- /dev/null
++++ b/subsys/llext/llext_dynamic.c
+@@ -0,0 +1,888 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * Position-independent shared objects: read and check what a dynamic linker
++ * needs of an ET_DYN object before any of it is mapped. Every offset and
++ * size taken from the file is checked against the file size with
++ * overflow-safe arithmetic, the tables are copied into memory of bounded
++ * size, and every relocation is walked once, so that whatever maps the
++ * object later meets no surprise.
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/llext/dynamic.h>
++#include <zephyr/llext/elf.h>
++#include <zephyr/llext/llext_internal.h>
++#include <zephyr/llext/loader.h>
++#include <zephyr/logging/log.h>
++#include <zephyr/sys/math_extras.h>
++#include <zephyr/sys/util.h>
++
++#include "llext_priv.h"
++
++LOG_MODULE_DECLARE(llext, CONFIG_LLEXT_LOG_LEVEL);
++
++#if defined(CONFIG_X86_64)
++#define DYN_MACHINE EM_X86_64
++#elif defined(CONFIG_X86)
++#define DYN_MACHINE EM_386
++#elif defined(CONFIG_ARM64)
++#define DYN_MACHINE EM_AARCH64
++#elif defined(CONFIG_RISCV)
++#define DYN_MACHINE EM_RISCV
++#elif defined(CONFIG_ARM)
++#define DYN_MACHINE EM_ARM
++#elif defined(CONFIG_XTENSA)
++#define DYN_MACHINE EM_XTENSA
++#else
++#error "no ELF machine type for this architecture"
++#endif
++
++#define DYN_CLASS (IS_ENABLED(CONFIG_64BIT) ? ELFCLASS64 : ELFCLASS32)
++#define DYN_DATA  (IS_ENABLED(CONFIG_BIG_ENDIAN) ? ELFDATA2MSB : ELFDATA2LSB)
++
++/* a segment's address is congruent to its file offset modulo this */
++#ifdef CONFIG_MMU
++#define DYN_PAGE CONFIG_MMU_PAGE_SIZE
++#else
++#define DYN_PAGE sizeof(elf_addr)
++#endif
++
++/* bounds on what one object may describe, beyond its Kconfig limits */
++#define DYN_MAX_PHNUM    64
++#define DYN_MAX_SHNUM    256
++#define DYN_MAX_DYN      128
++#define DYN_MAX_INTERP   256
++#define DYN_MAX_HASH_BKT 65536
++
++/* read @a len bytes at @a off, which must lie within the file */
++static int dyn_read(struct llext_loader *ldr, size_t file_size, size_t off, void *buf, size_t len)
++{
++	size_t end;
++	int ret;
++
++	if (size_add_overflow(off, len, &end) || (end > file_size)) {
++		return -ENOEXEC;
++	}
++	ret = llext_seek(ldr, off);
++	if (ret == 0) {
++		ret = llext_read(ldr, buf, len);
++	}
++
++	return (ret != 0) ? -EIO : 0;
++}
++
++const struct llext_dyn_segment *llext_dyn_segment(const struct llext_dyn *dyn, elf_addr vaddr,
++						  size_t size)
++{
++	for (unsigned int i = 0; i < dyn->nload; i++) {
++		const struct llext_dyn_segment *seg = &dyn->load[i];
++
++		if ((vaddr >= seg->vaddr) && (size <= seg->memsz) &&
++		    (vaddr - seg->vaddr <= seg->memsz - size)) {
++			return seg;
++		}
++	}
++
++	return NULL;
++}
++
++int llext_dyn_file_offset(const struct llext_dyn *dyn, elf_addr vaddr, size_t size,
++			  elf_word *offset)
++{
++	const struct llext_dyn_segment *seg = llext_dyn_segment(dyn, vaddr, size);
++
++	if ((seg == NULL) || (size > seg->filesz) || (vaddr - seg->vaddr > seg->filesz - size)) {
++		return -ENOEXEC;
++	}
++	*offset = seg->offset + (vaddr - seg->vaddr);
++
++	return 0;
++}
++
++const char *llext_dyn_str(const struct llext_dyn *dyn, elf_word off)
++{
++	if ((dyn->strs == NULL) || (off >= dyn->strsz)) {
++		return NULL;
++	}
++
++	return &dyn->strs[off];
++}
++
++/* the SysV ELF hash of a name */
++static uint32_t dyn_hash(const char *name)
++{
++	uint32_t h = 0;
++
++	for (const unsigned char *s = (const unsigned char *)name; *s != '\0'; s++) {
++		h = (h << 4) + *s;
++		h ^= (h >> 24) & 0xf0;
++	}
++
++	return h & 0x0fffffff;
++}
++
++/* a symbol the object defines and offers to others */
++static bool dyn_sym_exported(const elf_sym_t *sym)
++{
++	unsigned int bind = ELF_ST_BIND(sym->st_info);
++	unsigned int vis = ELF_ST_VISIBILITY(sym->st_other);
++
++	return (sym->st_shndx != SHN_UNDEF) && ((bind == STB_GLOBAL) || (bind == STB_WEAK)) &&
++	       ((vis == STV_DEFAULT) || (vis == STV_PROTECTED));
++}
++
++const elf_sym_t *llext_dyn_sym(const struct llext_dyn *dyn, const char *name)
++{
++	if (dyn->hash != NULL) {
++		uint32_t nbucket = dyn->hash[0];
++		const uint32_t *bucket = &dyn->hash[2];
++		const uint32_t *chain = &bucket[nbucket];
++
++		for (uint32_t i = bucket[dyn_hash(name) % nbucket]; (i != 0) && (i < dyn->nsyms);
++		     i = chain[i]) {
++			const elf_sym_t *sym = &dyn->syms[i];
++
++			if (dyn_sym_exported(sym) &&
++			    (strcmp(llext_dyn_str(dyn, sym->st_name), name) == 0)) {
++				return sym;
++			}
++		}
++
++		return NULL;
++	}
++
++	for (elf_word i = 1; i < dyn->nsyms; i++) {
++		const elf_sym_t *sym = &dyn->syms[i];
++
++		if (dyn_sym_exported(sym) && (strcmp(llext_dyn_str(dyn, sym->st_name), name) == 0)) {
++			return sym;
++		}
++	}
++
++	return NULL;
++}
++
++/* the file offset of relocation @a index, how many follow it in its table, and its shape */
++static int reloc_locate(const struct llext_dyn *dyn, elf_word index, elf_word *off, elf_word *left,
++			bool *has_addend)
++{
++	if (index < dyn->rela_count) {
++		*has_addend = !dyn->rel_no_addend;
++		*off = dyn->rela_offset +
++		       index * (*has_addend ? sizeof(elf_rela_t) : sizeof(elf_rel_t));
++		*left = dyn->rela_count - index;
++	} else if (index - dyn->rela_count < dyn->jmprel_count) {
++		index -= dyn->rela_count;
++		*has_addend = !dyn->plt_no_addend;
++		*off = dyn->jmprel_offset +
++		       index * (*has_addend ? sizeof(elf_rela_t) : sizeof(elf_rel_t));
++		*left = dyn->jmprel_count - index;
++	} else {
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++int llext_dyn_reloc_next(struct llext_loader *ldr, const struct llext_dyn *dyn,
++			 struct llext_dyn_reloc_iter *it, elf_word index, struct llext_dyn_rel *rel)
++{
++	size_t entry;
++	int ret;
++
++	if ((it->count == 0) || (index < it->first) || (index >= it->first + it->count)) {
++		elf_word off;
++		elf_word left;
++
++		ret = reloc_locate(dyn, index, &off, &left, &it->has_addend);
++		if (ret != 0) {
++			return ret;
++		}
++		it->first = index;
++		it->count = MIN(left, (elf_word)ARRAY_SIZE(it->buf));
++		entry = it->has_addend ? sizeof(elf_rela_t) : sizeof(elf_rel_t);
++		/* the tables were bounded at parse time: the read cannot leave the file */
++		ret = dyn_read(ldr, SIZE_MAX, off, it->buf, it->count * entry);
++		if (ret != 0) {
++			it->count = 0;
++			return ret;
++		}
++	}
++	entry = index - it->first;
++	if (it->has_addend) {
++		const elf_rela_t *rela = &it->buf[entry];
++
++		rel->offset = rela->r_offset;
++		rel->sym = ELF_R_SYM(rela->r_info);
++		rel->type = ELF_R_TYPE(rela->r_info);
++		rel->addend = (elf_word)rela->r_addend;
++	} else {
++		const elf_rel_t *r = (const elf_rel_t *)it->buf + entry;
++
++		rel->offset = r->r_offset;
++		rel->sym = ELF_R_SYM(r->r_info);
++		rel->type = ELF_R_TYPE(r->r_info);
++		rel->addend = 0;
++	}
++	rel->has_addend = it->has_addend;
++
++	return 0;
++}
++
++int llext_dyn_reloc(struct llext_loader *ldr, const struct llext_dyn *dyn, elf_word index,
++		    struct llext_dyn_rel *rel)
++{
++	struct llext_dyn_reloc_iter it = {0};
++
++	return llext_dyn_reloc_next(ldr, dyn, &it, index, rel);
++}
++
++void llext_dyn_free(struct llext_dyn *dyn)
++{
++	llext_free_metadata(dyn->syms);
++	llext_free_metadata(dyn->strs);
++	llext_free_metadata(dyn->hash);
++	dyn->syms = NULL;
++	dyn->strs = NULL;
++	dyn->hash = NULL;
++	dyn->nsyms = 0;
++	dyn->strsz = 0;
++}
++
++/* the ELF header: this machine, this class, a shared object */
++static int dyn_parse_ehdr(struct llext_loader *ldr, size_t file_size, struct llext_dyn *dyn)
++{
++	elf_ehdr_t *hdr = &dyn->ehdr;
++	size_t phdrs;
++	int ret;
++
++	ret = dyn_read(ldr, file_size, 0, hdr, sizeof(*hdr));
++	if (ret != 0) {
++		return ret;
++	}
++	if ((memcmp(hdr->e_ident, "\177ELF", 4) != 0) || (hdr->e_ident[EI_CLASS] != DYN_CLASS) ||
++	    (hdr->e_ident[EI_DATA] != DYN_DATA) || (hdr->e_ident[EI_VERSION] != EV_CURRENT)) {
++		LOG_DBG("not an ELF file of this class");
++		return -ENOEXEC;
++	}
++	if ((hdr->e_type != ET_DYN) || (hdr->e_machine != DYN_MACHINE)) {
++		LOG_DBG("not a shared object of this machine (type %u, machine %u)",
++			(unsigned int)hdr->e_type, (unsigned int)hdr->e_machine);
++		return -ENOEXEC;
++	}
++	if ((hdr->e_phentsize != sizeof(elf_phdr_t)) || (hdr->e_phnum == 0) ||
++	    (hdr->e_phnum > DYN_MAX_PHNUM) ||
++	    size_mul_overflow(hdr->e_phnum, sizeof(elf_phdr_t), &phdrs) ||
++	    size_add_overflow(hdr->e_phoff, phdrs, &phdrs) || (phdrs > file_size)) {
++		LOG_DBG("bad program header table");
++		return -ENOEXEC;
++	}
++	if ((hdr->e_shnum > DYN_MAX_SHNUM) ||
++	    ((hdr->e_shnum != 0) && (hdr->e_shentsize != sizeof(elf_shdr_t)))) {
++		LOG_DBG("bad section header table");
++		return -ENOEXEC;
++	}
++
++	return 0;
++}
++
++/*
++ * The program headers: the loadable segments, in order and apart, congruent
++ * to their file bytes modulo the page, never writable and executable at once;
++ * the dynamic section, the interpreter and the read-only-after-relocation
++ * range noted; thread-local storage and an executable stack refused.
++ */
++static int dyn_parse_phdrs(struct llext_loader *ldr, size_t file_size, struct llext_dyn *dyn,
++			   elf_word *dynamic_off, elf_word *dynamic_size)
++{
++	const elf_ehdr_t *hdr = &dyn->ehdr;
++	size_t end = 0;
++	elf_addr dynamic_vaddr = 0;
++	elf_addr relro_vaddr = 0;
++	elf_word relro_size = 0;
++	int ret;
++
++	*dynamic_size = 0;
++	for (unsigned int i = 0; i < hdr->e_phnum; i++) {
++		elf_phdr_t ph;
++		size_t file_end;
++
++		ret = dyn_read(ldr, file_size, hdr->e_phoff + i * sizeof(ph), &ph, sizeof(ph));
++		if (ret != 0) {
++			return ret;
++		}
++		switch (ph.p_type) {
++		case PT_LOAD: {
++			struct llext_dyn_segment *seg;
++			size_t seg_end;
++
++			if (dyn->nload >= CONFIG_LLEXT_DYNAMIC_MAX_LOAD) {
++				return -E2BIG;
++			}
++			if ((ph.p_filesz > ph.p_memsz) ||
++			    size_add_overflow(ph.p_offset, ph.p_filesz, &file_end) ||
++			    (file_end > file_size) ||
++			    size_add_overflow(ph.p_vaddr, ph.p_memsz, &seg_end) ||
++			    ((ph.p_vaddr - ph.p_offset) % DYN_PAGE != 0) ||
++			    ((ph.p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) || (ph.p_vaddr < end)) {
++				return -ENOEXEC;
++			}
++			if ((ph.p_flags & PF_W) != 0) {
++				if (ph.p_memsz > CONFIG_LLEXT_DYNAMIC_RW_MAX - dyn->rw_size) {
++					return -E2BIG;
++				}
++				dyn->rw_size += ph.p_memsz;
++			}
++			seg = &dyn->load[dyn->nload++];
++			seg->vaddr = ph.p_vaddr;
++			seg->offset = ph.p_offset;
++			seg->filesz = ph.p_filesz;
++			seg->memsz = ph.p_memsz;
++			seg->flags = ph.p_flags;
++			end = seg_end;
++			break;
++		}
++		case PT_DYNAMIC:
++			if ((*dynamic_size != 0) || (ph.p_filesz == 0) ||
++			    (ph.p_filesz % sizeof(elf_dyn_t) != 0) ||
++			    (ph.p_filesz / sizeof(elf_dyn_t) > DYN_MAX_DYN)) {
++				return -ENOEXEC;
++			}
++			dynamic_vaddr = ph.p_vaddr;
++			*dynamic_size = ph.p_filesz;
++			break;
++		case PT_INTERP:
++			if ((dyn->interp_len != 0) || (ph.p_filesz == 0) ||
++			    (ph.p_filesz > DYN_MAX_INTERP) ||
++			    size_add_overflow(ph.p_offset, ph.p_filesz, &file_end) ||
++			    (file_end > file_size)) {
++				return -ENOEXEC;
++			}
++			dyn->interp_offset = ph.p_offset;
++			dyn->interp_len = ph.p_filesz;
++			break;
++		case PT_GNU_RELRO:
++			relro_vaddr = ph.p_vaddr;
++			relro_size = ph.p_memsz;
++			break;
++		case PT_GNU_STACK:
++			if ((ph.p_flags & PF_X) != 0) {
++				return -ENOEXEC;
++			}
++			break;
++		case PT_TLS:
++			return -ENOEXEC;
++		default:
++			break;
++		}
++	}
++	if ((dyn->nload == 0) || (*dynamic_size == 0)) {
++		return -ENOEXEC;
++	}
++	if (size_add_overflow(end, DYN_PAGE - 1, &end)) {
++		return -ENOEXEC;
++	}
++	dyn->vaddr_end = end & ~(size_t)(DYN_PAGE - 1);
++
++	/* the dynamic section lies in a segment's file bytes; RELRO in a writable one */
++	ret = llext_dyn_file_offset(dyn, dynamic_vaddr, *dynamic_size, dynamic_off);
++	if (ret != 0) {
++		return ret;
++	}
++	if (relro_size != 0) {
++		const struct llext_dyn_segment *seg = llext_dyn_segment(dyn, relro_vaddr, relro_size);
++
++		if ((seg == NULL) || ((seg->flags & PF_W) == 0)) {
++			return -ENOEXEC;
++		}
++		dyn->relro_vaddr = relro_vaddr;
++		dyn->relro_size = relro_size;
++	}
++	if (dyn->interp_len != 0) {
++		char last;
++
++		ret = dyn_read(ldr, file_size, dyn->interp_offset + dyn->interp_len - 1, &last, 1);
++		if ((ret != 0) || (last != '\0')) {
++			return (ret != 0) ? ret : -ENOEXEC;
++		}
++	}
++
++	return 0;
++}
++
++/* what the dynamic section says, before the tables it points at are read */
++struct dyn_tags {
++	elf_addr hash;
++	elf_addr strtab;
++	elf_addr symtab;
++	elf_word strsz;
++	elf_word syment;
++	elf_addr rela;
++	elf_word relasz;
++	elf_word relaent;
++	elf_addr rel;
++	elf_word relsz;
++	elf_word relent;
++	elf_addr jmprel;
++	elf_word pltrelsz;
++	elf_word pltrel;
++	elf_word init_arraysz;
++	elf_word fini_arraysz;
++	bool have_strtab;
++	bool have_symtab;
++	bool have_strsz;
++	bool have_syment;
++};
++
++static int dyn_parse_dynamic(struct llext_loader *ldr, size_t file_size, struct llext_dyn *dyn,
++			     elf_word off, elf_word size, struct dyn_tags *tags)
++{
++	int ret;
++
++	memset(tags, 0, sizeof(*tags));
++	for (elf_word pos = 0; pos < size; pos += sizeof(elf_dyn_t)) {
++		elf_dyn_t d;
++
++		ret = dyn_read(ldr, file_size, off + pos, &d, sizeof(d));
++		if (ret != 0) {
++			return ret;
++		}
++		switch (d.d_tag) {
++		case DT_NULL:
++			pos = size;
++			break;
++		case DT_NEEDED:
++			if (dyn->nneeded >= CONFIG_LLEXT_DYNAMIC_MAX_NEEDED) {
++				return -E2BIG;
++			}
++			dyn->needed[dyn->nneeded++] = d.d_un.d_val;
++			break;
++		case DT_SONAME:
++			dyn->soname = d.d_un.d_val;
++			break;
++		case DT_HASH:
++			tags->hash = d.d_un.d_ptr;
++			break;
++		case DT_STRTAB:
++			tags->strtab = d.d_un.d_ptr;
++			tags->have_strtab = true;
++			break;
++		case DT_SYMTAB:
++			tags->symtab = d.d_un.d_ptr;
++			tags->have_symtab = true;
++			break;
++		case DT_STRSZ:
++			tags->strsz = d.d_un.d_val;
++			tags->have_strsz = true;
++			break;
++		case DT_SYMENT:
++			tags->syment = d.d_un.d_val;
++			tags->have_syment = true;
++			break;
++		case DT_RELA:
++			tags->rela = d.d_un.d_ptr;
++			break;
++		case DT_RELASZ:
++			tags->relasz = d.d_un.d_val;
++			break;
++		case DT_RELAENT:
++			tags->relaent = d.d_un.d_val;
++			break;
++		case DT_REL:
++			tags->rel = d.d_un.d_ptr;
++			break;
++		case DT_RELSZ:
++			tags->relsz = d.d_un.d_val;
++			break;
++		case DT_RELENT:
++			tags->relent = d.d_un.d_val;
++			break;
++		case DT_JMPREL:
++			tags->jmprel = d.d_un.d_ptr;
++			break;
++		case DT_PLTRELSZ:
++			tags->pltrelsz = d.d_un.d_val;
++			break;
++		case DT_PLTREL:
++			tags->pltrel = d.d_un.d_val;
++			break;
++		case DT_INIT:
++			dyn->init = d.d_un.d_ptr;
++			break;
++		case DT_FINI:
++			dyn->fini = d.d_un.d_ptr;
++			break;
++		case DT_INIT_ARRAY:
++			dyn->init_array = d.d_un.d_ptr;
++			break;
++		case DT_FINI_ARRAY:
++			dyn->fini_array = d.d_un.d_ptr;
++			break;
++		case DT_INIT_ARRAYSZ:
++			tags->init_arraysz = d.d_un.d_val;
++			break;
++		case DT_FINI_ARRAYSZ:
++			tags->fini_arraysz = d.d_un.d_val;
++			break;
++		case DT_FLAGS:
++			dyn->flags = d.d_un.d_val;
++			break;
++		case DT_FLAGS_1:
++			dyn->flags_1 = d.d_un.d_val;
++			break;
++		case DT_TEXTREL:
++			return -ENOEXEC;
++		default:
++			/* DT_PLTGOT, DT_DEBUG, DT_GNU_HASH, DT_RELACOUNT, DT_RUNPATH, ... */
++			break;
++		}
++	}
++	if (!tags->have_strtab || !tags->have_symtab || !tags->have_strsz || !tags->have_syment ||
++	    (tags->syment != sizeof(elf_sym_t)) || ((dyn->flags & DF_TEXTREL) != 0)) {
++		return -ENOEXEC;
++	}
++
++	return 0;
++}
++
++/* the number of dynamic symbols, from the SysV hash table or the section headers */
++static int dyn_count_syms(struct llext_loader *ldr, size_t file_size, struct llext_dyn *dyn,
++			  const struct dyn_tags *tags, elf_word *nsyms)
++{
++	const elf_ehdr_t *hdr = &dyn->ehdr;
++	int ret;
++
++	if (tags->hash != 0) {
++		uint32_t head[2];
++		elf_word off;
++
++		ret = llext_dyn_file_offset(dyn, tags->hash, sizeof(head), &off);
++		if (ret != 0) {
++			return ret;
++		}
++		ret = dyn_read(ldr, file_size, off, head, sizeof(head));
++		if (ret != 0) {
++			return ret;
++		}
++		if ((head[0] == 0) || (head[0] > DYN_MAX_HASH_BKT) || (head[1] == 0)) {
++			return -ENOEXEC;
++		}
++		*nsyms = head[1];
++
++		return 0;
++	}
++
++	/* no hash table: the symbol table's size is only in its section header */
++	if ((hdr->e_shnum == 0) || (hdr->e_shoff == 0)) {
++		return -ENOEXEC;
++	}
++	for (unsigned int i = 0; i < hdr->e_shnum; i++) {
++		elf_shdr_t sh;
++
++		ret = dyn_read(ldr, file_size, hdr->e_shoff + i * sizeof(sh), &sh, sizeof(sh));
++		if (ret != 0) {
++			return ret;
++		}
++		if (sh.sh_type == SHT_DYNSYM) {
++			elf_word off;
++
++			if ((sh.sh_entsize != sizeof(elf_sym_t)) || (sh.sh_size == 0) ||
++			    (sh.sh_size % sizeof(elf_sym_t) != 0) ||
++			    (llext_dyn_file_offset(dyn, tags->symtab, sh.sh_size, &off) != 0) ||
++			    (off != sh.sh_offset)) {
++				return -ENOEXEC;
++			}
++			*nsyms = sh.sh_size / sizeof(elf_sym_t);
++
++			return 0;
++		}
++	}
++
++	return -ENOEXEC;
++}
++
++/* the symbol, string and hash tables, into memory, checked entry by entry */
++static int dyn_parse_tables(struct llext_loader *ldr, size_t file_size, struct llext_dyn *dyn,
++			    const struct dyn_tags *tags)
++{
++	elf_word nsyms;
++	elf_word off;
++	elf_word syms_off;
++	elf_word strs_off;
++	elf_word hash_off = 0;
++	size_t syms_size;
++	size_t hash_size = 0;
++	size_t total;
++	int ret;
++
++	ret = dyn_count_syms(ldr, file_size, dyn, tags, &nsyms);
++	if (ret != 0) {
++		return ret;
++	}
++	if ((tags->strsz == 0) || size_mul_overflow(nsyms, sizeof(elf_sym_t), &syms_size) ||
++	    size_add_overflow(syms_size, tags->strsz, &total)) {
++		return -ENOEXEC;
++	}
++	if (tags->hash != 0) {
++		uint32_t head[2];
++
++		ret = llext_dyn_file_offset(dyn, tags->hash, sizeof(head), &off);
++		if (ret == 0) {
++			ret = dyn_read(ldr, file_size, off, head, sizeof(head));
++		}
++		if (ret != 0) {
++			return ret;
++		}
++		hash_size = ((size_t)head[0] + (size_t)head[1] + 2) * sizeof(uint32_t);
++		if (size_add_overflow(total, hash_size, &total)) {
++			return -ENOEXEC;
++		}
++	}
++
++	/* every table lies in a segment's file bytes, before it is judged by size */
++	if ((llext_dyn_file_offset(dyn, tags->symtab, syms_size, &syms_off) != 0) ||
++	    (llext_dyn_file_offset(dyn, tags->strtab, tags->strsz, &strs_off) != 0) ||
++	    ((tags->hash != 0) &&
++	     (llext_dyn_file_offset(dyn, tags->hash, hash_size, &hash_off) != 0))) {
++		return -ENOEXEC;
++	}
++	if (total > CONFIG_LLEXT_DYNAMIC_METADATA_MAX) {
++		return -E2BIG;
++	}
++
++	off = syms_off;
++	dyn->syms = llext_alloc_metadata(syms_size);
++	if (dyn->syms == NULL) {
++		return -ENOMEM;
++	}
++	ret = dyn_read(ldr, file_size, off, dyn->syms, syms_size);
++	if (ret != 0) {
++		return ret;
++	}
++	dyn->nsyms = nsyms;
++
++	dyn->strs = llext_alloc_metadata(tags->strsz);
++	if (dyn->strs == NULL) {
++		return -ENOMEM;
++	}
++	ret = dyn_read(ldr, file_size, strs_off, dyn->strs, tags->strsz);
++	if (ret != 0) {
++		return ret;
++	}
++	dyn->strsz = tags->strsz;
++	if (dyn->strs[dyn->strsz - 1] != '\0') {
++		return -ENOEXEC;
++	}
++
++	if (tags->hash != 0) {
++		dyn->hash = llext_alloc_metadata(hash_size);
++		if (dyn->hash == NULL) {
++			return -ENOMEM;
++		}
++		ret = dyn_read(ldr, file_size, hash_off, dyn->hash, hash_size);
++		if (ret != 0) {
++			return ret;
++		}
++		/* every bucket and chain entry names a symbol */
++		for (size_t i = 2; i < hash_size / sizeof(uint32_t); i++) {
++			if (dyn->hash[i] >= nsyms) {
++				return -ENOEXEC;
++			}
++		}
++	}
++
++	/* names in range; defined symbols inside the object */
++	for (elf_word i = 0; i < nsyms; i++) {
++		const elf_sym_t *sym = &dyn->syms[i];
++
++		if (sym->st_name >= dyn->strsz) {
++			return -ENOEXEC;
++		}
++		if ((i != 0) && (sym->st_shndx != SHN_UNDEF) && (sym->st_shndx != SHN_ABS) &&
++		    (ELF_ST_TYPE(sym->st_info) != STT_TLS) &&
++		    (llext_dyn_segment(dyn, sym->st_value, 0) == NULL)) {
++			return -ENOEXEC;
++		}
++	}
++
++	/* needed names and the soname are strings; a needed name is a bare name */
++	for (unsigned int i = 0; i < dyn->nneeded; i++) {
++		const char *name = llext_dyn_str(dyn, dyn->needed[i]);
++
++		if ((name == NULL) || (name[0] == '\0') ||
++		    (!IS_ENABLED(CONFIG_LLEXT_DYNAMIC_NEEDED_PATHS) && (strchr(name, '/') != NULL))) {
++			return -ENOEXEC;
++		}
++	}
++	if ((dyn->soname != 0) && (llext_dyn_str(dyn, dyn->soname) == NULL)) {
++		return -ENOEXEC;
++	}
++
++	return 0;
++}
++
++/* one relocation table: file-backed, whole entries, counted */
++static int dyn_reloc_table(const struct llext_dyn *dyn, elf_addr vaddr, elf_word size,
++			   size_t entsize, elf_word *offset, elf_word *count)
++{
++	if (vaddr == 0) {
++		if (size != 0) {
++			return -ENOEXEC;
++		}
++		*offset = 0;
++		*count = 0;
++
++		return 0;
++	}
++	if ((size == 0) || (size % entsize != 0) ||
++	    (llext_dyn_file_offset(dyn, vaddr, size, offset) != 0)) {
++		return -ENOEXEC;
++	}
++	*count = size / entsize;
++
++	return 0;
++}
++
++/*
++ * The relocation tables, then every relocation once: it writes a pointer
++ * into a file-backed writable segment, names a symbol in range, and is of a
++ * kind the architecture knows.
++ */
++static int dyn_parse_relocs(struct llext_loader *ldr, struct llext_dyn *dyn,
++			    const struct dyn_tags *tags)
++{
++	int ret;
++
++	if ((tags->rela != 0) && (tags->rel != 0)) {
++		return -ENOEXEC;
++	}
++	if (tags->rel != 0) {
++		if (tags->relent != sizeof(elf_rel_t)) {
++			return -ENOEXEC;
++		}
++		dyn->rel_no_addend = true;
++		ret = dyn_reloc_table(dyn, tags->rel, tags->relsz, sizeof(elf_rel_t),
++				      &dyn->rela_offset, &dyn->rela_count);
++	} else {
++		if ((tags->rela != 0) && (tags->relaent != sizeof(elf_rela_t))) {
++			return -ENOEXEC;
++		}
++		ret = dyn_reloc_table(dyn, tags->rela, tags->relasz, sizeof(elf_rela_t),
++				      &dyn->rela_offset, &dyn->rela_count);
++	}
++	if (ret != 0) {
++		return ret;
++	}
++	if (tags->jmprel != 0) {
++		if (tags->pltrel == DT_REL) {
++			dyn->plt_no_addend = true;
++		} else if (tags->pltrel != DT_RELA) {
++			return -ENOEXEC;
++		}
++	}
++	ret = dyn_reloc_table(dyn, tags->jmprel, tags->pltrelsz,
++			      dyn->plt_no_addend ? sizeof(elf_rel_t) : sizeof(elf_rela_t),
++			      &dyn->jmprel_offset, &dyn->jmprel_count);
++	if (ret != 0) {
++		return ret;
++	}
++
++	struct llext_dyn_reloc_iter it = {0};
++
++	for (elf_word i = 0; i < dyn->rela_count + dyn->jmprel_count; i++) {
++		struct llext_dyn_rel rel;
++		const struct llext_dyn_segment *seg;
++		elf_word off;
++
++		ret = llext_dyn_reloc_next(ldr, dyn, &it, i, &rel);
++		if (ret != 0) {
++			return ret;
++		}
++		switch (arch_elf_dyn_reloc_kind(rel.type)) {
++		case LLEXT_DYN_RELOC_NONE:
++			continue;
++		case LLEXT_DYN_RELOC_RELATIVE:
++			break;
++		case LLEXT_DYN_RELOC_SYMBOL:
++		case LLEXT_DYN_RELOC_JUMP_SLOT:
++			if ((rel.sym == 0) || (rel.sym >= dyn->nsyms)) {
++				return -ENOEXEC;
++			}
++			break;
++		default:
++			return -ENOEXEC;
++		}
++		/* into a writable segment's file bytes, whole */
++		seg = llext_dyn_segment(dyn, rel.offset, sizeof(elf_addr));
++		if ((seg == NULL) || ((seg->flags & PF_W) == 0) ||
++		    (llext_dyn_file_offset(dyn, rel.offset, sizeof(elf_addr), &off) != 0)) {
++			return -ENOEXEC;
++		}
++	}
++
++	/* the constructor and destructor arrays are pointer arrays in the object */
++	if ((dyn->init_array != 0) || (tags->init_arraysz != 0)) {
++		if ((dyn->init_array == 0) || (tags->init_arraysz % sizeof(elf_addr) != 0) ||
++		    (llext_dyn_segment(dyn, dyn->init_array, tags->init_arraysz) == NULL)) {
++			return -ENOEXEC;
++		}
++		dyn->init_count = tags->init_arraysz / sizeof(elf_addr);
++	}
++	if ((dyn->fini_array != 0) || (tags->fini_arraysz != 0)) {
++		if ((dyn->fini_array == 0) || (tags->fini_arraysz % sizeof(elf_addr) != 0) ||
++		    (llext_dyn_segment(dyn, dyn->fini_array, tags->fini_arraysz) == NULL)) {
++			return -ENOEXEC;
++		}
++		dyn->fini_count = tags->fini_arraysz / sizeof(elf_addr);
++	}
++	if (((dyn->init != 0) && (llext_dyn_segment(dyn, dyn->init, 1) == NULL)) ||
++	    ((dyn->fini != 0) && (llext_dyn_segment(dyn, dyn->fini, 1) == NULL))) {
++		return -ENOEXEC;
++	}
++
++	return 0;
++}
++
++int llext_dyn_parse(struct llext_loader *ldr, size_t file_size, struct llext_dyn *dyn)
++{
++	struct dyn_tags tags;
++	elf_word dynamic_off;
++	elf_word dynamic_size;
++	int ret;
++
++	const char *stage = "header";
++
++	memset(dyn, 0, sizeof(*dyn));
++
++	ret = dyn_parse_ehdr(ldr, file_size, dyn);
++	if (ret == 0) {
++		stage = "program headers";
++		ret = dyn_parse_phdrs(ldr, file_size, dyn, &dynamic_off, &dynamic_size);
++	}
++	if (ret == 0) {
++		stage = "dynamic section";
++		ret = dyn_parse_dynamic(ldr, file_size, dyn, dynamic_off, dynamic_size, &tags);
++	}
++	if (ret == 0) {
++		stage = "tables";
++		ret = dyn_parse_tables(ldr, file_size, dyn, &tags);
++	}
++	if (ret == 0) {
++		stage = "relocations";
++		ret = dyn_parse_relocs(ldr, dyn, &tags);
++	}
++	if (ret != 0) {
++		LOG_DBG("rejected at the %s: %d", stage, ret);
++		llext_dyn_free(dyn);
++	}
++
++	return ret;
++}
+diff --git a/tests/subsys/llext/dynamic/CMakeLists.txt b/tests/subsys/llext/dynamic/CMakeLists.txt
+index 551a9b4f589..f07eaa752a6 100644
+--- a/tests/subsys/llext/dynamic/CMakeLists.txt
++++ b/tests/subsys/llext/dynamic/CMakeLists.txt
+@@ -5,6 +5,9 @@ cmake_minimum_required(VERSION 3.28.0)
+ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+ project(llext_dynamic)
+ 
++# the test calls the architecture's relocation classifier directly
++target_include_directories(app PRIVATE ${ZEPHYR_BASE}/kernel/include ${ARCH_DIR}/${ARCH}/include)
++
+ target_sources(app PRIVATE src/main.c)
+ 
+ # The corpus: a dependency-free shared object, and one that needs it.
+@@ -23,3 +26,14 @@ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libdep.so
+   ${ZEPHYR_BINARY_DIR}/include/generated/libdep.inc)
+ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libuser.so
+   ${ZEPHYR_BINARY_DIR}/include/generated/libuser.inc)
++
++# Malformed variants of libuser.so, one per thing the parser must refuse.
++set(bad_elf_inc ${ZEPHYR_BINARY_DIR}/include/generated/bad_elf.inc)
++add_custom_command(
++  OUTPUT ${bad_elf_inc}
++  COMMAND ${PYTHON_EXECUTABLE} ${PROJECT_SOURCE_DIR}/gen_bad_elf.py
++          ${PROJECT_BINARY_DIR}/llext/libuser.so ${bad_elf_inc}
++  DEPENDS ${PROJECT_BINARY_DIR}/llext/libuser.so ${PROJECT_SOURCE_DIR}/gen_bad_elf.py
++)
++add_custom_target(bad_elf_gen DEPENDS ${bad_elf_inc})
++add_dependencies(app bad_elf_gen)
+diff --git a/tests/subsys/llext/dynamic/gen_bad_elf.py b/tests/subsys/llext/dynamic/gen_bad_elf.py
+new file mode 100755
+index 00000000000..109327a51fd
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/gen_bad_elf.py
+@@ -0,0 +1,256 @@
++#!/usr/bin/env python3
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""Emit malformed variants of a shared object as a C include file.
++
++Each variant is a copy of the input with one thing wrong, named for what is
++wrong, together with the error the parser is expected to return for it. The
++output defines one byte array per variant and a BAD_ELF_LIST(X) macro that
++lists them.
++"""
++
++import argparse
++import struct
++
++from elftools.elf.elffile import ELFFile
++
++PT_NULL, PT_TLS = 0, 7
++PF_X, PF_W = 1, 2
++DT_TEXTREL = 22
++DF_TEXTREL = 4
++
++
++class Elf:
++    """The input, with offsets of the things the mutations touch."""
++
++    def __init__(self, path):
++        with open(path, "rb") as f:
++            self.data = bytearray(f.read())
++            f.seek(0)
++            elf = ELFFile(f)
++            self.le = elf.little_endian
++            self.bits = elf.elfclass
++            self.phoff = elf["e_phoff"]
++            self.phentsize = elf["e_phentsize"]
++            self.phnum = elf["e_phnum"]
++            self.phdrs = [dict(s.header) for s in elf.iter_segments()]
++            # everything below is read while the file is open: the objects read lazily
++            dynamic = elf.get_section_by_name(".dynamic")
++            dyn_off = dynamic["sh_offset"]
++            dyn_entsize = dynamic["sh_entsize"]
++            self.dyn_offsets = {}
++            self.dynstr_table = {}
++            for i, tag in enumerate(dynamic.iter_tags()):
++                self.dyn_offsets.setdefault(tag.entry.d_tag, dyn_off + i * dyn_entsize)
++                if tag.entry.d_tag == "DT_NEEDED":
++                    self.dynstr_table[tag.needed] = tag.entry.d_val
++            self.dynsym = dict(elf.get_section_by_name(".dynsym").header)
++            self.dynstr = dict(elf.get_section_by_name(".dynstr").header)
++            self.hash = dict(elf.get_section_by_name(".hash").header)
++            self.rela_dyn = dict(elf.get_section_by_name(".rela.dyn").header)
++            self.rela_plt = dict(elf.get_section_by_name(".rela.plt").header)
++            self.text = dict(elf.get_section_by_name(".text").header)
++
++    def end(self):
++        return "<" if self.le else ">"
++
++    def truncate(self, size):
++        del self.data[size:]
++
++    def word(self):
++        return "I" if self.bits == 32 else "Q"
++
++    def pack(self, fmt, off, value):
++        struct.pack_into(self.end() + fmt, self.data, off, value)
++
++    def unpack(self, fmt, off):
++        return struct.unpack_from(self.end() + fmt, self.data, off)[0]
++
++    # program header field offsets
++    def ph(self, index, field):
++        if self.bits == 64:
++            layout = {"p_type": (0, "I"), "p_flags": (4, "I"), "p_offset": (8, "Q"),
++                      "p_vaddr": (16, "Q"), "p_filesz": (32, "Q"), "p_memsz": (40, "Q")}
++        else:
++            layout = {"p_type": (0, "I"), "p_offset": (4, "I"), "p_vaddr": (8, "I"),
++                      "p_filesz": (16, "I"), "p_memsz": (20, "I"), "p_flags": (24, "I")}
++        at, fmt = layout[field]
++        return self.phoff + index * self.phentsize + at, fmt
++
++    def set_ph(self, index, field, value):
++        off, fmt = self.ph(index, field)
++        self.pack(fmt, off, value)
++
++    def get_ph(self, index, field):
++        off, fmt = self.ph(index, field)
++        return self.unpack(fmt, off)
++
++    def ph_index(self, p_type, flags=None):
++        """Index of the first program header of a type (a pyelftools name) with the flags."""
++        for i, p in enumerate(self.phdrs):
++            if p["p_type"] == p_type and (flags is None or (p["p_flags"] & flags) == flags):
++                return i
++        raise SystemExit(f"no program header of type {p_type}")
++
++    # dynamic entry offsets
++    def dyn(self, tag_name):
++        if tag_name not in self.dyn_offsets:
++            raise SystemExit(f"no dynamic entry {tag_name}")
++        return self.dyn_offsets[tag_name]
++
++    def set_dyn_tag(self, tag_name, new_tag):
++        self.pack(self.word(), self.dyn(tag_name), new_tag)
++
++    def set_dyn_val(self, tag_name, value):
++        self.pack(self.word(), self.dyn(tag_name) + self.wordsize(), value)
++
++    def get_dyn_val(self, tag_name):
++        return self.unpack(self.word(), self.dyn(tag_name) + self.wordsize())
++
++    def wordsize(self):
++        return 4 if self.bits == 32 else 8
++
++
++def ehdr_mutations(e):
++    """Mutations of the ELF header."""
++    yield "trunc_ehdr", "-ENOEXEC", lambda: e.truncate(40)
++    yield "not_elf", "-ENOEXEC", lambda: e.pack("B", 1, ord("Z"))
++    yield "wrong_class", "-ENOEXEC", lambda: e.pack("B", 4, 3 - e.bits // 32)
++    yield "wrong_data", "-ENOEXEC", lambda: e.pack("B", 5, 2 if e.le else 1)
++    yield "et_exec", "-ENOEXEC", lambda: e.pack("H", 16, 2)
++    yield "wrong_machine", "-ENOEXEC", lambda: e.pack("H", 18, 0x1234)
++    yield "phentsize", "-ENOEXEC", lambda: e.pack("H", 54 if e.bits == 64 else 42, e.phentsize + 8)
++    yield "phnum_huge", "-ENOEXEC", lambda: e.pack("H", 56 if e.bits == 64 else 44, 0xFFFF)
++    yield "phnum_zero", "-ENOEXEC", lambda: e.pack("H", 56 if e.bits == 64 else 44, 0)
++    yield "phoff_oob", "-ENOEXEC", lambda: e.pack(e.word(), 32 if e.bits == 64 else 28, len(e.data))
++
++
++def phdr_mutations(e):
++    """Mutations of the program headers."""
++    text = e.ph_index("PT_LOAD", PF_X)
++    rw = e.ph_index("PT_LOAD", PF_W)
++    dyn = e.ph_index("PT_DYNAMIC")
++    stack = e.ph_index("PT_GNU_STACK")
++    yield "load_offset_oob", "-ENOEXEC", lambda: e.set_ph(text, "p_offset", len(e.data))
++    yield "load_filesz_gt_memsz", "-ENOEXEC", lambda: e.set_ph(
++        rw, "p_memsz", e.get_ph(rw, "p_filesz") - 1)
++    yield "load_misaligned", "-ENOEXEC", lambda: e.set_ph(
++        text, "p_vaddr", e.get_ph(text, "p_vaddr") + 16)
++    yield "load_overlap", "-ENOEXEC", lambda: e.set_ph(rw, "p_vaddr", e.get_ph(text, "p_vaddr"))
++    yield "load_wx", "-ENOEXEC", lambda: e.set_ph(text, "p_flags", e.get_ph(text, "p_flags") | PF_W)
++    yield "rw_too_big", "-E2BIG", lambda: e.set_ph(rw, "p_memsz", 0x7FFFF000)
++    yield "stack_exec", "-ENOEXEC", lambda: e.set_ph(
++        stack, "p_flags", e.get_ph(stack, "p_flags") | PF_X)
++    yield "tls", "-ENOEXEC", lambda: e.set_ph(stack, "p_type", PT_TLS)
++    yield "no_dynamic", "-ENOEXEC", lambda: e.set_ph(dyn, "p_type", PT_NULL)
++    yield "dynamic_oob", "-ENOEXEC", lambda: e.set_ph(
++        dyn, "p_vaddr", e.get_ph(rw, "p_vaddr") + e.get_ph(rw, "p_memsz") + 0x1000)
++    yield "dynamic_odd_size", "-ENOEXEC", lambda: e.set_ph(
++        dyn, "p_filesz", e.get_ph(dyn, "p_filesz") - 1)
++
++
++def dynamic_mutations(e):
++    """Mutations of the dynamic section and the tables it names."""
++    yield "textrel_flag", "-ENOEXEC", lambda: e.set_dyn_val(
++        "DT_FLAGS", e.get_dyn_val("DT_FLAGS") | DF_TEXTREL)
++    yield "textrel_tag", "-ENOEXEC", lambda: e.set_dyn_tag("DT_FLAGS", DT_TEXTREL)
++    yield "syment", "-ENOEXEC", lambda: e.set_dyn_val("DT_SYMENT", 1)
++    yield "strsz_oob", "-ENOEXEC", lambda: e.set_dyn_val("DT_STRSZ", 0x10000000)
++    yield "strsz_zero", "-ENOEXEC", lambda: e.set_dyn_val("DT_STRSZ", 0)
++    yield "strtab_oob", "-ENOEXEC", lambda: e.set_dyn_val("DT_STRTAB", 0x7FFFFFF0)
++    yield "strtab_no_nul", "-ENOEXEC", lambda: e.pack(
++        "B", e.dynstr["sh_offset"] + e.dynstr["sh_size"] - 1, ord("x"))
++    yield "no_strtab", "-ENOEXEC", lambda: e.set_dyn_tag("DT_STRTAB", 0x6FFFFFF0)
++    yield "hash_nbucket_zero", "-ENOEXEC", lambda: e.pack("I", e.hash["sh_offset"], 0)
++    yield "hash_nbucket_huge", "-ENOEXEC", lambda: e.pack("I", e.hash["sh_offset"], 0x7FFFFFFF)
++    yield "hash_chain_oob", "-ENOEXEC", lambda: e.pack(
++        "I", e.hash["sh_offset"] + 8, e.hash["sh_size"] * 8)
++    yield "sym_name_oob", "-ENOEXEC", lambda: e.pack(
++        "I", e.dynsym["sh_offset"] + e.dynsym["sh_entsize"], e.dynstr["sh_size"] + 16)
++    yield "needed_slash", "-ENOEXEC", lambda: e.pack(
++        "B", e.dynstr["sh_offset"] + next(iter(e.dynstr_table.values())) + 3, ord("/"))
++
++
++def sym_value_oob(e):
++    """Point the first defined dynamic symbol outside the object."""
++    entsize = e.dynsym["sh_entsize"]
++    for i in range(1, e.dynsym["sh_size"] // entsize):
++        off = e.dynsym["sh_offset"] + i * entsize
++        shndx = e.unpack("H", off + (6 if e.bits == 64 else 14))
++        if shndx != 0:
++            e.pack(e.word(), off + (8 if e.bits == 64 else 4), 0x7FFFF000)
++            return
++    raise SystemExit("no defined dynamic symbol")
++
++
++def rela_mutations(e):
++    """Mutations of the relocation tables."""
++    text_vaddr = e.text["sh_addr"]
++
++    def rela(table, index):
++        return table["sh_offset"] + index * table["sh_entsize"]
++
++    def set_r_offset(table, value):
++        e.pack(e.word(), rela(table, 0), value)
++
++    def set_r_info(table, sym, rtype):
++        if e.bits == 64:
++            e.pack("Q", rela(table, 0) + 8, (sym << 32) | rtype)
++        else:
++            e.pack("I", rela(table, 0) + 4, (sym << 8) | rtype)
++
++    def r_type(table):
++        if e.bits == 64:
++            return e.unpack("Q", rela(table, 0) + 8) & 0xFFFFFFFF
++        return e.unpack("I", rela(table, 0) + 4) & 0xFF
++
++    nsyms = e.dynsym["sh_size"] // e.dynsym["sh_entsize"]
++    yield "sym_value_oob", "-ENOEXEC", lambda: sym_value_oob(e)
++    yield "rela_into_text", "-ENOEXEC", lambda: set_r_offset(e.rela_dyn, text_vaddr)
++    yield "rela_offset_oob", "-ENOEXEC", lambda: set_r_offset(e.rela_dyn, 0x7FFFF000)
++    yield "rela_type_bad", "-ENOEXEC", lambda: set_r_info(e.rela_dyn, 0, 0x7FFF)
++    yield "plt_sym_oob", "-ENOEXEC", lambda: set_r_info(e.rela_plt, nsyms, r_type(e.rela_plt))
++    yield "plt_sym_zero", "-ENOEXEC", lambda: set_r_info(e.rela_plt, 0, r_type(e.rela_plt))
++    yield "rela_odd_size", "-ENOEXEC", lambda: e.set_dyn_val(
++        "DT_RELASZ", e.get_dyn_val("DT_RELASZ") - 1)
++    yield "rela_oob", "-ENOEXEC", lambda: e.set_dyn_val("DT_RELA", 0x7FFFF000)
++    yield "jmprel_oob", "-ENOEXEC", lambda: e.set_dyn_val("DT_JMPREL", 0x7FFFF000)
++    yield "pltrel_bad", "-ENOEXEC", lambda: e.set_dyn_val("DT_PLTREL", 99)
++
++
++def emit(out, name, data):
++    out.write(f"static const uint8_t bad_elf_{name}[] __aligned(8) = {{\n")
++    for i in range(0, len(data), 16):
++        out.write("\t" + ",".join(f"0x{b:02x}" for b in data[i:i + 16]) + ",\n")
++    out.write("};\n\n")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
++    parser.add_argument("input", help="a shared object the parser accepts")
++    parser.add_argument("output", help="C include file to write")
++    args = parser.parse_args()
++
++    names = []
++    with open(args.output, "w") as out:
++        out.write("/* generated by gen_bad_elf.py: malformed variants of "
++                  f"{args.input.rsplit('/', 1)[-1]} */\n\n")
++        for group in (ehdr_mutations, phdr_mutations, dynamic_mutations, rela_mutations):
++            for name, err, _ in group(Elf(args.input)):
++                # each variant starts from a fresh copy, with the mutation bound to it
++                e = Elf(args.input)
++                for n, _, mutate in group(e):
++                    if n == name:
++                        mutate()
++                        break
++                emit(out, name, e.data)
++                names.append((name, err))
++        out.write("#define BAD_ELF_LIST(X) \\\n")
++        for name, err in names:
++            out.write(f"\tX({name}, {err}) \\\n")
++        out.write("\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/subsys/llext/dynamic/prj.conf b/tests/subsys/llext/dynamic/prj.conf
+index 25b1c26984f..b868ce575d4 100644
+--- a/tests/subsys/llext/dynamic/prj.conf
++++ b/tests/subsys/llext/dynamic/prj.conf
+@@ -1,4 +1,7 @@
+ CONFIG_ZTEST=y
+ CONFIG_LLEXT=y
+ CONFIG_LLEXT_TYPE_ELF_SHAREDLIB=y
++CONFIG_LLEXT_DYNAMIC=y
+ CONFIG_LLEXT_HEAP_SIZE=64
++CONFIG_MAIN_STACK_SIZE=4096
++CONFIG_ZTEST_STACK_SIZE=4096
+diff --git a/tests/subsys/llext/dynamic/src/libuser.c b/tests/subsys/llext/dynamic/src/libuser.c
+index f900a63087c..f954a21db91 100644
+--- a/tests/subsys/llext/dynamic/src/libuser.c
++++ b/tests/subsys/llext/dynamic/src/libuser.c
+@@ -4,12 +4,17 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-/* A shared object that needs libdep: a GOT entry and a PLT slot per import. */
++/* A shared object that needs libdep: a GOT entry and a PLT slot per import, relocated data. */
+ 
+ extern int dep_add(int a, int b);
+ extern int dep_counter;
+ 
++static int user_calls;
++int *user_pointer = &user_calls;           /* an R_*_RELATIVE in .data */
++
+ int user_twice(int a)
+ {
+-	return dep_add(a, a) + dep_counter * 0;
++	(*user_pointer)++;
++	dep_counter += 1;                  /* a GOT entry: R_*_GLOB_DAT */
++	return dep_add(a, a);              /* a PLT slot: R_*_JUMP_SLOT */
+ }
+diff --git a/tests/subsys/llext/dynamic/src/main.c b/tests/subsys/llext/dynamic/src/main.c
+index f12a3bf0010..de2228db02b 100644
+--- a/tests/subsys/llext/dynamic/src/main.c
++++ b/tests/subsys/llext/dynamic/src/main.c
+@@ -4,10 +4,22 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-#include <zephyr/ztest.h>
++/*
++ * The parser of position-independent shared objects, against a corpus built
++ * by this build: two shared objects, one needing the other, and the
++ * malformed variants of the second that gen_bad_elf.py emits, each of which
++ * the parser must refuse with the error the script names.
++ */
++
++#include <errno.h>
+ #include <string.h>
+ 
++#include <zephyr/kernel.h>
++#include <zephyr/llext/buf_loader.h>
++#include <zephyr/llext/dynamic.h>
+ #include <zephyr/llext/elf.h>
++#include <zephyr/llext/llext_internal.h>
++#include <zephyr/ztest.h>
+ 
+ static const uint8_t libdep_so[] __aligned(8) = {
+ #include "libdep.inc"
+@@ -17,8 +29,47 @@ static const uint8_t libuser_so[] __aligned(8) = {
+ #include "libuser.inc"
+ };
+ 
++#include "bad_elf.inc"
++
++struct bad_elf {
++	const char *name;
++	int err;
++	const uint8_t *data;
++	size_t len;
++};
++
++#define BAD_ELF_ENTRY(_name, _err) {#_name, _err, bad_elf_##_name, sizeof(bad_elf_##_name)},
++static const struct bad_elf bad_elfs[] = {BAD_ELF_LIST(BAD_ELF_ENTRY)};
++
++/* parse @a data as a dynamic object; the loader is prepared and finalized around it */
++static int parse(const uint8_t *data, size_t len, struct llext_dyn *dyn)
++{
++	struct llext_buf_loader bl = LLEXT_PERSISTENT_BUF_LOADER(data, len);
++	int ret;
++
++	if (bl.loader.prepare != NULL) {
++		zassert_ok(bl.loader.prepare(&bl.loader));
++	}
++	ret = llext_dyn_parse(&bl.loader, len, dyn);
++	if (bl.loader.finalize != NULL) {
++		bl.loader.finalize(&bl.loader);
++	}
++
++	return ret;
++}
++
++/* parse an object the parser must accept */
++static void parse_ok(const uint8_t *data, size_t len, struct llext_dyn *dyn)
++{
++	int ret = parse(data, len, dyn);
++
++	zassert_ok(ret, "parse failed: %d", ret);
++}
++
++#define PAGE (IS_ENABLED(CONFIG_MMU) ? CONFIG_MMU_PAGE_SIZE : sizeof(void *))
++
+ /* the corpus is two shared objects of this build's class and machine */
+-ZTEST(llext_dynamic, test_llext_corpus)
++static void parse_corpus_shape(void)
+ {
+ 	const elf_ehdr_t *dep = (const elf_ehdr_t *)libdep_so;
+ 	const elf_ehdr_t *user = (const elf_ehdr_t *)libuser_so;
+@@ -28,9 +79,288 @@ ZTEST(llext_dynamic, test_llext_corpus)
+ 	zassert_equal(dep->e_type, ET_DYN);
+ 	zassert_equal(user->e_type, ET_DYN);
+ 	zassert_equal(dep->e_machine, user->e_machine);
+-	zassert_equal(dep->e_ident[4], sizeof(void *) == 8 ? 2 : 1);
+-	zassert_true(dep->e_phnum > 0);
+-	zassert_true(user->e_phnum > 0);
++	zassert_equal(dep->e_ident[EI_CLASS], IS_ENABLED(CONFIG_64BIT) ? ELFCLASS64 : ELFCLASS32);
++}
++
++/* what the parser reads off a well-formed object */
++static void parse_good(void)
++{
++	struct llext_dyn dyn;
++	bool text = false;
++	bool data = false;
++
++	parse_ok(libdep_so, sizeof(libdep_so), &dyn);
++	zassert_equal(dyn.nneeded, 0);
++	zassert_str_equal(llext_dyn_str(&dyn, dyn.soname), "libdep.so");
++	zassert_true(dyn.nload >= 2, "%u segments", dyn.nload);
++	for (unsigned int i = 0; i < dyn.nload; i++) {
++		const struct llext_dyn_segment *seg = &dyn.load[i];
++
++		zassert_equal((seg->vaddr - seg->offset) % PAGE, 0);
++		zassert_true(seg->filesz <= seg->memsz);
++		zassert_not_equal(seg->flags & (PF_W | PF_X), PF_W | PF_X);
++		text = text || ((seg->flags & PF_X) != 0);
++		data = data || ((seg->flags & PF_W) != 0);
++		if (i > 0) {
++			zassert_true(seg->vaddr >= dyn.load[i - 1].vaddr + dyn.load[i - 1].memsz);
++		}
++	}
++	zassert_true(text && data, "no text or no data segment");
++	zassert_true(dyn.rw_size > 0);
++	zassert_true(dyn.vaddr_end > 0);
++	zassert_equal(dyn.vaddr_end % PAGE, 0);
++	zassert_true(dyn.relro_size > 0, "no RELRO");
++	zassert_not_null(dyn.hash, "no hash table");
++	zassert_true(dyn.nsyms > 1);
++	zassert_true(dyn.strsz > 1);
++	zassert_equal(dyn.strs[dyn.strsz - 1], '\0');
++	zassert_true(dyn.rela_count > 0, "no relocations");
++	zassert_equal(dyn.interp_len, 0);
++	zassert_true((dyn.flags & DF_BIND_NOW) != 0, "not bound at load");
++	zassert_equal(dyn.flags & DF_TEXTREL, 0);
++	llext_dyn_free(&dyn);
++
++	parse_ok(libuser_so, sizeof(libuser_so), &dyn);
++	zassert_equal(dyn.nneeded, 1);
++	zassert_str_equal(llext_dyn_str(&dyn, dyn.needed[0]), "libdep.so");
++	zassert_str_equal(llext_dyn_str(&dyn, dyn.soname), "libuser.so");
++	zassert_true(dyn.jmprel_count > 0, "no PLT relocations");
++	llext_dyn_free(&dyn);
++}
++
++/* every malformed variant is refused with the error named for it, and leaves nothing behind */
++static void parse_bad(void)
++{
++	for (size_t i = 0; i < ARRAY_SIZE(bad_elfs); i++) {
++		struct llext_dyn dyn;
++		int ret = parse(bad_elfs[i].data, bad_elfs[i].len, &dyn);
++
++		zassert_equal(ret, bad_elfs[i].err, "%s: %d, expected %d", bad_elfs[i].name, ret,
++			      bad_elfs[i].err);
++		zassert_is_null(dyn.syms, "%s: tables kept", bad_elfs[i].name);
++		zassert_is_null(dyn.strs, "%s: tables kept", bad_elfs[i].name);
++		zassert_is_null(dyn.hash, "%s: tables kept", bad_elfs[i].name);
++	}
++}
++
++static uint8_t fuzz_buf[sizeof(libuser_so)];
++
++/* random damage anywhere in the object is refused or survived, never fatal */
++static void parse_fuzz(void)
++{
++	uint32_t seed = 0x5eed1234;
++	int accepted = 0;
++
++	for (int round = 0; round < 256; round++) {
++		struct llext_dyn dyn;
++		int flips;
++
++		memcpy(fuzz_buf, libuser_so, sizeof(fuzz_buf));
++		seed = seed * 1664525U + 1013904223U;
++		flips = 1 + (seed >> 28) % 4;
++		for (int f = 0; f < flips; f++) {
++			seed = seed * 1664525U + 1013904223U;
++			fuzz_buf[(seed >> 8) % sizeof(fuzz_buf)] ^= (uint8_t)(seed >> 24) | 1U;
++		}
++		if (parse(fuzz_buf, sizeof(fuzz_buf), &dyn) == 0) {
++			struct llext_buf_loader bl =
++				LLEXT_PERSISTENT_BUF_LOADER(fuzz_buf, sizeof(fuzz_buf));
++			struct llext_dyn_rel rel;
++
++			/* an accepted object answers every query without harm */
++			(void)llext_dyn_sym(&dyn, "user_twice");
++			(void)llext_dyn_sym(&dyn, "no such symbol");
++			for (elf_word i = 0; i < dyn.rela_count + dyn.jmprel_count; i++) {
++				zassert_ok(llext_dyn_reloc(&bl.loader, &dyn, i, &rel));
++			}
++			llext_dyn_free(&dyn);
++			accepted++;
++		}
++	}
++	TC_PRINT("fuzz: %d of 256 damaged objects accepted\n", accepted);
++}
++
++ZTEST(llext_dynamic, test_llext_dyn_parse)
++{
++	parse_corpus_shape();
++	parse_good();
++	parse_bad();
++	parse_fuzz();
++}
++
++ZTEST(llext_dynamic, test_llext_dyn_free)
++{
++	struct llext_dyn dyn;
++
++	parse_ok(libdep_so, sizeof(libdep_so), &dyn);
++	zassert_not_null(dyn.syms);
++	llext_dyn_free(&dyn);
++	zassert_is_null(dyn.syms);
++	zassert_is_null(dyn.strs);
++	zassert_is_null(dyn.hash);
++	zassert_equal(dyn.nsyms, 0);
++	/* twice is harmless */
++	llext_dyn_free(&dyn);
++}
++
++ZTEST(llext_dynamic, test_llext_dyn_str)
++{
++	struct llext_dyn dyn;
++
++	parse_ok(libdep_so, sizeof(libdep_so), &dyn);
++	zassert_str_equal(llext_dyn_str(&dyn, 0), "");
++	zassert_not_null(llext_dyn_str(&dyn, dyn.strsz - 1));
++	zassert_is_null(llext_dyn_str(&dyn, dyn.strsz));
++	zassert_is_null(llext_dyn_str(&dyn, (elf_word)-1));
++	llext_dyn_free(&dyn);
++	zassert_is_null(llext_dyn_str(&dyn, 0));
++}
++
++ZTEST(llext_dynamic, test_llext_dyn_sym)
++{
++	struct llext_dyn dyn;
++	const elf_sym_t *sym;
++	uint32_t *hash;
++
++	parse_ok(libdep_so, sizeof(libdep_so), &dyn);
++	for (int pass = 0; pass < 2; pass++) {
++		/* through the hash table, then by scanning */
++		sym = llext_dyn_sym(&dyn, "dep_add");
++		zassert_not_null(sym, "dep_add not found (pass %d)", pass);
++		zassert_equal(ELF_ST_TYPE(sym->st_info), STT_FUNC);
++		zassert_not_null(llext_dyn_segment(&dyn, sym->st_value, 1));
++		sym = llext_dyn_sym(&dyn, "dep_counter");
++		zassert_not_null(sym, "dep_counter not found (pass %d)", pass);
++		zassert_equal(ELF_ST_TYPE(sym->st_info), STT_OBJECT);
++		zassert_true((llext_dyn_segment(&dyn, sym->st_value, sym->st_size)->flags & PF_W) !=
++			     0);
++		zassert_is_null(llext_dyn_sym(&dyn, "dep_hidden"), "a static symbol (pass %d)", pass);
++		zassert_is_null(llext_dyn_sym(&dyn, "no_such_symbol"));
++		zassert_is_null(llext_dyn_sym(&dyn, ""));
++		hash = dyn.hash;
++		dyn.hash = NULL;
++	}
++	dyn.hash = hash;
++	llext_dyn_free(&dyn);
++
++	/* an import is not a definition */
++	parse_ok(libuser_so, sizeof(libuser_so), &dyn);
++	zassert_not_null(llext_dyn_sym(&dyn, "user_twice"));
++	zassert_is_null(llext_dyn_sym(&dyn, "dep_add"));
++	llext_dyn_free(&dyn);
++}
++
++ZTEST(llext_dynamic, test_llext_dyn_segment)
++{
++	struct llext_dyn dyn;
++	const struct llext_dyn_segment *seg;
++	const struct llext_dyn_segment *last;
++
++	parse_ok(libdep_so, sizeof(libdep_so), &dyn);
++	last = &dyn.load[dyn.nload - 1];
++	seg = llext_dyn_segment(&dyn, dyn.load[0].vaddr, 1);
++	zassert_equal(seg, &dyn.load[0]);
++	zassert_equal(llext_dyn_segment(&dyn, dyn.load[0].vaddr, dyn.load[0].memsz), &dyn.load[0]);
++	zassert_is_null(llext_dyn_segment(&dyn, dyn.load[0].vaddr, dyn.load[0].memsz + 1));
++	zassert_is_null(llext_dyn_segment(&dyn, last->vaddr + last->memsz, 1));
++	zassert_is_null(llext_dyn_segment(&dyn, dyn.vaddr_end, 1));
++	zassert_is_null(llext_dyn_segment(&dyn, (elf_addr)-1, 1));
++	llext_dyn_free(&dyn);
++}
++
++ZTEST(llext_dynamic, test_llext_dyn_file_offset)
++{
++	struct llext_dyn dyn;
++	const struct llext_dyn_segment *rw = NULL;
++	elf_word off;
++
++	parse_ok(libdep_so, sizeof(libdep_so), &dyn);
++	for (unsigned int i = 0; i < dyn.nload; i++) {
++		if ((dyn.load[i].flags & PF_W) != 0) {
++			rw = &dyn.load[i];
++		}
++	}
++	zassert_not_null(rw);
++	zassert_ok(llext_dyn_file_offset(&dyn, rw->vaddr, rw->filesz, &off));
++	zassert_equal(off, rw->offset);
++	zassert_ok(llext_dyn_file_offset(&dyn, rw->vaddr + 8, 8, &off));
++	zassert_equal(off, rw->offset + 8);
++	/* the zero-filled tail of a segment has no file bytes */
++	if (rw->memsz > rw->filesz) {
++		zassert_equal(llext_dyn_file_offset(&dyn, rw->vaddr + rw->filesz, 1, &off), -ENOEXEC);
++	}
++	zassert_equal(llext_dyn_file_offset(&dyn, rw->vaddr, rw->filesz + 1, &off), -ENOEXEC);
++	zassert_equal(llext_dyn_file_offset(&dyn, dyn.vaddr_end, 1, &off), -ENOEXEC);
++	llext_dyn_free(&dyn);
++}
++
++ZTEST(llext_dynamic, test_llext_dyn_reloc)
++{
++	struct llext_buf_loader bl = LLEXT_PERSISTENT_BUF_LOADER(libuser_so, sizeof(libuser_so));
++	struct llext_dyn dyn;
++	struct llext_dyn_rel rel;
++	int kinds[LLEXT_DYN_RELOC_UNSUPPORTED + 1] = {0};
++	bool dep_add_slot = false;
++
++	zassert_ok(llext_dyn_parse(&bl.loader, sizeof(libuser_so), &dyn), "parse failed");
++	for (elf_word i = 0; i < dyn.rela_count + dyn.jmprel_count; i++) {
++		enum llext_dyn_reloc_kind kind;
++		const struct llext_dyn_segment *seg;
++
++		zassert_ok(llext_dyn_reloc(&bl.loader, &dyn, i, &rel));
++		kind = arch_elf_dyn_reloc_kind(rel.type);
++		kinds[kind]++;
++		zassert_true((kind == LLEXT_DYN_RELOC_RELATIVE) || (kind == LLEXT_DYN_RELOC_SYMBOL) ||
++			     (kind == LLEXT_DYN_RELOC_JUMP_SLOT), "relocation %u: type %u", (unsigned int)i,
++			     (unsigned int)rel.type);
++		seg = llext_dyn_segment(&dyn, rel.offset, sizeof(elf_addr));
++		zassert_not_null(seg);
++		zassert_true((seg->flags & PF_W) != 0, "relocation %u into a read-only segment",
++			     (unsigned int)i);
++		zassert_equal(rel.has_addend, IS_ENABLED(CONFIG_64BIT) || !IS_ENABLED(CONFIG_X86));
++		if (kind == LLEXT_DYN_RELOC_RELATIVE) {
++			zassert_equal(rel.sym, 0);
++		} else {
++			const elf_sym_t *sym;
++
++			zassert_true((rel.sym > 0) && (rel.sym < dyn.nsyms));
++			sym = &dyn.syms[rel.sym];
++			if (strcmp(llext_dyn_str(&dyn, sym->st_name), "dep_add") == 0) {
++				zassert_equal(sym->st_shndx, SHN_UNDEF, "dep_add is an import");
++				dep_add_slot = dep_add_slot || (kind == LLEXT_DYN_RELOC_JUMP_SLOT);
++			}
++		}
++		/* the PLT relocations come after the others */
++		if (i >= dyn.rela_count) {
++			zassert_equal(kind, LLEXT_DYN_RELOC_JUMP_SLOT);
++		}
++	}
++	zassert_true(kinds[LLEXT_DYN_RELOC_RELATIVE] > 0, "no relative relocation");
++	zassert_true(kinds[LLEXT_DYN_RELOC_JUMP_SLOT] > 0, "no jump slot");
++	zassert_true(dep_add_slot, "the call to dep_add has no jump slot");
++	zassert_equal(llext_dyn_reloc(&bl.loader, &dyn, dyn.rela_count + dyn.jmprel_count, &rel),
++		      -EINVAL);
++	llext_dyn_free(&dyn);
++}
++
++ZTEST(llext_dynamic, test_arch_elf_dyn_reloc_kind)
++{
++#if defined(CONFIG_X86)
++	const elf_word none = 0, relative = 8, glob_dat = 6, abs = 1, jump_slot = 7;
++#elif defined(CONFIG_ARM64)
++	const elf_word none = 256, relative = 1027, glob_dat = 1025, abs = 257, jump_slot = 1026;
++#elif defined(CONFIG_RISCV)
++	const elf_word none = 0, relative = 3, glob_dat = IS_ENABLED(CONFIG_64BIT) ? 2 : 1;
++	const elf_word abs = glob_dat, jump_slot = 5;
++#else
++#error "no expectations for this architecture"
++#endif
++	zassert_equal(arch_elf_dyn_reloc_kind(none), LLEXT_DYN_RELOC_NONE);
++	zassert_equal(arch_elf_dyn_reloc_kind(relative), LLEXT_DYN_RELOC_RELATIVE);
++	zassert_equal(arch_elf_dyn_reloc_kind(glob_dat), LLEXT_DYN_RELOC_SYMBOL);
++	zassert_equal(arch_elf_dyn_reloc_kind(abs), LLEXT_DYN_RELOC_SYMBOL);
++	zassert_equal(arch_elf_dyn_reloc_kind(jump_slot), LLEXT_DYN_RELOC_JUMP_SLOT);
++	zassert_equal(arch_elf_dyn_reloc_kind(0x7fff), LLEXT_DYN_RELOC_UNSUPPORTED);
+ }
+ 
+ ZTEST_SUITE(llext_dynamic, NULL, NULL, NULL, NULL, NULL);
+diff --git a/tests/subsys/llext/dynamic/testcase.yaml b/tests/subsys/llext/dynamic/testcase.yaml
+index 6a727dd290c..5d3a16d088b 100644
+--- a/tests/subsys/llext/dynamic/testcase.yaml
++++ b/tests/subsys/llext/dynamic/testcase.yaml
+@@ -1,6 +1,7 @@
+ common:
+   tags: llext
+   harness: ztest
++  filter: CONFIG_ARCH_HAS_LLEXT_DYNAMIC_RELOC
+ tests:
+   llext.dynamic:
+     platform_allow:
