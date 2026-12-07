@@ -1,0 +1,964 @@
+diff --git a/cmake/modules/extensions.cmake b/cmake/modules/extensions.cmake
+--- a/cmake/modules/extensions.cmake
++++ b/cmake/modules/extensions.cmake
+@@ -7173,7 +7173,9 @@ to compile and link an llext.
+    / :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_SHAREDLIB` choice. ``TYPE SHARED`` produces a
+    position-independent shared object (``-fPIC``, ``-shared``, ``-z now``, ``-z relro``, ``-z text``,
+    SysV hash table) whose text carries no relocations, as a dynamic linker expects; ``SONAME`` sets
+-   its ``DT_SONAME`` (default: the output file name) and each ``NEEDED`` entry adds a ``DT_NEEDED``
++   its ``DT_SONAME`` (default: the output file name), ``INTERP`` names its program interpreter
++   (``PT_INTERP``, for an executable a dynamic linker in user mode starts), ``ENTRY`` its entry
++   symbol, and each ``NEEDED`` entry adds a ``DT_NEEDED``
+    on another shared-object target of this build, which is linked against and ordered before it.
+    The packaged object is checked by :file:`scripts/build/llext_check_shared.py` for that shape
+    (``ET_DYN``, ``PT_DYNAMIC``, no text relocations, bound at load, no writable and executable
+@@ -7205,7 +7207,7 @@ to compile and link an llext.
+    :file:`${PROJECT_BINARY_DIR}/hello_world.llext`.
+ #]=======================================================================]
+ function(add_llext_target target_name)
+-  set(single_args OUTPUT TYPE SONAME)
++  set(single_args OUTPUT TYPE SONAME INTERP ENTRY)
+   set(multi_args SOURCES NEEDED)
+   cmake_parse_arguments(PARSE_ARGV 1 LLEXT "${options}" "${single_args}" "${multi_args}")
+ 
+@@ -7322,14 +7324,33 @@ function(add_llext_target target_name)
+     # relocations, everything bound through the GOT, the relocated part of the
+     # data read-only after loading, a SysV hash table for symbol lookup.
+     set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS TRUE)
+-    add_library(${llext_lib_target} EXCLUDE_FROM_ALL SHARED ${source_files})
+-    get_filename_component(llext_output_name ${llext_pkg_output} NAME)
+-    if(NOT DEFINED LLEXT_SONAME)
+-      set(LLEXT_SONAME ${llext_output_name})
++    if(DEFINED LLEXT_INTERP)
++      # An executable with a program interpreter is a position-independent
++      # executable: only that link emits PT_INTERP. It has no SONAME.
++      add_executable(${llext_lib_target} EXCLUDE_FROM_ALL ${source_files})
++      # An executable link would get the C library's linker script from the
++      # toolchain specs (%{!T:-Tpicolibc.ld}); an empty script of our own keeps
++      # the linker's default layout instead.
++      file(WRITE ${PROJECT_BINARY_DIR}/llext/empty.ld "")
++      # Its undefined symbols are the interpreter's and the kernel's to bind.
++      set(llext_shared_kind -pie -Wl,-pie -Wl,-E -Wl,--dynamic-linker,${LLEXT_INTERP}
++          -Wl,--unresolved-symbols=ignore-all -T${PROJECT_BINARY_DIR}/llext/empty.ld)
++      set(llext_soname_flags)
++      set(llext_soname_check --interp ${LLEXT_INTERP})
++    else()
++      add_library(${llext_lib_target} EXCLUDE_FROM_ALL SHARED ${source_files})
++      get_filename_component(llext_output_name ${llext_pkg_output} NAME)
++      if(NOT DEFINED LLEXT_SONAME)
++        set(LLEXT_SONAME ${llext_output_name})
++      endif()
++      set(llext_shared_kind -shared -Wl,-shared)
++      set(llext_soname_flags -Wl,-soname,${LLEXT_SONAME})
++      set(llext_soname_check --soname ${LLEXT_SONAME})
+     endif()
+     # The link output is an intermediate; the packaging step produces OUTPUT.
+     set_target_properties(${llext_lib_target} PROPERTIES
+       LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/llext
++      RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/llext
+       OUTPUT_NAME ${llext_lib_target}
+       PREFIX ""
+       SUFFIX ".so"
+@@ -7360,15 +7381,18 @@ function(add_llext_target target_name)
+     target_link_options(${llext_lib_target} PRIVATE
+       ${LLEXT_APPEND_FLAGS}
+       ${llext_shared_linker_flags}
+-      -shared -Wl,-shared -nostdlib -nostartfiles
+-      -Wl,-soname,${LLEXT_SONAME}
++      ${llext_shared_kind} -nostdlib -nostartfiles
++      ${llext_soname_flags}
+       -Wl,-z,now -Wl,-z,relro -Wl,-z,text
+       -Wl,--hash-style=sysv -Wl,--build-id=none
+     )
+     set(llext_check_cmd
+       ${PYTHON_EXECUTABLE} ${ZEPHYR_BASE}/scripts/build/llext_check_shared.py
+-      --soname ${LLEXT_SONAME}
++      ${llext_soname_check}
+     )
++    if(DEFINED LLEXT_ENTRY)
++      target_link_options(${llext_lib_target} PRIVATE -Wl,-e,${LLEXT_ENTRY})
++    endif()
+     foreach(needed ${LLEXT_NEEDED})
+       get_target_property(needed_lib ${needed} lib_target)
+       if(NOT needed_lib)
+diff --git a/include/zephyr/llext/elf.h b/include/zephyr/llext/elf.h
+--- a/include/zephyr/llext/elf.h
++++ b/include/zephyr/llext/elf.h
+@@ -466,6 +466,25 @@ struct elf64_phdr {
+ 	elf64_xword p_align;    /**< Alignment of segment */
+ };
+ 
++/**
++ * @name Auxiliary vector entry types
++ *
++ * What a program interpreter is told on the initial stack, after the environment.
++ * @{
++ */
++#define AT_NULL   0  /**< End of the vector */
++#define AT_IGNORE 1  /**< Entry to be ignored */
++#define AT_PHDR   3  /**< Address of the executable's program headers */
++#define AT_PHENT  4  /**< Size of one program header */
++#define AT_PHNUM  5  /**< Number of program headers */
++#define AT_PAGESZ 6  /**< Page size */
++#define AT_BASE   7  /**< Load address of the interpreter */
++#define AT_FLAGS  8  /**< Flags, zero */
++#define AT_ENTRY  9  /**< Entry point of the executable */
++#define AT_RANDOM 25 /**< Address of 16 random bytes */
++#define AT_EXECFN 31 /**< Address of the executable's path */
++/** @} */
++
+ /**
+  * @name Program segment types
+  * @{
+diff --git a/include/zephyr/sys/process.h b/include/zephyr/sys/process.h
+--- a/include/zephyr/sys/process.h
++++ b/include/zephyr/sys/process.h
+@@ -146,6 +146,25 @@ __syscall int sys_setpgid(k_pid_t pid, k_pid_t pgid);
+ __syscall int sys_fork(k_pid_t *child);
+ 
+ /** How a process created with staged arguments is entered */
++/**
++ * A program interpreter to enter instead of main(), with what the ELF auxiliary
++ * vector tells it about the executable it is to run.
++ */
++struct sys_process_interp {
++	/** Entry point of the interpreter; 0 when the image has none */
++	uintptr_t entry;
++	/** Load address of the interpreter (AT_BASE) */
++	uintptr_t base;
++	/** Entry point of the executable (AT_ENTRY) */
++	uintptr_t exec_entry;
++	/** Address of the executable's program headers (AT_PHDR) */
++	uintptr_t phdr;
++	/** Number of program headers (AT_PHNUM) */
++	uint16_t phnum;
++	/** Size of one program header (AT_PHENT) */
++	uint16_t phent;
++};
++
+ struct sys_process_start {
+ 	/** Entry given to sys_clone(), entered as entry(argv, envp, argc), or NULL */
+ 	k_thread_entry_t entry;
+@@ -153,6 +172,8 @@ struct sys_process_start {
+ 	int (*main)(int argc, char **argv, char **envp);
+ 	/** The image's environ, if it exports one: the loader binds it to envp */
+ 	char ***environ;
++	/** The image's program interpreter, entered on the initial stack when it has one */
++	struct sys_process_interp interp;
+ 	/** Descriptor actions to apply before entering, relocated into the buffer */
+ 	const struct sys_clone_fd_action *fd_actions;
+ 	/** Number of entries in @a fd_actions */
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -295,6 +295,13 @@ struct z_llext_dl_exec {
+ 	const void *environ;
+ 	void *state_area;
+ 	size_t state_size;
++	/* a program interpreter: its entry (0: none) and the executable's auxiliary vector */
++	uintptr_t interp_entry;
++	uintptr_t interp_base;
++	uintptr_t exec_entry;
++	uintptr_t phdr;
++	uint16_t phnum;
++	uint16_t phent;
+ };
+ 
+ #ifdef CONFIG_LLEXT_DL
+diff --git a/lib/os/process.c b/lib/os/process.c
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -33,9 +33,12 @@
+ #include "sys_process_priv.h"
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+ #include <stdlib.h>
++#include <zephyr/llext/elf.h>
+ #include <zephyr/llext/llext.h>
+ #include <zephyr/llext/fs_loader.h>
++#include <zephyr/random/random.h>
+ #endif /* CONFIG_SYS_PROCESS_EXEC */
++#include <kernel_arch_interface.h>
+ #include <ksched.h>
+ 
+ STRUCT_SECTION_START_EXTERN(k_process);
+@@ -1492,8 +1495,9 @@ static int clone_argblock_pack(const struct sys_clone_args *args, struct clone_a
+ 		return -ENOMEM;
+ 	}
+ 
+-	blk->start.entry = args->entry;
+-	blk->start.main = NULL;
++	blk->start = (struct sys_process_start){
++		.entry = args->entry,
++	};
+ 	blk->argc = argc;
+ 	blk->envc = envc;
+ 	blk->bytes = bytes;
+@@ -1536,7 +1540,8 @@ int z_impl_sys_process_args(struct sys_process_start *start, void *buf, size_t s
+ 	char **argv = buf;
+ 	int argc;
+ 
+-	if ((blk == NULL) || ((blk->start.entry == NULL) && (blk->start.main == NULL))) {
++	if ((blk == NULL) || ((blk->start.entry == NULL) && (blk->start.main == NULL) &&
++			      (blk->start.interp.entry == 0))) {
+ 		return -ENOENT;
+ 	}
+ 	if (blk->bytes > size) {
+@@ -1603,6 +1608,64 @@ static inline __maybe_unused void process_image_cloexec(void)
+ }
+ 
+ /* the leader's trampoline, in whichever mode the child was asked for */
++#ifdef CONFIG_LLEXT_DL_INTERP
++/* argc, the vectors, the auxiliary vector and 16 random bytes: as many words as that can take */
++#define INTERP_AUXV_ENTRIES 9
++#define INTERP_STACK_WORDS                                                                         \
++	(CONFIG_SYS_PROCESS_ARG_BYTES / sizeof(uintptr_t) + 1 + 2 * (INTERP_AUXV_ENTRIES + 1) +   \
++	 16 / sizeof(uintptr_t))
++
++/*
++ * The System V initial stack for a program interpreter, built on the leader's
++ * own stack below the vectors it was given, whose strings stay where they are;
++ * the leader enters the interpreter on it and never comes back.
++ */
++static FUNC_NORETURN void process_interp_enter(const struct sys_process_start *start, int argc,
++					       char **argv, char **envp)
++{
++	uintptr_t stack[INTERP_STACK_WORDS] __aligned(16);
++	uintptr_t *random = &stack[INTERP_STACK_WORDS - 16 / sizeof(uintptr_t)];
++	uintptr_t *vec = stack;
++	int envc = 0;
++
++	while (envp[envc] != NULL) {
++		envc++;
++	}
++	sys_rand_get(random, 16);
++	*vec++ = (uintptr_t)argc;
++	for (int i = 0; i < argc; i++) {
++		*vec++ = (uintptr_t)argv[i];
++	}
++	*vec++ = 0;
++	for (int i = 0; i < envc; i++) {
++		*vec++ = (uintptr_t)envp[i];
++	}
++	*vec++ = 0;
++
++	const uintptr_t auxv[INTERP_AUXV_ENTRIES][2] = {
++		{AT_PHDR, start->interp.phdr},
++		{AT_PHENT, start->interp.phent},
++		{AT_PHNUM, start->interp.phnum},
++		{AT_PAGESZ, CONFIG_MMU_PAGE_SIZE},
++		{AT_BASE, start->interp.base},
++		{AT_FLAGS, 0},
++		{AT_ENTRY, start->interp.exec_entry},
++		{AT_RANDOM, (uintptr_t)random},
++		{AT_EXECFN, (uintptr_t)argv[0]},
++	};
++
++	for (size_t i = 0; i < ARRAY_SIZE(auxv); i++) {
++		*vec++ = auxv[i][0];
++		*vec++ = auxv[i][1];
++	}
++	*vec++ = AT_NULL;
++	*vec++ = 0;
++	__ASSERT_NO_MSG(vec <= random);
++
++	arch_exec_jump((uintptr_t)stack, start->interp.entry);
++}
++#endif /* CONFIG_LLEXT_DL_INTERP */
++
+ static void process_leader_entry(void *p1, void *p2, void *p3)
+ {
+ 	struct sys_process_start start = {0};
+@@ -1661,6 +1724,13 @@ static void process_leader_entry(void *p1, void *p2, void *p3)
+ 		exit(start.main(argc, argv, &argv[argc + 1]));
+ 	}
+ #endif /* CONFIG_SYS_PROCESS_EXEC */
++#ifdef CONFIG_LLEXT_DL_INTERP
++	if (start.interp.entry != 0) {
++		process_image_cloexec();
++		z_process_state_start(argc, argv, &argv[argc + 1], NULL);
++		process_interp_enter(&start, argc, argv, &argv[argc + 1]);
++	}
++#endif /* CONFIG_LLEXT_DL_INTERP */
+ 	start.entry(argv, &argv[argc + 1], (void *)(uintptr_t)argc);
+ }
+ 
+@@ -2021,6 +2091,19 @@ static int exec_image_type(const char *path)
+ #endif /* CONFIG_LLEXT_DL */
+ 
+ #ifdef CONFIG_LLEXT_DL
++/* what the leader needs to enter the image's program interpreter, if it has one */
++static void exec_interp_start(struct sys_process_start *start, const struct z_llext_dl_exec *img)
++{
++	start->interp = (struct sys_process_interp){
++		.entry = img->interp_entry,
++		.base = img->interp_base,
++		.exec_entry = img->exec_entry,
++		.phdr = img->phdr,
++		.phnum = img->phnum,
++		.phent = img->phent,
++	};
++}
++
+ /*
+  * An executable shared object: the kernel linker maps it and its needed
+  * objects into the child's domain, or into the pending domain of a self-exec.
+@@ -2069,6 +2152,7 @@ static int exec_load_dynamic(struct k_process *proc, k_tid_t child, const char *
+ 		proc->state_area_size = img.state_size;
+ 		*(const void **)&blk->start.main = img.main;
+ 		*(const void **)&blk->start.environ = img.environ;
++		exec_interp_start(&blk->start, &img);
+ 	}
+ 
+ 	return 0;
+@@ -2220,7 +2304,8 @@ int z_impl_sys_exec_load(k_pid_t child, const char *path)
+ 			return -ESRCH;
+ 		}
+ 		blk = proc->args;
+-		if ((blk->start.entry != NULL) || (blk->start.main != NULL)) {
++		if ((blk->start.entry != NULL) || (blk->start.main != NULL) ||
++		    (blk->start.interp.entry != 0)) {
+ 			return -ESRCH;
+ 		}
+ 	}
+@@ -2345,6 +2430,9 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 			dl_pending = true;
+ 			main_sym = dl_img.main;
+ 			environ_sym = dl_img.environ;
++			if ((main_sym == NULL) && (dl_img.interp_entry == 0)) {
++				ret = -ENOEXEC;
++			}
+ 		} else {
+ 			ret = -ENOENT;
+ 		}
+@@ -2375,6 +2463,11 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 	zvfs_fds_cloexec();
+ 	*(const void **)&blk->start.main = main_sym;
+ 	*(const void **)&blk->start.environ = environ_sym;
++#if defined(CONFIG_LLEXT_DL) && defined(CONFIG_SYS_PROCESS_EXEC)
++	if (dl_pending) {
++		exec_interp_start(&blk->start, &dl_img);
++	}
++#endif /* CONFIG_LLEXT_DL && CONFIG_SYS_PROCESS_EXEC */
+ 	k_free(proc->args);
+ 	proc->args = blk;
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+diff --git a/scripts/build/llext_check_shared.py b/scripts/build/llext_check_shared.py
+--- a/scripts/build/llext_check_shared.py
++++ b/scripts/build/llext_check_shared.py
+@@ -19,8 +19,9 @@ from elftools.elf.elffile import ELFFile
+ 
+ def main():
+     parser = argparse.ArgumentParser()
+-    parser.add_argument("--soname", required=True)
++    parser.add_argument("--soname", default=None)
+     parser.add_argument("--needed", action="append", default=[])
++    parser.add_argument("--interp", default=None)
+     parser.add_argument("file")
+     args = parser.parse_args()
+ 
+@@ -32,9 +33,12 @@ def main():
+ 
+         dynamic = None
+         relro = False
++        interp = None
+         for seg in elf.iter_segments():
+             if seg["p_type"] == "PT_DYNAMIC":
+                 dynamic = seg
++            elif seg["p_type"] == "PT_INTERP":
++                interp = seg.get_interp_name()
+             elif seg["p_type"] == "PT_GNU_RELRO":
+                 relro = True
+             elif seg["p_type"] == "PT_LOAD":
+@@ -46,6 +50,8 @@ def main():
+             errors.append("no PT_DYNAMIC segment")
+         if not relro:
+             errors.append("no PT_GNU_RELRO segment")
++        if interp != args.interp:
++            errors.append(f"PT_INTERP is {interp!r}, expected {args.interp!r}")
+ 
+         tags = collections.defaultdict(list)
+         if dynamic is not None:
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -137,6 +137,21 @@ config LLEXT_DL_PATH_MAX
+ 	  Most bytes of a path given to llext_dl_open(), the search path
+ 	  directory and the needed object's name together included.
+ 
++config LLEXT_DL_INTERP
++	bool "Executables with a program interpreter"
++	depends on SYS_PROCESS_EXEC && USERSPACE && ARCH_HAS_EXEC_JUMP
++	# the auxiliary vector carries random bytes
++	depends on ENTROPY_HAS_DRIVER || TEST_RANDOM_GENERATOR
++	select ZVFS_MMAP_FIXED
++	help
++	  An executable shared object naming a program interpreter (PT_INTERP)
++	  is mapped as it is, its interpreter with it, and the process is
++	  started in user mode at the interpreter's entry on a System V
++	  initial stack: arguments, environment and the auxiliary vector.
++	  The interpreter, a dynamic linker in user mode, relocates and binds
++	  the executable in the process's own address space with fixed
++	  mappings. Without this, such an executable is refused.
++
+ config LLEXT_DL_LIBRARY_PATH
+ 	string "Directories searched for needed objects"
+ 	default "/lib:/usr/lib"
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -142,7 +142,7 @@ static void *dl_zalloc(size_t size)
+ }
+ 
+ /* the image of the file behind @a fd, parsed once; a reference */
+-static struct dl_image *image_get(int fd, const char *path, int *err)
++static struct dl_image *image_get(int fd, const char *path, bool interp_ok, int *err)
+ {
+ 	struct dl_loader *dl;
+ 	struct dl_image *img;
+@@ -156,6 +156,10 @@ static struct dl_image *image_get(int fd, const char *path, int *err)
+ 	}
+ 	SYS_DLIST_FOR_EACH_CONTAINER(&dl_images, img, node) {
+ 		if ((img->dev == st.dev) && (img->ino == st.ino)) {
++			if ((img->dyn.interp_len != 0) && !interp_ok) {
++				*err = -ENOEXEC;
++				return NULL;
++			}
+ 			img->refs++;
+ 			return img;
+ 		}
+@@ -172,8 +176,8 @@ static struct dl_image *image_get(int fd, const char *path, int *err)
+ 	*dl = (struct dl_loader)DL_LOADER(fd);
+ 	ret = llext_dyn_parse(&dl->ldr, (size_t)st.size, &img->dyn);
+ 	llext_free_metadata(dl);
+-	if (ret == 0 && (img->dyn.interp_len != 0)) {
+-		/* an interpreter is for the process to run, not the kernel */
++	if ((ret == 0) && (img->dyn.interp_len != 0) && !interp_ok) {
++		/* an interpreter is for a process to run, not for the kernel linker */
+ 		LOG_DBG("%s: asks for an interpreter", path);
+ 		ret = -ENOEXEC;
+ 	}
+@@ -654,7 +658,7 @@ static int dl_open(struct dl_proc *dp, const char *path, int flags, int depth, l
+ 	if (fd < 0) {
+ 		return ((errno == ENOENT) || (errno == ENOTDIR)) ? -ENOENT : -errno;
+ 	}
+-	img = image_get(fd, path, &ret);
++	img = image_get(fd, path, false, &ret);
+ 	if (img == NULL) {
+ 		goto close;
+ 	}
+@@ -792,12 +796,112 @@ static struct dl_proc *proc_alloc(struct k_process *proc, struct k_mem_domain *d
+ 	return dp;
+ }
+ 
++#ifdef CONFIG_LLEXT_DL_INTERP
++/* map @a img as it is, unrelocated, as the instance at @a h */
++static int exec_map_raw(struct dl_proc *dp, int h, struct dl_image *img, int fd)
++{
++	struct dl_inst *in = &dp->inst[h];
++	int ret;
++
++	/* mapped as it is and bound by the interpreter: in no scope of the kernel's */
++	*in = (struct dl_inst){
++		.img = img,
++	};
++	ret = inst_map(dp, in, fd);
++	if (ret != 0) {
++		in->img = NULL;
++		return ret;
++	}
++	in->refs = 1;
++	in->seq = seq_next(dp);
++
++	return 0;
++}
++
++/*
++ * An executable with a program interpreter: the executable's segments and the
++ * interpreter's are mapped as they are, and the process starts at the
++ * interpreter's entry with the auxiliary vector describing the executable.
++ * The caller's reference on @a img is consumed: the executable's instance holds
++ * it, or it is dropped on failure before anything was mapped.
++ */
++static int exec_interp_load(struct dl_proc *dp, int fd, struct dl_image *img)
++{
++	const struct llext_dyn *dyn = &img->dyn;
++	struct dl_image *interp = NULL;
++	size_t phdrs = (size_t)dyn->ehdr.e_phnum * dyn->ehdr.e_phentsize;
++	const struct llext_dyn_segment *seg;
++	char *path;
++	int ifd = -1;
++	int ret;
++
++	/* the program headers, which the interpreter reads, lie in a mapped segment */
++	seg = llext_dyn_segment(dyn, dyn->ehdr.e_phoff, phdrs);
++	if ((seg == NULL) || (dyn->ehdr.e_phoff < seg->offset) ||
++	    (dyn->ehdr.e_phoff + phdrs > seg->offset + seg->filesz)) {
++		image_put(img);
++		return -ENOEXEC;
++	}
++	path = llext_alloc_metadata(CONFIG_LLEXT_DL_PATH_MAX);
++	if (path == NULL) {
++		image_put(img);
++		return -ENOMEM;
++	}
++	/* the interpreter's path, NUL terminated inside the file, as the parser checked */
++	if ((dyn->interp_len > CONFIG_LLEXT_DL_PATH_MAX) ||
++	    (zvfs_lseek(fd, (off_t)dyn->interp_offset, ZVFS_SEEK_SET) != (off_t)dyn->interp_offset) ||
++	    (zvfs_read(fd, path, dyn->interp_len) != (ssize_t)dyn->interp_len)) {
++		image_put(img);
++		ret = -ENOEXEC;
++		goto out;
++	}
++	ret = exec_map_raw(dp, 0, img, fd);
++	if (ret != 0) {
++		image_put(img);
++		goto out;
++	}
++	ifd = zvfs_open(path, ZVFS_O_RDONLY, 0);
++	if (ifd < 0) {
++		ret = ((errno == ENOENT) || (errno == ENOTDIR)) ? -ENOENT : -errno;
++		goto out;
++	}
++	interp = image_get(ifd, path, false, &ret);
++	if (interp == NULL) {
++		goto out;
++	}
++	ret = exec_map_raw(dp, 1, interp, ifd);
++	if (ret != 0) {
++		goto out;
++	}
++	dp->exec.interp_entry = dp->inst[1].span->base + interp->dyn.ehdr.e_entry;
++	dp->exec.interp_base = dp->inst[1].span->base;
++	dp->exec.exec_entry = dp->inst[0].span->base + dyn->ehdr.e_entry;
++	dp->exec.phdr = dp->inst[0].span->base + seg->vaddr + (dyn->ehdr.e_phoff - seg->offset);
++	dp->exec.phnum = dyn->ehdr.e_phnum;
++	dp->exec.phent = dyn->ehdr.e_phentsize;
++	interp = NULL;
++	ret = 0;
++out:
++	if (interp != NULL) {
++		image_put(interp);
++	}
++	if (ifd >= 0) {
++		(void)zvfs_close(ifd);
++	}
++	llext_free_metadata(path);
++
++	return ret;
++}
++#endif /* CONFIG_LLEXT_DL_INTERP */
++
+ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, const char *path,
+ 			 bool pending, size_t state_size, struct z_llext_dl_exec *out)
+ {
+ 	struct dl_proc *dp;
++	struct dl_image *img = NULL;
+ 	uintptr_t sym;
+ 	llext_dl_t h;
++	int fd = -1;
+ 	int ret;
+ 
+ 	(void)k_mutex_lock(&dl_lock, K_FOREVER);
+@@ -807,6 +911,30 @@ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, co
+ 		ret = -ENOMEM;
+ 		goto unlock;
+ 	}
++	fd = zvfs_open(path, ZVFS_O_RDONLY, 0);
++	if (fd < 0) {
++		ret = ((errno == ENOENT) || (errno == ENOTDIR)) ? -ENOENT : -errno;
++		goto free;
++	}
++	img = image_get(fd, path, IS_ENABLED(CONFIG_LLEXT_DL_INTERP), &ret);
++	if (img == NULL) {
++		goto free;
++	}
++#ifdef CONFIG_LLEXT_DL_INTERP
++	if (img->dyn.interp_len != 0) {
++		/* the reference goes with the image, into the executable's instance or away */
++		ret = exec_interp_load(dp, fd, img);
++		img = NULL;
++		if (ret != 0) {
++			goto free;
++		}
++		goto placed;
++	}
++#endif /* CONFIG_LLEXT_DL_INTERP */
++	image_put(img);
++	img = NULL;
++	(void)zvfs_close(fd);
++	fd = -1;
+ 	/* the executable and its needed objects are the process's global scope */
+ 	ret = dl_open(dp, path, LLEXT_DL_GLOBAL | LLEXT_DL_NOW, 1, &h);
+ 	if (ret < 0) {
+@@ -821,6 +949,9 @@ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, co
+ 	if (closure_sym(dp, h, "environ", &sym)) {
+ 		dp->exec.environ = (const void *)sym;
+ 	}
++#ifdef CONFIG_LLEXT_DL_INTERP
++placed:
++#endif
+ 	if (state_size != 0) {
+ 		dp->state = dl_zalloc(sizeof(*dp->state));
+ 		if (dp->state == NULL) {
+@@ -867,11 +998,20 @@ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, co
+ 		proc->dl = dp;
+ 	}
+ 	*out = dp->exec;
++	if (fd >= 0) {
++		(void)zvfs_close(fd);
++	}
+ 	k_mutex_unlock(&dl_lock);
+ 
+ 	return 0;
+ 
+ free:
++	if (img != NULL) {
++		image_put(img);
++	}
++	if (fd >= 0) {
++		(void)zvfs_close(fd);
++	}
+ 	proc_free(dp, true);
+ unlock:
+ 	k_mutex_unlock(&dl_lock);
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+--- a/tests/subsys/llext/dl/CMakeLists.txt
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -47,6 +47,39 @@ add_llext_target(hello
+ )
+ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/hello
+   ${ZEPHYR_BINARY_DIR}/include/generated/hello.inc)
++# The same executable asking for a program interpreter, one that does not exist,
++# and the interpreter: it checks what it is started with and exits. The
++# interpreter runs in user mode: its system calls exist only there.
++if(CONFIG_LLEXT_DL_INTERP)
++add_llext_target(hello_dyn
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/hello_dyn
++  SOURCES ${PROJECT_SOURCE_DIR}/src/hello.c
++  TYPE    SHARED
++  NEEDED  libdep
++  INTERP  /tmp/lib/ld.so
++  ENTRY   main
++)
++add_llext_target(hello_noint
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/hello_noint
++  SOURCES ${PROJECT_SOURCE_DIR}/src/hello.c
++  TYPE    SHARED
++  NEEDED  libdep
++  INTERP  /tmp/lib/nope
++  ENTRY   main
++)
++add_llext_target(interp
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/ld.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/interp.c
++  TYPE    SHARED
++  ENTRY   _start
++)
++foreach(exe hello_dyn hello_noint)
++  generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${exe}
++    ${ZEPHYR_BINARY_DIR}/include/generated/${exe}.inc)
++endforeach()
++generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/ld.so
++  ${ZEPHYR_BINARY_DIR}/include/generated/interp.inc)
++endif()
+ foreach(lib libdep libuser libdeep libdeeper libinit)
+   generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${lib}.so
+     ${ZEPHYR_BINARY_DIR}/include/generated/${lib}.inc)
+diff --git a/tests/subsys/llext/dl/src/interp.c b/tests/subsys/llext/dl/src/interp.c
+new file mode 100644
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/interp.c
+@@ -0,0 +1,130 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * A program interpreter that checks what it was started with and exits with a
++ * bit for every check passed: the initial stack as the System V ABI lays it
++ * out (argc, argv, envp, auxv), its own load address, the executable's program
++ * headers, entry point and random bytes.
++ */
++
++#include <stdint.h>
++
++#include <zephyr/toolchain.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/llext/elf.h>
++#include <zephyr/syscall.h>
++
++/*
++ * Entered from _start with the initial stack pointer and _start's own address,
++ * taken relative to the program counter; hidden, so the call needs no GOT: this
++ * interpreter relocates nothing.
++ */
++__attribute__((visibility("hidden"), used)) void interp_main(uintptr_t *sp, uintptr_t start);
++
++void interp_main(uintptr_t *sp, uintptr_t start)
++{
++	long argc = (long)sp[0];
++	char **argv = (char **)&sp[1];
++	char **envp = &argv[argc + 1];
++	uintptr_t *auxv;
++	uintptr_t phdr = 0, phnum = 0, phent = 0, entry = 0, base = 0, random = 0, pagesz = 0;
++	int envc = 0;
++	int status = 0;
++
++	while (envp[envc] != 0) {
++		envc++;
++	}
++	for (auxv = (uintptr_t *)&envp[envc + 1]; auxv[0] != AT_NULL; auxv += 2) {
++		switch (auxv[0]) {
++		case AT_PHDR:
++			phdr = auxv[1];
++			break;
++		case AT_PHNUM:
++			phnum = auxv[1];
++			break;
++		case AT_PHENT:
++			phent = auxv[1];
++			break;
++		case AT_ENTRY:
++			entry = auxv[1];
++			break;
++		case AT_BASE:
++			base = auxv[1];
++			break;
++		case AT_RANDOM:
++			random = auxv[1];
++			break;
++		case AT_PAGESZ:
++			pagesz = auxv[1];
++			break;
++		default:
++			break;
++		}
++	}
++	if ((argc == 2) && (argv[1][0] == 'x') && (argv[2] == 0)) {
++		status |= 1;
++	}
++	if ((envc == 1) && (envp[0][0] == 'E')) {
++		status |= 2;
++	}
++	/* the base is where this object's ELF header is: its entry, relocated, is _start */
++	if ((base != 0) && (base + ((const elf_ehdr_t *)base)->e_entry == start)) {
++		status |= 4;
++	}
++	if ((phdr != 0) && (phent == sizeof(elf_phdr_t)) && (phnum >= 2)) {
++		const elf_phdr_t *ph = (const elf_phdr_t *)phdr;
++		int loads = 0, interps = 0;
++
++		for (uintptr_t i = 0; i < phnum; i++) {
++			loads += (ph[i].p_type == PT_LOAD) ? 1 : 0;
++			interps += (ph[i].p_type == PT_INTERP) ? 1 : 0;
++		}
++		if ((loads >= 2) && (interps == 1)) {
++			status |= 8;
++		}
++	}
++	if ((entry != 0) && (entry != base)) {
++		status |= 16;
++	}
++	if ((random != 0) && (pagesz == CONFIG_MMU_PAGE_SIZE)) {
++		status |= 32;
++	}
++	(void)arch_syscall_invoke1((uintptr_t)status, K_SYSCALL_K_EXIT);
++	for (;;) {
++	}
++}
++
++#if defined(CONFIG_X86_64)
++__asm__(".text\n"
++	".globl _start\n"
++	".hidden interp_main\n"
++	".hidden _start\n"
++	"_start:\n"
++	"\tmovq %rsp, %rdi\n"
++	"\tleaq _start(%rip), %rsi\n"
++	"\tcall interp_main\n");
++#elif defined(CONFIG_ARM64)
++__asm__(".text\n"
++	".globl _start\n"
++	".hidden interp_main\n"
++	".hidden _start\n"
++	"_start:\n"
++	"\tmov x0, sp\n"
++	"\tadr x1, _start\n"
++	"\tbl interp_main\n");
++#elif defined(CONFIG_RISCV)
++__asm__(".text\n"
++	".globl _start\n"
++	".hidden interp_main\n"
++	".hidden _start\n"
++	"_start:\n"
++	"\tmv a0, sp\n"
++	"\tlla a1, _start\n"
++	"\tcall interp_main\n");
++#else
++#error "no entry stub for this architecture"
++#endif
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -44,6 +44,22 @@ static const uint8_t hello_exe[] __aligned(8) = {
+ #define BIN   MNT "/bin"
+ #define HELLO BIN "/hello"
+ #endif
++#ifdef CONFIG_LLEXT_DL_INTERP
++static const uint8_t hello_dyn_exe[] __aligned(8) = {
++#include "hello_dyn.inc"
++};
++static const uint8_t hello_noint_exe[] __aligned(8) = {
++#include "hello_noint.inc"
++};
++static const uint8_t interp_so[] __aligned(8) = {
++#include "interp.inc"
++};
++#define HELLO_DYN   BIN "/hello_dyn"
++#define HELLO_NOINT BIN "/hello_noint"
++#define INTERP      LIB "/ld.so"
++/* every check of the interpreter: arguments, environment, base, headers, entry, random */
++#define INTERP_STATUS 63
++#endif
+ 
+ static struct fs_mount_t fs_mnt = {
+ 	.type = FS_TMPFS,
+@@ -584,6 +600,22 @@ static void exec_text_busy(bool user)
+ }
+ #endif /* CONFIG_ZVFS_TEXT_BUSY */
+ 
++#ifdef CONFIG_LLEXT_DL_INTERP
++/* an executable with a program interpreter starts in the interpreter, on the System V stack */
++static void exec_interp(void)
++{
++	k_pid_t child;
++	int status;
++
++	child = exec_child(0, true);
++	zassert_equal(sys_exec_load(child, HELLO_NOINT), -ENOENT, "a missing interpreter");
++	zassert_ok(sys_exec_load(child, HELLO_DYN));
++	k_thread_start(child);
++	status = exec_wait(child);
++	zassert_equal(status, INTERP_STATUS, "the interpreter saw %#x of %#x", status, INTERP_STATUS);
++}
++#endif /* CONFIG_LLEXT_DL_INTERP */
++
+ /* an executable shared object becomes a child's image, its needed objects with it */
+ ZTEST(llext_dl, test_sys_exec_load)
+ {
+@@ -602,7 +634,8 @@ ZTEST(llext_dl, test_sys_exec_load)
+ 	one = frames_free();
+ 	/* a second process of the same executable shares its text and libdep's */
+ 	other = exec_child(1, user);
+-	zassert_ok(sys_exec_load(other, HELLO));
++	ret = sys_exec_load(other, HELLO);
++	zassert_ok(ret, "loading the second image failed: %d", ret);
+ 	two = frames_free();
+ 	if (!k_is_user_context() && IS_ENABLED(CONFIG_FILE_SYSTEM_PAGE_LENDING)) {
+ 		/* the text is tmpfs's own pages for both: each image pays for its data alone */
+@@ -628,6 +661,9 @@ ZTEST(llext_dl, test_sys_exec_load)
+ 	zassert_equal(exec_wait(child), HELLO_STATUS);
+ #ifdef CONFIG_ZVFS_TEXT_BUSY
+ 	exec_text_busy(user);
++#endif
++#ifdef CONFIG_LLEXT_DL_INTERP
++	exec_interp();
+ #endif
+ 	/* the reaped processes' objects are buried; the next open releases them */
+ 	zassert_true(llext_dl_open(LIBDEP, 0, &ret) >= 0);
+@@ -635,24 +671,25 @@ ZTEST(llext_dl, test_sys_exec_load)
+ 	expect_frames(before, "after the image processes exited");
+ }
+ 
++/* p1: the path of the image to replace this process with */
+ static void self_exec_entry(void *p1, void *p2, void *p3)
+ {
+-	ARG_UNUSED(p1);
+ 	ARG_UNUSED(p2);
+ 	ARG_UNUSED(p3);
+ 
+ 	/* an image pending for the caller, then the switch; neither returns on success */
+-	if (sys_exec_load(k_current_get(), HELLO) != 0) {
++	if (sys_exec_load(k_current_get(), p1) != 0) {
+ 		k_exit(101);
+ 	}
+ 	/* replaced before it is switched to */
+-	if (sys_exec_load(k_current_get(), HELLO) != 0) {
++	if (sys_exec_load(k_current_get(), p1) != 0) {
+ 		k_exit(102);
+ 	}
+ 	(void)sys_exec_start(NULL, hello_argv, hello_envp);
+ 	k_exit(103);
+ }
+ 
++
+ static void no_image_entry(void *p1, void *p2, void *p3)
+ {
+ 	ARG_UNUSED(p1);
+@@ -668,6 +705,7 @@ ZTEST(llext_dl, test_sys_exec_start)
+ 	size_t before = frames_free();
+ 	struct sys_clone_args args = {
+ 		.entry = self_exec_entry,
++		.p1 = HELLO,
+ 		.thread = &exec_threads[0],
+ 		.stack = exec_stacks[0],
+ 		.stack_size = K_THREAD_STACK_SIZEOF(exec_stacks[0]),
+@@ -687,6 +725,17 @@ ZTEST(llext_dl, test_sys_exec_start)
+ 	zassert_ok(ret, "sys_clone failed: %d", ret);
+ 	zassert_equal(exec_wait(child), ENOENT);
+ 
++#ifdef CONFIG_LLEXT_DL_INTERP
++	/* a user-mode process replacing itself with an interpreted executable */
++	args.entry = self_exec_entry;
++	args.p1 = HELLO_DYN;
++	args.options = K_USER;
++	ret = sys_clone(&args, &child);
++	zassert_ok(ret, "sys_clone failed: %d", ret);
++	ret = exec_wait(child);
++	zassert_equal(ret, INTERP_STATUS, "the interpreter saw %#x of %#x", ret, INTERP_STATUS);
++#endif /* CONFIG_LLEXT_DL_INTERP */
++
+ 	zassert_true(llext_dl_open(LIBDEP, 0, &h) >= 0);
+ 	zassert_ok(llext_dl_close(h));
+ 	expect_frames(before, "after the self-exec process exited");
+@@ -735,6 +784,11 @@ static void *suite_setup(void)
+ 	zassert_ok(fs_mkdir(BIN));
+ 	write_file(HELLO, hello_exe, sizeof(hello_exe));
+ #endif
++#ifdef CONFIG_LLEXT_DL_INTERP
++	write_file(HELLO_DYN, hello_dyn_exe, sizeof(hello_dyn_exe));
++	write_file(HELLO_NOINT, hello_noint_exe, sizeof(hello_noint_exe));
++	write_file(INTERP, interp_so, sizeof(interp_so));
++#endif
+ 
+ 	return NULL;
+ }
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -49,6 +49,23 @@ tests:
+       - CONFIG_SYS_PROCESS_STATE_AREA=4096
+       # every live user process holds an x86 domain; a pending exec a second
+       - platform:qemu_x86_64/atom:CONFIG_X86_MAX_ADDITIONAL_MEM_DOMAINS=8
++  # executables with a program interpreter: entered in user mode on a System V stack
++  llext.dl.interp.userspace:
++    filter: CONFIG_ARCH_HAS_EXEC_JUMP
++    tags: userspace
++    extra_configs:
++      - CONFIG_SYS_PROCESS_EXEC=y
++      - CONFIG_ZVFS_TEXT_BUSY=y
++      - CONFIG_SYS_PROCESS_MAX=4
++      - CONFIG_LLEXT_DL_INTERP=y
++      - CONFIG_TEST_RANDOM_GENERATOR=y
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_MAX_THREAD_BYTES=3
++      - CONFIG_MAX_DOMAIN_PARTITIONS=32
++      - CONFIG_PRIVILEGED_STACK_SIZE=8192
++      - CONFIG_SYS_PROCESS_STATE_AREA=4096
++      - platform:qemu_x86_64/atom:CONFIG_X86_MAX_ADDITIONAL_MEM_DOMAINS=8
+   # a process cloned with its address space keeps its objects
+   llext.dl.vm:
+     filter: CONFIG_ARCH_HAS_PROCESS_VM
