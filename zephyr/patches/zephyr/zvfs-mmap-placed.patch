@@ -1,0 +1,594 @@
+diff --git a/doc/services/zvfs/index.rst b/doc/services/zvfs/index.rst
+index 4a31a216421..a386fa23015 100644
+--- a/doc/services/zvfs/index.rst
++++ b/doc/services/zvfs/index.rst
+@@ -50,7 +50,11 @@ Shared pages
+    is unlinked or renamed keeps its pages for the mappings that have them, and a
+    new mapping of the name reads the new file. When no frame is left for the
+    copy a write needs, the write is a bus error (``K_SIG_BUS``) to the process.
+-   Without the option every file mapping is its own copy of the file.
++   Without the option every file mapping is its own copy of the file. With
++   :kconfig:option:`CONFIG_ZVFS_MMAP_PLACED` the kernel can also place a private
++   mapping for a process at an address inside a range it has reserved and write
++   it before the process runs, which is how a loader puts a file's segments where
++   their relocations expect them.
+ 
+ Modified pages
+    With :kconfig:option:`CONFIG_ZVFS_MMAP_DIRTY_TRACK`, on an MMU that offers
+diff --git a/include/zephyr/sys/internal/fdtable_priv.h b/include/zephyr/sys/internal/fdtable_priv.h
+index 72974ae3a3e..30dcdc98677 100644
+--- a/include/zephyr/sys/internal/fdtable_priv.h
++++ b/include/zephyr/sys/internal/fdtable_priv.h
+@@ -99,6 +99,39 @@ static inline void z_zvfs_mmap_unlinked(uint32_t dev, uint64_t ino)
+ void z_zvfs_munmap_owner(struct k_process *owner);
+ #endif /* CONFIG_ZVFS_MMAP && CONFIG_PROCESS */
+ 
++#ifdef CONFIG_ZVFS_MMAP_PLACED
++struct k_mem_domain;
++/*
++ * Map @a len bytes of the caller's descriptor @a fd from @a off (zeros when
++ * @a fd is negative), privately, at the page-aligned @a addr inside a range
++ * the caller has reserved, into @a domain (NULL: the kernel's view) for
++ * @a owner. The range stays the caller's: released after the last mapping in
++ * it is gone.
++ */
++int z_zvfs_mmap_placed(struct k_process *owner, struct k_mem_domain *domain, int fd, size_t off,
++		       size_t len, int prot, void *addr);
++/* write @a len bytes of @a src (zeros when NULL) at @a addr of a placed mapping of @a owner */
++int z_zvfs_mmap_write(struct k_process *owner, void *addr, const void *src, size_t len);
++/* a word for z_zvfs_mmap_write_words(): where, and what */
++struct z_zvfs_mmap_word {
++	uintptr_t addr;
++	uintptr_t value;
++};
++/*
++ * Write @a n words into placed mappings of @a owner, each inside one page:
++ * a page is copied and brought into the kernel's view once for the words in
++ * it that follow one another, which is what a loader's relocations do.
++ */
++int z_zvfs_mmap_write_words(struct k_process *owner, const struct z_zvfs_mmap_word *words,
++			    size_t n);
++/* change the protection of the placed mappings of @a owner wholly inside [addr, addr + len) */
++int z_zvfs_mprotect_placed(struct k_process *owner, void *addr, size_t len, int prot);
++/* release the placed mappings of @a owner wholly inside [addr, addr + len) */
++void z_zvfs_munmap_placed(struct k_process *owner, void *addr, size_t len);
++/* release the mappings of exited owners now instead of at the next mapping operation */
++void z_zvfs_mmap_orphans_release(void);
++#endif /* CONFIG_ZVFS_MMAP_PLACED */
++
+ /** zvfs_poll_prepare_fd() armed *pev with the fd's wait condition(s) */
+ #define ZVFS_POLL_PREPARED 0
+ /** zvfs_poll_prepare_fd() found the fd ready without waiting */
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+index c0264f4c5e9..e27938a69f1 100644
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -223,6 +223,16 @@ config ZVFS_PAGE_CACHE
+ 	  mapping is backed from the start. Selected by the consumers that map
+ 	  files for their code, such as dynamic linking.
+ 
++config ZVFS_MMAP_PLACED
++	bool "Placed kernel mappings"
++	depends on ZVFS_PAGE_CACHE && PROCESS
++	help
++	  Private mappings the kernel places at an address of its choosing
++	  inside a range it has reserved, for a process and its memory domain,
++	  and writes before that process runs them: what a loader needs to put
++	  a file's segments where their relocations expect them. Selected by
++	  the consumers that load position-independent images.
++
+ config ZVFS_MLOCK
+ 	bool "ZVFS memory locking"
+ 	help
+diff --git a/lib/os/zvfs/zvfs_mmap.c b/lib/os/zvfs/zvfs_mmap.c
+index f531f63f190..6161cd7d6bc 100644
+--- a/lib/os/zvfs/zvfs_mmap.c
++++ b/lib/os/zvfs/zvfs_mmap.c
+@@ -133,6 +133,10 @@ struct zvfs_mapping {
+ 	struct pc_page **pages;
+ 	/* a root: the file pages the kernel's mapping of the range points at */
+ 	struct pc_page **kview;
++#endif
++#ifdef CONFIG_ZVFS_MMAP_PLACED
++	/* the range is the caller's reservation: not released with the mapping */
++	bool placed;
+ #endif
+ 	uint8_t prot;
+ 	uint8_t flags;
+@@ -524,7 +528,13 @@ static void pc_storage_free(struct zvfs_mapping *m)
+ 		m->kview = NULL;
+ 	}
+ 	if (m->mem != NULL) {
++#ifdef CONFIG_ZVFS_MMAP_PLACED
++		if (!m->placed) {
++			z_mem_virt_release(m->mem, m->mem_size);
++		}
++#else
+ 		z_mem_virt_release(m->mem, m->mem_size);
++#endif
+ 		m->mem = NULL;
+ 	}
+ 	if (m->pc != NULL) {
+@@ -572,12 +582,17 @@ static int pc_storage_alloc(struct zvfs_mapping *m)
+ 			goto fail;
+ 		}
+ 	}
+-	m->mem = z_mem_virt_reserve(m->len);
+-	if (m->mem == NULL) {
+-		goto fail;
++	if (IS_ENABLED(CONFIG_ZVFS_MMAP_PLACED) && (m->addr != NULL)) {
++		/* placed: the range is the caller's */
++		m->mem = m->addr;
++	} else {
++		m->mem = z_mem_virt_reserve(m->len);
++		if (m->mem == NULL) {
++			goto fail;
++		}
++		m->addr = m->mem;
+ 	}
+ 	m->mem_size = m->len;
+-	m->addr = m->mem;
+ 	for (size_t i = 0; i < n; i++) {
+ 		struct pc_page *pg = &pc_zero;
+ 
+@@ -1883,6 +1898,305 @@ static int file_access_mode(int fd)
+ 	return (flags < 0) ? ZVFS_O_RDWR : (flags & ZVFS_O_ACCMODE);
+ }
+ 
++#ifdef CONFIG_ZVFS_MMAP_PLACED
++struct placed_range {
++	const struct k_process *owner;
++	uintptr_t start;
++	uintptr_t end;
++};
++
++/* a placed mapping of the owner, wholly inside the range */
++static bool take_placed(const struct zvfs_mapping *m, const void *arg)
++{
++	const struct placed_range *r = arg;
++
++	return m->placed && (m->owner == r->owner) && ((uintptr_t)m->addr >= r->start) &&
++	       ((uintptr_t)m->addr + m->len <= r->end);
++}
++
++/* the placed mapping of the owner that covers [start, end) */
++static struct zvfs_mapping *placed_covering(const struct k_process *owner, uintptr_t start,
++					    uintptr_t end)
++{
++	struct zvfs_mapping *m;
++
++	SYS_DLIST_FOR_EACH_CONTAINER(&mappings, m, node) {
++		if (m->placed && (m->owner == owner) && ((uintptr_t)m->addr <= start) &&
++		    ((uintptr_t)m->addr + m->len >= end)) {
++			return m;
++		}
++	}
++
++	return NULL;
++}
++
++int z_zvfs_mmap_placed(struct k_process *owner, struct k_mem_domain *domain, int fd, size_t off,
++		       size_t len, int prot, void *addr)
++{
++	struct zvfs_mapping *m;
++	struct fd_entry *entry = NULL;
++	void *obj;
++	uintptr_t end;
++	int ret;
++
++	if ((owner == NULL) || (len == 0) || !page_aligned((uintptr_t)addr) || !page_aligned(len) ||
++	    !page_aligned(off) || !valid_prot(prot) || !range_end((uintptr_t)addr, len, &end)) {
++		return -EINVAL;
++	}
++	if (!supported_prot(prot)) {
++		return -ENOTSUP;
++	}
++	if (fd >= 0) {
++		entry = zvfs_fd_entry_get(fd);
++		if (entry == NULL) {
++			return -EBADF;
++		}
++		if (!supports_pread_pwrite(entry->mode)) {
++			return -ENODEV;
++		}
++		if (file_access_mode(fd) == ZVFS_O_WRONLY) {
++			return -EACCES;
++		}
++		if (off > SIZE_MAX - len) {
++			return -EOVERFLOW;
++		}
++	}
++
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	orphans_release();
++
++	if (sys_elastipool_alloc(&mapping_pool, &obj) != 0) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	m = obj;
++	*m = (struct zvfs_mapping){
++		.addr = addr,
++		.len = len,
++		.off = off,
++		.owner = owner,
++		.prot = prot,
++		.flags = ZVFS_MAP_PRIVATE | ((entry == NULL) ? ZVFS_MAP_ANONYMOUS : 0),
++		.placed = true,
++	};
++#ifdef CONFIG_USERSPACE
++	m->domain = domain;
++#else
++	ARG_UNUSED(domain);
++#endif
++	if (entry != NULL) {
++		m->obj = entry->obj;
++		m->vtable = entry->vtable;
++	}
++	if (pc_storage_alloc(m) != 0) {
++		ret = -errno;
++		(void)sys_elastipool_free(&mapping_pool, m);
++		goto unlock;
++	}
++	mapping_kernel_prot(m, prot);
++#ifdef CONFIG_MEM_BUS_FAULT_HOOK
++	m->eof = SIZE_MAX;
++#endif
++	ret = mapping_user_grant(m, prot);
++	if (ret != 0) {
++		storage_free(m);
++		(void)sys_elastipool_free(&mapping_pool, m);
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	mapping_link(m);
++	ret = 0;
++
++unlock:
++	k_mutex_unlock(&mmap_lock);
++
++	return ret;
++}
++
++int z_zvfs_mmap_write(struct k_process *owner, void *addr, const void *src, size_t len)
++{
++	uintptr_t start = (uintptr_t)addr;
++	struct zvfs_mapping *m;
++	size_t end;
++	int ret = 0;
++
++	if (size_add_overflow(start, len, &end)) {
++		return -EINVAL;
++	}
++
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	m = placed_covering(owner, start, end);
++	if (m == NULL) {
++		ret = -EFAULT;
++		goto unlock;
++	}
++	for (uintptr_t pos = start; (ret == 0) && (pos < end);) {
++		size_t idx = (pos - (uintptr_t)m->addr) / MMAP_PAGE;
++		size_t in_page = pos % MMAP_PAGE;
++		size_t n = MIN(MMAP_PAGE - in_page, end - pos);
++
++		K_SPINLOCK(&list_lock) {
++			/* the page is this mapping's alone before it is written */
++			if (!pc_page_exclusive(m->pages[idx])) {
++				ret = pc_cow(m, idx);
++			}
++		}
++		if (ret != 0) {
++			break;
++		}
++		ret = pc_window_map(pc_page_phys(m->pages[idx]));
++		if (ret != 0) {
++			break;
++		}
++		if (src != NULL) {
++			memcpy(pc_window + in_page, src, n);
++			src = (const uint8_t *)src + n;
++		} else {
++			memset(pc_window + in_page, 0, n);
++		}
++		pc_window_unmap();
++		pos += n;
++	}
++
++unlock:
++	k_mutex_unlock(&mmap_lock);
++
++	return ret;
++}
++
++/* pages z_zvfs_mmap_write_words() keeps mapped at a time: they are unmapped together */
++#define PC_WORDS_PAGES 16
++
++static uint8_t *pc_words_window;
++
++int z_zvfs_mmap_write_words(struct k_process *owner, const struct z_zvfs_mmap_word *words,
++			    size_t n)
++{
++	struct zvfs_mapping *m = NULL;
++	size_t mapped = SIZE_MAX;
++	uint8_t *page = NULL;
++	size_t used = 0;
++	int ret = 0;
++
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	if (pc_words_window == NULL) {
++		pc_words_window = z_mem_virt_reserve(PC_WORDS_PAGES * MMAP_PAGE);
++		if (pc_words_window == NULL) {
++			k_mutex_unlock(&mmap_lock);
++			return -ENOMEM;
++		}
++	}
++	for (size_t i = 0; (ret == 0) && (i < n); i++) {
++		uintptr_t addr = words[i].addr;
++		size_t in_page = addr % MMAP_PAGE;
++		size_t idx;
++
++		if (in_page + sizeof(words[i].value) > MMAP_PAGE) {
++			ret = -EINVAL;
++			break;
++		}
++		if ((m == NULL) || (addr < (uintptr_t)m->addr) ||
++		    (addr + sizeof(words[i].value) > (uintptr_t)m->addr + m->len)) {
++			mapped = SIZE_MAX;
++			m = placed_covering(owner, addr, addr + sizeof(words[i].value));
++			if (m == NULL) {
++				ret = -EFAULT;
++				break;
++			}
++		}
++		idx = (addr - (uintptr_t)m->addr) / MMAP_PAGE;
++		if (idx != mapped) {
++			mapped = SIZE_MAX;
++			K_SPINLOCK(&list_lock) {
++				/* the page is this mapping's alone before it is written */
++				if (!pc_page_exclusive(m->pages[idx])) {
++					ret = pc_cow(m, idx);
++				}
++			}
++			if (ret != 0) {
++				break;
++			}
++			if (used == PC_WORDS_PAGES) {
++				(void)arch_mem_unmap(pc_words_window, used * MMAP_PAGE);
++				used = 0;
++			}
++			page = pc_words_window + used * MMAP_PAGE;
++			ret = arch_mem_map(page, pc_page_phys(m->pages[idx]), MMAP_PAGE,
++					   K_MEM_PERM_RW);
++			if (ret != 0) {
++				break;
++			}
++			used++;
++			mapped = idx;
++		}
++		memcpy(page + in_page, &words[i].value, sizeof(words[i].value));
++	}
++	if (used != 0U) {
++		(void)arch_mem_unmap(pc_words_window, used * MMAP_PAGE);
++	}
++	k_mutex_unlock(&mmap_lock);
++
++	return ret;
++}
++
++int z_zvfs_mprotect_placed(struct k_process *owner, void *addr, size_t len, int prot)
++{
++	struct placed_range r = {
++		.owner = owner,
++		.start = (uintptr_t)addr,
++	};
++	struct zvfs_mapping *m;
++	bool found = false;
++	int ret = 0;
++
++	if (!page_aligned(r.start) || !valid_prot(prot) || !range_end(r.start, len, &r.end)) {
++		return -EINVAL;
++	}
++	if (!supported_prot(prot)) {
++		return -ENOTSUP;
++	}
++
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	SYS_DLIST_FOR_EACH_CONTAINER(&mappings, m, node) {
++		if (!take_placed(m, &r)) {
++			continue;
++		}
++		found = true;
++		mapping_user_revoke(m);
++		m->prot = prot;
++		mapping_kernel_prot(m, prot);
++		if (mapping_user_grant(m, prot) != 0) {
++			ret = -ENOMEM;
++		}
++	}
++	k_mutex_unlock(&mmap_lock);
++
++	return (!found && (len != 0)) ? -EFAULT : ret;
++}
++
++void z_zvfs_munmap_placed(struct k_process *owner, void *addr, size_t len)
++{
++	struct placed_range r = {
++		.owner = owner,
++		.start = (uintptr_t)addr,
++	};
++
++	if (!range_end(r.start, len, &r.end)) {
++		return;
++	}
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	mappings_release(take_placed, &r);
++	k_mutex_unlock(&mmap_lock);
++}
++
++void z_zvfs_mmap_orphans_release(void)
++{
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	orphans_release();
++	k_mutex_unlock(&mmap_lock);
++}
++#endif /* CONFIG_ZVFS_MMAP_PLACED */
++
+ #ifdef CONFIG_ZVFS_MLOCK
+ #define MLOCK_FLAGS_MASK (ZVFS_MLOCK_CURRENT | ZVFS_MLOCK_FUTURE)
+ 
+diff --git a/tests/lib/zvfs_mmap/CMakeLists.txt b/tests/lib/zvfs_mmap/CMakeLists.txt
+index 60e8288b9b2..4a5d8b23c79 100644
+--- a/tests/lib/zvfs_mmap/CMakeLists.txt
++++ b/tests/lib/zvfs_mmap/CMakeLists.txt
+@@ -5,3 +5,6 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+ project(zvfs_mmap)
+ 
+ target_sources(app PRIVATE src/main.c)
++
++# the placed-mapping sections reserve kernel address space
++target_include_directories(app PRIVATE ${ZEPHYR_BASE}/kernel/include ${ARCH_DIR}/${ARCH}/include)
+diff --git a/tests/lib/zvfs_mmap/src/main.c b/tests/lib/zvfs_mmap/src/main.c
+index a0d1d88b73f..556f0fad36a 100644
+--- a/tests/lib/zvfs_mmap/src/main.c
++++ b/tests/lib/zvfs_mmap/src/main.c
+@@ -18,6 +18,8 @@
+ #include <zephyr/ztest.h>
+ #include <zephyr/ztest_error_hook.h>
+ 
++#include <kernel_internal.h>
++
+ #define MNT   "/RAM:"
+ #define TFILE MNT "/mapped.bin"
+ #define PAGE  CONFIG_ZVFS_MMAP_PAGE_SIZE
+@@ -1153,4 +1155,89 @@ static void suite_teardown(void *arg)
+ 	(void)fs_unmount(&fs_mnt);
+ }
+ 
++#ifdef CONFIG_ZVFS_MMAP_PLACED
++/* mappings the kernel places inside a range of its own, for a process, and writes itself */
++ZTEST(zvfs_mmap, test_z_zvfs_mmap_placed)
++{
++	struct k_process *self = k_current_get()->process;
++	const uint8_t data[4] = {0x11, 0x22, 0x33, 0x44};
++	size_t free_before = k_mem_free_get();
++	int fd = open_file(ZVFS_O_RDONLY);
++	uint8_t *span = z_mem_virt_reserve(3 * PAGE);
++	size_t free_mapped;
++
++	zassert_not_null(span);
++
++	/* a page-aligned range of a descriptor of the caller, at a page-aligned address */
++	zassert_equal(z_zvfs_mmap_placed(self, NULL, fd, 0, PAGE, ZVFS_PROT_READ, span + 1),
++		      -EINVAL);
++	zassert_equal(z_zvfs_mmap_placed(self, NULL, fd, 1, PAGE, ZVFS_PROT_READ, span), -EINVAL);
++	zassert_equal(z_zvfs_mmap_placed(self, NULL, fd, 0, 0, ZVFS_PROT_READ, span), -EINVAL);
++	zassert_equal(z_zvfs_mmap_placed(self, NULL, fd, 0, PAGE, RW | ZVFS_PROT_EXEC, span),
++		      -ENOTSUP);
++	zassert_equal(z_zvfs_mmap_placed(self, NULL, CONFIG_ZVFS_OPEN_MAX, 0, PAGE, ZVFS_PROT_READ,
++					 span),
++		      -EBADF);
++	/* nothing placed yet */
++	zassert_equal(z_zvfs_mmap_write(self, span, data, 1), -EFAULT);
++	zassert_equal(z_zvfs_mprotect_placed(self, span, PAGE, ZVFS_PROT_READ), -EFAULT);
++	zassert_equal(k_mem_free_get(), free_before);
++
++	/* page 0 of the file read-only, page 1 private and writable, a page of zeros last */
++	zassert_ok(z_zvfs_mmap_placed(self, NULL, fd, 0, PAGE, ZVFS_PROT_READ, span));
++	zassert_ok(z_zvfs_mmap_placed(self, NULL, fd, PAGE, PAGE, RW, span + PAGE));
++	zassert_ok(z_zvfs_mmap_placed(self, NULL, -1, 0, PAGE, RW, span + 2 * PAGE));
++	free_mapped = k_mem_free_get();
++	zassert_true(free_before - free_mapped >= 2 * PAGE, "%zu bytes for two file pages",
++		     free_before - free_mapped);
++	expect_mapped_file(span, 0, 2 * PAGE);
++	zassert_equal(span[2 * PAGE], 0);
++	zassert_equal(span[3 * PAGE - 1], 0);
++
++	/* a write copies the page it lands on, that page alone, and leaves the file as it was */
++	zassert_ok(z_zvfs_mmap_write(self, span + PAGE + 10, data, sizeof(data)));
++	zassert_equal(k_mem_free_get(), free_mapped - PAGE, "the copy took %zu bytes",
++		      free_mapped - k_mem_free_get());
++	zassert_equal(span[PAGE + 9], file_byte(PAGE + 9));
++	zassert_equal(span[PAGE + 10], 0x11);
++	zassert_equal(span[PAGE + 13], 0x44);
++	zassert_equal(span[PAGE + 14], file_byte(PAGE + 14));
++	expect_file_byte(fd, PAGE + 10, file_byte(PAGE + 10));
++	/* a second write to the page needs no second copy */
++	zassert_ok(z_zvfs_mmap_write(self, span + PAGE, data, 2));
++	zassert_equal(span[PAGE], 0x11);
++	zassert_equal(k_mem_free_get(), free_mapped - PAGE);
++	/* zeros into the page of zeros: the page is copied, then cleared */
++	zassert_ok(z_zvfs_mmap_write(self, span + 2 * PAGE + 8, NULL, 8));
++	zassert_equal(k_mem_free_get(), free_mapped - 2 * PAGE);
++	zassert_ok(z_zvfs_mmap_write(self, span + 2 * PAGE + 8, data, 4));
++	zassert_equal(span[2 * PAGE + 7], 0);
++	zassert_equal(span[2 * PAGE + 9], 0x22);
++	zassert_equal(span[2 * PAGE + 12], 0);
++	/* a write stays within one mapping */
++	zassert_equal(z_zvfs_mmap_write(self, span + 2 * PAGE - 2, data, 4), -EFAULT);
++	zassert_equal(z_zvfs_mmap_write(self, span + 3 * PAGE - 2, data, 4), -EFAULT);
++	/* the read-only page is written like any other: the loader decides, not the protection */
++	zassert_ok(z_zvfs_mmap_write(self, span + 2, data, 1));
++	zassert_equal(span[2], 0x11);
++	zassert_equal(k_mem_free_get(), free_mapped - 3 * PAGE);
++
++	/* protection changes apply to mappings wholly inside the range */
++	zassert_ok(z_zvfs_mprotect_placed(self, span + PAGE, PAGE, ZVFS_PROT_READ));
++	zassert_equal(span[PAGE + 10], 0x11);
++	zassert_equal(z_zvfs_mprotect_placed(self, span + PAGE + 1, PAGE, ZVFS_PROT_READ), -EINVAL);
++	zassert_equal(z_zvfs_mprotect_placed(self, span + 3 * PAGE, PAGE, ZVFS_PROT_READ), -EFAULT);
++	zassert_ok(z_zvfs_mprotect_placed(self, span, 3 * PAGE, RW));
++
++	/* release: the frames go back, the range stays the caller's */
++	z_zvfs_munmap_placed(self, span, 2 * PAGE);
++	zassert_equal(span[2 * PAGE + 9], 0x22, "the mapping outside the range went too");
++	z_zvfs_munmap_placed(self, span + 2 * PAGE, PAGE);
++	zassert_equal(k_mem_free_get(), free_before, "%zu bytes not given back",
++		      free_before - k_mem_free_get());
++	z_mem_virt_release(span, 3 * PAGE);
++	zassert_ok(zvfs_close(fd));
++}
++#endif /* CONFIG_ZVFS_MMAP_PLACED */
++
+ ZTEST_SUITE(zvfs_mmap, NULL, suite_setup, suite_before, NULL, suite_teardown);
+diff --git a/tests/lib/zvfs_mmap/testcase.yaml b/tests/lib/zvfs_mmap/testcase.yaml
+index e39225c7ead..a7fdcb22d57 100644
+--- a/tests/lib/zvfs_mmap/testcase.yaml
++++ b/tests/lib/zvfs_mmap/testcase.yaml
+@@ -80,7 +80,7 @@ tests:
+       # PROCESS_VM needs the kernel on the process's page tables
+       - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
+   libraries.zvfs_mmap.page_cache:
+-    # file mappings share the file's pages
++    # file mappings share the file's pages; the kernel places mappings for a process
+     filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP
+     platform_allow:
+       - qemu_x86_64
+@@ -88,6 +88,9 @@ tests:
+       - qemu_riscv64
+     extra_configs:
+       - CONFIG_ZVFS_PAGE_CACHE=y
++      - CONFIG_PROCESS=y
++      - CONFIG_SYS_PROCESS=y
++      - CONFIG_ZVFS_MMAP_PLACED=y
+       - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
+   libraries.zvfs_mmap.page_cache.userspace:
+     filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP and CONFIG_ARCH_HAS_SIGNAL_FAULT
+@@ -104,7 +107,8 @@ tests:
+       - CONFIG_SIGNAL_ACTION_DB_SIZE=2
+       - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
+   libraries.zvfs_mmap.page_cache.process.vm:
+-    # the fork test: the pages of private mappings are shared until written
++    # the fork test: the pages of private mappings are shared until written; placed
++    # mappings on the one page-remap configuration of RISC-V
+     filter: CONFIG_ARCH_HAS_PROCESS_VM and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
+     tags: userspace
+     platform_allow:
+@@ -113,6 +117,7 @@ tests:
+       - qemu_riscv64
+     extra_configs:
+       - CONFIG_ZVFS_PAGE_CACHE=y
++      - CONFIG_ZVFS_MMAP_PLACED=y
+       - CONFIG_TEST_USERSPACE=y
+       - CONFIG_USERSPACE=y
+       - CONFIG_PROCESS=y
