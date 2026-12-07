@@ -20,6 +20,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -204,6 +205,14 @@ EXPORT_SYMBOL(ttyname);
 #ifdef CONFIG_POSIX_DEVICE_SPECIFIC_R
 EXPORT_SYMBOL(ttyname_r);
 #endif /* CONFIG_POSIX_DEVICE_SPECIFIC_R */
+
+/* DYNAMIC_LINKING */
+#ifdef CONFIG_POSIX_DYNAMIC_LINKING
+EXPORT_SYMBOL(dlclose);
+EXPORT_SYMBOL(dlerror);
+EXPORT_SYMBOL(dlopen);
+EXPORT_SYMBOL(dlsym);
+#endif /* CONFIG_POSIX_DYNAMIC_LINKING */
 
 /* EVENTFD */
 #ifdef CONFIG_EVENTFD
