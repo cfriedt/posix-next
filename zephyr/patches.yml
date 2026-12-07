@@ -4347,3 +4347,46 @@ patches:
       is closed and, with CONFIG_PROCESS, when the process terminates.
       Without process support a stream that is never closed leaves its
       file in place, as there is no process termination to remove it at.
+  - path: zephyr/zvfs-page-cache.patch
+    sha256sum: 9b7ac0c0b99e380bc55ba40831f4d902ddabeeb446a948857d63c426133b7260
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-06
+    upstreamable: true
+    comments: |
+      zvfs: CONFIG_ZVFS_PAGE_CACHE (default n; MMU, ARCH_HAS_MEM_PAGE_REMAP,
+      selects MEM_PAGE_REMAP, MEM_WRITE_FAULT_HOOK and ZVFS_MMAP_DIRTY_TRACK):
+      the mappings of a file share its pages. A page is read once, through
+      a one-page kernel window, into a frame of its own and mapped into
+      every mapping of it, in every process; the file is known by device
+      and serial number, so another open of it joins. A private mapping
+      maps the file's pages read-only and copies one on the first write
+      (z_mem_write_fault() -> arch_mem_domain_page_remap()); a cloned
+      process shares the pages of its private mappings with its parent
+      until either side writes, and lib/os/process.c no longer copies them
+      (z_zvfs_mmap_is_shared() becomes z_zvfs_mmap_frames_shared()). The
+      modified state of a shared page is the page's, so a write through
+      any mapping is written back by any msync() of it. Each mapping keeps
+      its own view of its pages; the root of a range keeps the kernel's
+      mapping on the file's pages so a partition added later never meets a
+      freed frame. Truncation zeroes the file's pages and re-protects every
+      view; MS_INVALIDATE re-reads the file's pages; unlink and rename mark
+      the file so a new mapping of the name reads the new file; a copy that
+      finds no frame is a bus error. Pages live while a mapping holds them.
+      Without the option the copy-semantics mappings are unchanged, apart
+      from the fault hook resolving a fault by the faulting thread's domain
+      and routing a forked copy's fault to its original.
+      tests/lib/zvfs_mmap gains page_cache, page_cache.userspace and
+      page_cache.process.vm scenarios (shared pages, copy-on-write, fork
+      sharing) on the three MMU boards; doc/services/zvfs describes it.
+
+      zvfs: with CONFIG_ZVFS_PAGE_CACHE an anonymous private mapping starts
+      on one page of zeros, a page of the kernel image mapped read-only into
+      the mapping, and takes a frame for each page as it is written, through
+      the copy-on-write path file mappings already use; a forked child shares
+      the pages until either side writes. Shared anonymous mappings keep
+      their frames from the start, as every anonymous mapping does without
+      the option. The kernel-mode page_cache scenario of tests/lib/zvfs_mmap
+      checks that an untouched mapping takes no frames, that each first
+      write takes one, and that unmapping returns them.
