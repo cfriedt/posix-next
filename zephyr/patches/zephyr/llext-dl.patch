@@ -1,0 +1,2204 @@
+diff --git a/doc/services/llext/api.rst b/doc/services/llext/api.rst
+index b5903a8d7e7..78ada1e9361 100644
+--- a/doc/services/llext/api.rst
++++ b/doc/services/llext/api.rst
+@@ -9,4 +9,6 @@ API Reference
+ 
+ .. doxygengroup:: llext_dynamic
+ 
++.. doxygengroup:: llext_dl
++
+ .. doxygengroup:: llext_inspect_apis
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index cc529d7aba1..1726fc90157 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -158,3 +158,43 @@ of two shared objects built by the test and against malformed variants of one of
+ them that :zephyr_file:`tests/subsys/llext/dynamic/gen_bad_elf.py` derives at
+ build time, one per thing the parser refuses, plus random damage that must be
+ refused or survived but never fatal.
++
++Shared objects in processes
++===========================
++
++With :kconfig:option:`CONFIG_LLEXT_DL` a process loads such objects into its
++own address space: :c:func:`llext_dl_open` maps the object's segments from the
++file through the page cache (:kconfig:option:`CONFIG_ZVFS_PAGE_CACHE`), so every
++process that has the object open runs the same text pages and a process copies
++only the data pages its relocations and its writes touch; it opens the object's
++needed objects first, found by name among the objects the process already has
++open and then in the directories of :kconfig:option:`CONFIG_LLEXT_DL_LIBRARY_PATH`;
++binds every relocation against the process's scope, the executable and the
++objects opened with ``LLEXT_DL_GLOBAL`` in load order, then the kernel's exported
++symbols, then the object and its needed objects; makes the range the linker
++marked read-only after relocation (``PT_GNU_RELRO``) read-only; and returns a
++handle and how many objects it loaded. :c:func:`llext_dl_sym` looks a symbol up
++in a handle's object and its needed objects, or in the global scope through
++``LLEXT_DL_DEFAULT``; :c:func:`llext_dl_sym_next` in the objects loaded after
++the one holding an address of the caller's, then the kernel's exports;
++:c:func:`llext_dl_info` reports where the object is, its constructors and
++destructors, which the process runs itself (those of the objects an open
++loaded, the newest of the handle's closure by the load order the report
++carries, after the open; those of an object about to go, which its reference
++count tells, before the close), its reference count and its needed objects'
++handles; :c:func:`llext_dl_close` drops a reference and unmaps the object with
++the last one. An object is one instance per process, however often it is opened or
++needed; a process cloned with its address space inherits the caller's objects,
++and what a process leaves open goes when it is reaped. The limits are
++:kconfig:option:`CONFIG_LLEXT_DL_MAX_PER_PROCESS` objects open in one process
++(each taking up to four partitions of its memory domain),
++:kconfig:option:`CONFIG_LLEXT_DL_MAX_DEPTH` for a chain of needed objects and
++:kconfig:option:`CONFIG_LLEXT_DL_PATH_MAX` for a path, with ``-EMFILE``,
++``-ELOOP`` and ``-ENAMETOOLONG`` naming the one exceeded. A user thread opening
++a chain of objects does so inside one system call: its privileged stack must
++hold the file system's open path for every level of the chain.
++
++:zephyr_file:`tests/subsys/llext/dl` runs the corpus of the parser's suite and
++three more objects through the API from kernel mode, from user mode (where it
++also shows the text and the read-only data of an object faulting on a write)
++and across a clone of the address space.
+diff --git a/include/zephyr/kernel/process.h b/include/zephyr/kernel/process.h
+index d53b6ba6241..3afcb6f6f04 100644
+--- a/include/zephyr/kernel/process.h
++++ b/include/zephyr/kernel/process.h
+@@ -292,6 +292,10 @@ struct k_process {
+ 	/** Argument block staged for the leader (system layer), until consumed */
+ 	void *args;
+ #endif /* CONFIG_SYS_PROCESS */
++#ifdef CONFIG_LLEXT_DL
++	/** Shared objects loaded into the process (system layer), or NULL */
++	void *dl;
++#endif /* CONFIG_LLEXT_DL */
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+ 	/** Loaded extension backing the process image (system layer), or NULL */
+ 	void *image;
+diff --git a/include/zephyr/llext/dl.h b/include/zephyr/llext/dl.h
+new file mode 100644
+index 00000000000..ad73001f2f9
+--- /dev/null
++++ b/include/zephyr/llext/dl.h
+@@ -0,0 +1,172 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_INCLUDE_LLEXT_DL_H_
++#define ZEPHYR_INCLUDE_LLEXT_DL_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/sys/util.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Shared objects in processes
++ * @defgroup llext_dl Shared objects in processes
++ * @ingroup llext_apis
++ *
++ * Loading of position-independent shared objects (@ref llext_dynamic) into
++ * the calling process: each open maps the object's segments from the file
++ * through the page cache at an address of the kernel's choosing, binds its
++ * relocations against the process's symbol scope, and hands back a handle
++ * the process resolves symbols through and closes. Constructors and
++ * destructors are the caller's to run, from the addresses
++ * llext_dl_info() reports: the kernel never calls into an object.
++ *
++ * @{
++ */
++
++/** A handle on an object loaded into the calling process */
++typedef int llext_dl_t;
++
++/** The process's global scope, as a handle to llext_dl_sym() */
++#define LLEXT_DL_DEFAULT (-1)
++
++/** Bind every relocation at open; the only binding the kernel offers */
++#define LLEXT_DL_NOW BIT(0)
++/** Accepted for compatibility: binds at open all the same */
++#define LLEXT_DL_LAZY BIT(1)
++/** The object's symbols join the process's global scope */
++#define LLEXT_DL_GLOBAL BIT(2)
++/** The object's symbols are reachable through its handle only (the default) */
++#define LLEXT_DL_LOCAL BIT(3)
++
++/** What a process needs to know about an open object besides its symbols */
++struct llext_dl_info {
++	/** Where the object's address zero is mapped */
++	uintptr_t base;
++	/** Size of the mapped span */
++	size_t size;
++	/** DT_INIT and DT_FINI, relocated; zero when absent */
++	uintptr_t init;
++	uintptr_t fini;
++	/** DT_INIT_ARRAY and DT_FINI_ARRAY, relocated; zero when absent */
++	uintptr_t init_array;
++	uintptr_t fini_array;
++	/** Entries in the arrays */
++	uint16_t init_count;
++	uint16_t fini_count;
++	/** References the process holds: its opens and the objects of its that need this one */
++	uint16_t refs;
++	/** Load order within the process: an object loaded later has a larger number */
++	uint8_t seq;
++	/** Handles of the objects this one needed, in load order */
++	uint8_t ndeps;
++	llext_dl_t deps[CONFIG_LLEXT_DYNAMIC_MAX_NEEDED];
++};
++
++/**
++ * @brief Load a shared object into the calling process
++ *
++ * Maps the object at @a path, its needed objects first, binds its relocations
++ * and returns a handle on it. An object already open in the process is
++ * referenced again and returns the same handle; an object open in another
++ * process shares its file pages but is mapped and bound again for this one.
++ * The count returned tells the caller which constructors are its to run: the
++ * objects this call loaded are the newest of the handle's closure by load
++ * order, llext_dl_info() reports.
++ *
++ * @param path Path of the object; a name without a slash is looked for among the
++ *             objects the process has open, then in the directories of
++ *             CONFIG_LLEXT_DL_LIBRARY_PATH
++ * @param flags LLEXT_DL_NOW or LLEXT_DL_LAZY, with LLEXT_DL_GLOBAL or LLEXT_DL_LOCAL
++ * @param handle Where the handle is stored
++ *
++ * @retval 0 the object was open in the process already
++ * @retval >0 the number of objects loaded, needed ones included
++ * @retval -EINVAL @a flags is not a valid combination
++ * @retval -ENOENT the file or a needed object was not found, or a symbol it needs is
++ *         undefined in the process
++ * @retval -ENOEXEC the file is not a shared object the kernel accepts
++ * @retval -ELOOP the dependency chain is deeper than the kernel allows, or cyclic
++ * @retval -EMFILE the process holds as many objects as the kernel allows
++ * @retval -E2BIG the object exceeds a size limit of the kernel
++ * @retval -ENOMEM out of memory or address space
++ */
++__syscall int llext_dl_open(const char *path, int flags, llext_dl_t *handle);
++
++/**
++ * @brief Look a symbol up in an open object or in the process's global scope
++ *
++ * A handle names the object and its needed objects, in load order; the
++ * reserved handle LLEXT_DL_DEFAULT names the process's global scope: the
++ * executable, its needed objects, the objects opened with LLEXT_DL_GLOBAL, in
++ * load order, then the kernel's exported symbols.
++ *
++ * @param handle A handle from llext_dl_open(), or LLEXT_DL_DEFAULT
++ * @param name Name of the symbol
++ * @param addr Where the symbol's address is stored
++ *
++ * @retval 0 on success
++ * @retval -EBADF @a handle is not open in the calling process
++ * @retval -ENOENT the symbol is not defined in the scope
++ */
++__syscall int llext_dl_sym(llext_dl_t handle, const char *name, void **addr);
++
++/**
++ * @brief Look a symbol up in the objects loaded after the caller's
++ *
++ * The scope is the objects loaded after the one whose mapping holds @a caller,
++ * in load order, then the kernel's exported symbols: the next definition of a
++ * symbol the caller's object defines itself. An address in no object, the
++ * kernel's own text for one, is before every object.
++ *
++ * @param caller An address in the calling object, its return address typically
++ * @param name Name of the symbol
++ * @param addr Where the symbol's address is stored
++ *
++ * @retval 0 on success
++ * @retval -ENOENT the symbol is not defined after the caller's object
++ */
++__syscall int llext_dl_sym_next(const void *caller, const char *name, void **addr);
++
++/**
++ * @brief Drop a reference on an open object
++ *
++ * The last reference unmaps the object and drops its references on the
++ * objects it needed; the caller has run its destructors first.
++ *
++ * @param handle A handle from llext_dl_open()
++ *
++ * @retval 0 on success
++ * @retval -EBADF @a handle is not open in the calling process
++ */
++__syscall int llext_dl_close(llext_dl_t handle);
++
++/**
++ * @brief Describe an open object
++ *
++ * @param handle A handle from llext_dl_open()
++ * @param info Where the description is stored
++ *
++ * @retval 0 on success
++ * @retval -EBADF @a handle is not open in the calling process
++ */
++__syscall int llext_dl_info(llext_dl_t handle, struct llext_dl_info *info);
++
++/** @} */
++
++#ifdef __cplusplus
++}
++#endif
++
++#include <zephyr/syscalls/dl.h>
++
++#endif /* ZEPHYR_INCLUDE_LLEXT_DL_H_ */
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+index 8a6309c0f6b..34017312081 100644
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -288,6 +288,23 @@ static inline void z_process_image_drop(struct k_process *proc)
+ 	ARG_UNUSED(proc);
+ }
+ #endif /* CONFIG_SYS_PROCESS_EXEC */
++
++#ifdef CONFIG_LLEXT_DL
++/* the shared objects of a process being reaped: buried, unmapped before the next open */
++void z_llext_dl_release(struct k_process *proc);
++/* the caller's shared objects, referenced again for a child cloned with its address space */
++int z_llext_dl_clone(struct k_process *child);
++#else
++static inline void z_llext_dl_release(struct k_process *proc)
++{
++	ARG_UNUSED(proc);
++}
++static inline int z_llext_dl_clone(struct k_process *child)
++{
++	ARG_UNUSED(child);
++	return 0;
++}
++#endif /* CONFIG_LLEXT_DL */
+ #endif /* CONFIG_PROCESS */
+ 
+ #ifdef CONFIG_USERSPACE
+diff --git a/kernel/process.c b/kernel/process.c
+index d3196c257ca..71c2a3396ce 100644
+--- a/kernel/process.c
++++ b/kernel/process.c
+@@ -383,6 +383,7 @@ static void process_free_locked(struct k_process *proc, bool sched_locked)
+ #endif /* CONFIG_USERSPACE */
+ 	z_process_args_drop(proc);
+ 	z_process_image_drop(proc);
++	z_llext_dl_release(proc);
+ 	z_process_domain_drop(proc);
+ 	z_process_fds_drop(proc);
+ 	proc->state = K_PROCESS_UNUSED;
+diff --git a/lib/os/process.c b/lib/os/process.c
+index 9c53b4d4ede..96163ac3fb2 100644
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -1335,6 +1335,16 @@ int z_sys_clone_vm_copy(const struct sys_clone_args *args, k_pid_t *child)
+ 		fork_discard(proc);
+ 		return ret;
+ 	}
++
++	/* the shared objects behind those mappings, referenced for the child */
++	ret = z_llext_dl_clone(proc);
++	if (ret < 0) {
++		fork_leader_discard(tid);
++		z_process_mmap_drop(proc);
++		z_process_fds_drop(proc);
++		fork_discard(proc);
++		return ret;
++	}
+ 	exec_text_inherit(proc, parent);
+ 
+ #ifdef CONFIG_SIGNAL
+diff --git a/subsys/llext/CMakeLists.txt b/subsys/llext/CMakeLists.txt
+index e2605b3349a..4c6484c134b 100644
+--- a/subsys/llext/CMakeLists.txt
++++ b/subsys/llext/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ if(CONFIG_LLEXT)
+   zephyr_syscall_header(${ZEPHYR_BASE}/include/zephyr/llext/llext.h)
++  zephyr_syscall_header_ifdef(CONFIG_LLEXT_DL ${ZEPHYR_BASE}/include/zephyr/llext/dl.h)
+ 
+   zephyr_library()
+ 
+@@ -17,6 +18,10 @@ if(CONFIG_LLEXT)
+   )
+   zephyr_library_sources_ifdef(CONFIG_FILE_SYSTEM fs_loader.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_DYNAMIC llext_dynamic.c)
++  zephyr_library_sources_ifdef(CONFIG_LLEXT_DL llext_dl.c)
++  # the process loader reserves kernel address space and places mappings for a process
++  zephyr_library_include_directories_ifdef(CONFIG_LLEXT_DL
++    ${ZEPHYR_BASE}/kernel/include ${ARCH_DIR}/${ARCH}/include)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_SHELL shell.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_EXPERIMENTAL llext_experimental.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_HEAP_K_HEAP llext_kheap.c)
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+index 2d0ebb93ea3..f128a771d6c 100644
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -93,6 +93,59 @@ config LLEXT_DYNAMIC_NEEDED_PATHS
+ 
+ endif # LLEXT_DYNAMIC
+ 
++config LLEXT_DL
++	bool "Load shared objects into processes"
++	depends on LLEXT_DYNAMIC && ZVFS_FS && ZVFS_MMAP && SYS_PROCESS
++	depends on MMU && ARCH_HAS_MEM_PAGE_REMAP && ARCH_HAS_MEM_WRITE_FAULT && !DEMAND_PAGING
++	select ZVFS_PAGE_CACHE
++	select ZVFS_MMAP_PLACED
++	help
++	  Load position-independent shared objects into processes: each open
++	  maps the object's segments from the file through the page cache,
++	  so every process runs the same text pages and copies only the data
++	  pages it writes, binds the object's relocations against the
++	  process's symbol scope, and returns a handle for symbol lookup and
++	  release. Objects are reference counted per process and across
++	  processes, their needed objects are loaded first, and everything a
++	  process holds goes with it. Selected by the consumers that link
++	  dynamically.
++
++if LLEXT_DL
++
++config LLEXT_DL_MAX_PER_PROCESS
++	int "Objects open in one process"
++	default 8
++	range 1 32
++	help
++	  Most shared objects one process may have open at a time, needed
++	  objects and run-time opens together.
++
++config LLEXT_DL_MAX_DEPTH
++	int "Depth of a dependency chain"
++	default 4
++	range 1 16
++	help
++	  Longest chain of needed objects followed from an open: an object
++	  whose needed objects reach deeper is refused with -ELOOP, as is a
++	  cycle.
++
++config LLEXT_DL_PATH_MAX
++	int "Longest path of an object"
++	default 128
++	range 16 1024
++	help
++	  Most bytes of a path given to llext_dl_open(), the search path
++	  directory and the needed object's name together included.
++
++config LLEXT_DL_LIBRARY_PATH
++	string "Directories searched for needed objects"
++	default "/lib:/usr/lib"
++	help
++	  Colon-separated directories in which a needed object is looked for
++	  by name, in order, after the objects the process already has open.
++
++endif # LLEXT_DL
++
+ config LLEXT_REGION_BLOCKS
+ 	bool "Allocate extension regions as two blocks"
+ 	help
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+new file mode 100644
+index 00000000000..2bd59b5cc51
+--- /dev/null
++++ b/subsys/llext/llext_dl.c
+@@ -0,0 +1,1040 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * Shared objects in processes: an image is a parsed file, shared by every
++ * process that has it open; an instance is one process's mapping of it, a
++ * span of address space with the file's pages placed in it and relocated for
++ * that process. The page cache shares the file's pages, so an instance costs
++ * the data pages its relocations and its writes touch.
++ */
++
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++
++#include <zephyr/internal/syscall_handler.h>
++#include <zephyr/kernel.h>
++#include <zephyr/llext/dl.h>
++#include <zephyr/llext/dynamic.h>
++#include <zephyr/llext/elf.h>
++#include <zephyr/llext/llext.h>
++#include <zephyr/llext/llext_internal.h>
++#include <zephyr/llext/loader.h>
++#include <zephyr/logging/log.h>
++#include <zephyr/sys/fdtable.h>
++#include <zephyr/sys/internal/fdtable_priv.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/sys/zvfs.h>
++#include <zephyr/sys/zvfs_fs.h>
++
++#include <kernel_internal.h>
++
++#include "llext_priv.h"
++
++LOG_MODULE_DECLARE(llext, CONFIG_LLEXT_LOG_LEVEL);
++
++#define DL_PAGE   CONFIG_MMU_PAGE_SIZE
++#define DL_MAX    CONFIG_LLEXT_DL_MAX_PER_PROCESS
++#define DL_NEEDED CONFIG_LLEXT_DYNAMIC_MAX_NEEDED
++
++/* the instance's symbols are in the process's global scope */
++#define DL_GLOBAL BIT(0)
++
++/* a parsed file, known by device and serial number */
++struct dl_image {
++	sys_dnode_t node;
++	uint32_t dev;
++	uint64_t ino;
++	struct llext_dyn dyn;
++	/* DT_SONAME, else the last component of the path first opened: what a needed entry names */
++	char *name;
++	/* instances, in every process */
++	int refs;
++	/* on the chain of the open in progress: a needed entry back to it is a cycle */
++	bool opening;
++};
++
++/* a reservation of address space, shared by an instance and its forked copies */
++struct dl_span {
++	uintptr_t base;
++	size_t size;
++	int refs;
++};
++
++struct dl_inst {
++	/* NULL: a free slot */
++	struct dl_image *img;
++	struct dl_span *span;
++	/* opens and needed references in this process */
++	uint16_t refs;
++	uint8_t flags;
++	/* load order */
++	uint8_t seq;
++	uint8_t ndeps;
++	int8_t deps[DL_NEEDED];
++};
++
++struct dl_proc {
++	struct k_process *proc;
++	struct k_mem_domain *domain;
++	/* buried after the process's exit, until the next loader operation frees it */
++	sys_dnode_t grave;
++	struct dl_inst inst[DL_MAX];
++	uint8_t seq;
++};
++
++static K_MUTEX_DEFINE(dl_lock);
++static sys_dlist_t dl_images = SYS_DLIST_STATIC_INIT(&dl_images);
++
++/*
++ * Reap runs under the process and scheduler locks, where the mutex and the
++ * heap are out of reach: the objects of a reaped process wait here, their
++ * mappings orphaned, and go before the next open.
++ */
++static sys_dlist_t dl_graveyard = SYS_DLIST_STATIC_INIT(&dl_graveyard);
++static struct k_spinlock dl_graveyard_lock;
++
++/* the object's file through the caller's descriptor */
++struct dl_loader {
++	struct llext_loader ldr;
++	int fd;
++};
++
++static int dl_read(struct llext_loader *ldr, void *out, size_t len)
++{
++	struct dl_loader *dl = CONTAINER_OF(ldr, struct dl_loader, ldr);
++
++	return (zvfs_read(dl->fd, out, len) == (ssize_t)len) ? 0 : -EIO;
++}
++
++static int dl_seek(struct llext_loader *ldr, size_t pos)
++{
++	struct dl_loader *dl = CONTAINER_OF(ldr, struct dl_loader, ldr);
++
++	return (zvfs_lseek(dl->fd, (off_t)pos, ZVFS_SEEK_SET) == (off_t)pos) ? 0 : -EIO;
++}
++
++#define DL_LOADER(_fd)                                                                             \
++	{                                                                                          \
++		.ldr = {.read = dl_read, .seek = dl_seek, .storage = LLEXT_STORAGE_TEMPORARY},     \
++		.fd = _fd,                                                                         \
++	}
++
++static void *dl_zalloc(size_t size)
++{
++	void *p = llext_alloc_metadata(size);
++
++	if (p != NULL) {
++		memset(p, 0, size);
++	}
++
++	return p;
++}
++
++/* the image of the file behind @a fd, parsed once; a reference */
++static struct dl_image *image_get(int fd, const char *path, int *err)
++{
++	struct dl_loader *dl;
++	struct dl_image *img;
++	struct zvfs_stat st;
++	const char *name;
++	int ret;
++
++	if (zvfs_fstat(fd, &st) < 0) {
++		*err = -errno;
++		return NULL;
++	}
++	SYS_DLIST_FOR_EACH_CONTAINER(&dl_images, img, node) {
++		if ((img->dev == st.dev) && (img->ino == st.ino)) {
++			img->refs++;
++			return img;
++		}
++	}
++
++	img = dl_zalloc(sizeof(*img));
++	dl = dl_zalloc(sizeof(*dl));
++	if ((img == NULL) || (dl == NULL)) {
++		llext_free_metadata(img);
++		llext_free_metadata(dl);
++		*err = -ENOMEM;
++		return NULL;
++	}
++	*dl = (struct dl_loader)DL_LOADER(fd);
++	ret = llext_dyn_parse(&dl->ldr, (size_t)st.size, &img->dyn);
++	llext_free_metadata(dl);
++	if (ret == 0 && (img->dyn.interp_len != 0)) {
++		/* an interpreter is for the process to run, not the kernel */
++		LOG_DBG("%s: asks for an interpreter", path);
++		ret = -ENOEXEC;
++	}
++	if (ret != 0) {
++		llext_dyn_free(&img->dyn);
++		llext_free_metadata(img);
++		*err = ret;
++		return NULL;
++	}
++	if (img->dyn.soname != 0) {
++		name = llext_dyn_str(&img->dyn, img->dyn.soname);
++	} else {
++		name = strrchr(path, '/');
++		name = (name == NULL) ? path : (name + 1);
++	}
++	img->name = llext_alloc_metadata(strlen(name) + 1);
++	if (img->name == NULL) {
++		llext_dyn_free(&img->dyn);
++		llext_free_metadata(img);
++		*err = -ENOMEM;
++		return NULL;
++	}
++	strcpy(img->name, name);
++	img->dev = st.dev;
++	img->ino = st.ino;
++	img->refs = 1;
++	sys_dlist_append(&dl_images, &img->node);
++
++	return img;
++}
++
++static void image_put(struct dl_image *img)
++{
++	if (--img->refs > 0) {
++		return;
++	}
++	sys_dlist_remove(&img->node);
++	llext_dyn_free(&img->dyn);
++	llext_free_metadata(img->name);
++	llext_free_metadata(img);
++}
++
++static void span_put(struct dl_span *span)
++{
++	if (--span->refs > 0) {
++		return;
++	}
++	z_mem_virt_release((void *)span->base, span->size);
++	llext_free_metadata(span);
++}
++
++static inline struct dl_inst *inst_of(struct dl_proc *dp, int h)
++{
++	if ((dp == NULL) || (h < 0) || (h >= DL_MAX) || (dp->inst[h].img == NULL)) {
++		return NULL;
++	}
++
++	return &dp->inst[h];
++}
++
++/* the open instance with the lowest load-order number above @a after: -1 at the end */
++static int inst_next(const struct dl_proc *dp, int after)
++{
++	int best = -1;
++
++	for (int h = 0; h < DL_MAX; h++) {
++		const struct dl_inst *in = &dp->inst[h];
++
++		if ((in->img == NULL) || (in->refs == 0) ||
++		    ((after >= 0) && (in->seq <= dp->inst[after].seq))) {
++			continue;
++		}
++		if ((best < 0) || (in->seq < dp->inst[best].seq)) {
++			best = h;
++		}
++	}
++
++	return best;
++}
++
++/* the next load-order number; at the end of the range the open instances are renumbered */
++static uint8_t seq_next(struct dl_proc *dp)
++{
++	if (dp->seq == UINT8_MAX) {
++		int8_t order[DL_MAX];
++		int n = 0;
++
++		for (int h = inst_next(dp, -1); h >= 0; h = inst_next(dp, h)) {
++			order[n++] = (int8_t)h;
++		}
++		for (int i = 0; i < n; i++) {
++			dp->inst[order[i]].seq = (uint8_t)i;
++		}
++		dp->seq = (uint8_t)n;
++	}
++
++	return dp->seq++;
++}
++
++/* the open instance whose span holds @a addr: -1 when none does */
++static int inst_at(const struct dl_proc *dp, uintptr_t addr)
++{
++	for (int h = 0; h < DL_MAX; h++) {
++		const struct dl_inst *in = &dp->inst[h];
++
++		if ((in->img != NULL) && (in->refs != 0) && (addr >= in->span->base) &&
++		    (addr - in->span->base < in->span->size)) {
++			return h;
++		}
++	}
++
++	return -1;
++}
++
++/* the instance and its needed instances, breadth first, without repeats */
++static int closure(const struct dl_proc *dp, int h, int8_t *out)
++{
++	uint32_t seen = BIT(h);
++	int n = 0;
++
++	out[n++] = h;
++	for (int i = 0; i < n; i++) {
++		const struct dl_inst *in = &dp->inst[out[i]];
++
++		for (int d = 0; d < in->ndeps; d++) {
++			if ((seen & BIT(in->deps[d])) == 0) {
++				seen |= BIT(in->deps[d]);
++				out[n++] = in->deps[d];
++			}
++		}
++	}
++
++	return n;
++}
++
++static bool sym_defined(const elf_sym_t *sym)
++{
++	unsigned int bind = ELF_ST_BIND(sym->st_info);
++	unsigned int vis = ELF_ST_VISIBILITY(sym->st_other);
++
++	return (sym->st_shndx != SHN_UNDEF) && ((bind == STB_GLOBAL) || (bind == STB_WEAK)) &&
++	       ((vis == STV_DEFAULT) || (vis == STV_PROTECTED));
++}
++
++static bool inst_sym(const struct dl_inst *in, const char *name, uintptr_t *addr)
++{
++	const elf_sym_t *sym = llext_dyn_sym(&in->img->dyn, name);
++
++	if ((sym == NULL) || !sym_defined(sym)) {
++		return false;
++	}
++	*addr = (sym->st_shndx == SHN_ABS) ? sym->st_value : in->span->base + sym->st_value;
++
++	return true;
++}
++
++static bool kernel_sym(const char *name, uintptr_t *addr)
++{
++	const void *exported = llext_find_sym(NULL, name);
++
++	if (exported != NULL) {
++		*addr = (uintptr_t)exported;
++		return true;
++	}
++
++	return false;
++}
++
++/* the global scope: every global instance in load order, then the kernel's exports */
++static bool global_sym(const struct dl_proc *dp, const char *name, uintptr_t *addr)
++{
++	for (int h = inst_next(dp, -1); h >= 0; h = inst_next(dp, h)) {
++		if (((dp->inst[h].flags & DL_GLOBAL) != 0) && inst_sym(&dp->inst[h], name, addr)) {
++			return true;
++		}
++	}
++
++	return kernel_sym(name, addr);
++}
++
++/* the instances loaded after the one holding @a caller, in load order, then the kernel's exports */
++static bool next_sym(const struct dl_proc *dp, uintptr_t caller, const char *name, uintptr_t *addr)
++{
++	for (int h = inst_next(dp, inst_at(dp, caller)); h >= 0; h = inst_next(dp, h)) {
++		if (inst_sym(&dp->inst[h], name, addr)) {
++			return true;
++		}
++	}
++
++	return kernel_sym(name, addr);
++}
++
++/* the scope of a handle: the instance and its needed instances, breadth first */
++static bool closure_sym(const struct dl_proc *dp, int h, const char *name, uintptr_t *addr)
++{
++	int8_t order[DL_MAX];
++	int n = closure(dp, h, order);
++
++	for (int i = 0; i < n; i++) {
++		if (inst_sym(&dp->inst[order[i]], name, addr)) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
++/* place [lo, hi) of the span onto the file from @a off, or onto zeros when @a fd is negative */
++static int place(struct dl_proc *dp, struct dl_inst *in, int fd, size_t off, uintptr_t lo,
++		 uintptr_t hi, int prot)
++{
++	if (hi <= lo) {
++		return 0;
++	}
++
++	return z_zvfs_mmap_placed(dp->proc, dp->domain, fd, off, hi - lo, prot,
++				  (void *)(in->span->base + lo));
++}
++
++/*
++ * The instance's span: each segment's file pages, in pieces at the page
++ * boundaries of the read-only-after-relocation range so that range can be
++ * protected on its own, zeros past the file bytes, both to the page.
++ */
++static int inst_map(struct dl_proc *dp, struct dl_inst *in, int fd)
++{
++	const struct llext_dyn *dyn = &in->img->dyn;
++	/* the linker ends the read-only-after-relocation range on a page; it starts with the segment */
++	uintptr_t relro_lo = ROUND_DOWN(dyn->relro_vaddr, DL_PAGE);
++	uintptr_t relro_hi = ROUND_DOWN(dyn->relro_vaddr + dyn->relro_size, DL_PAGE);
++	uintptr_t prev_end = 0;
++	int ret = 0;
++
++	in->span = dl_zalloc(sizeof(*in->span));
++	if (in->span == NULL) {
++		return -ENOMEM;
++	}
++	in->span->size = ROUND_UP(dyn->vaddr_end, DL_PAGE);
++	in->span->base = (uintptr_t)z_mem_virt_reserve(in->span->size);
++	in->span->refs = 1;
++	if (in->span->base == 0) {
++		llext_free_metadata(in->span);
++		in->span = NULL;
++		return -ENOMEM;
++	}
++
++	for (int i = 0; (ret == 0) && (i < dyn->nload); i++) {
++		const struct llext_dyn_segment *seg = &dyn->load[i];
++		uintptr_t start = ROUND_DOWN(seg->vaddr, DL_PAGE);
++		uintptr_t file_end = ROUND_UP(seg->vaddr + seg->filesz, DL_PAGE);
++		uintptr_t mem_end = ROUND_UP(seg->vaddr + seg->memsz, DL_PAGE);
++		size_t off = ROUND_DOWN(seg->offset, DL_PAGE);
++		int prot = ZVFS_PROT_READ | (((seg->flags & PF_W) != 0) ? ZVFS_PROT_WRITE : 0) |
++			   (((seg->flags & PF_X) != 0) ? ZVFS_PROT_EXEC : 0);
++		/* the pieces: the file part split at the protected range, then the zeros */
++		uintptr_t cut[4] = {start, CLAMP(relro_lo, start, file_end),
++				    CLAMP(relro_hi, start, file_end), file_end};
++
++		if (start < prev_end) {
++			/* two segments on one page: one mapping cannot serve both */
++			LOG_DBG("segment %d shares a page with the one before it", i);
++			ret = -ENOEXEC;
++			break;
++		}
++		prev_end = mem_end;
++		for (int c = 0; (ret == 0) && (c < 3); c++) {
++			ret = place(dp, in, fd, off + (cut[c] - start), cut[c], cut[c + 1], prot);
++		}
++		if (ret == 0) {
++			ret = place(dp, in, -1, 0, file_end, mem_end, prot);
++		}
++		if ((ret == 0) && (seg->memsz > seg->filesz) &&
++		    (((seg->vaddr + seg->filesz) % DL_PAGE) != 0)) {
++			/* the file's bytes after the segment's are not its: zeros */
++			uintptr_t tail = seg->vaddr + seg->filesz;
++
++			ret = z_zvfs_mmap_write(dp->proc, (void *)(in->span->base + tail), NULL,
++						file_end - tail);
++		}
++	}
++
++	return ret;
++}
++
++static void inst_unmap(struct dl_proc *dp, struct dl_inst *in)
++{
++	z_zvfs_munmap_placed(dp->proc, (void *)in->span->base, in->span->size);
++	span_put(in->span);
++	in->span = NULL;
++}
++
++/* the relocation pass's working set, off the caller's stack */
++struct reloc_scratch {
++	struct dl_loader dl;
++	struct llext_dyn_reloc_iter it;
++	struct z_zvfs_mmap_word words[LLEXT_DYN_RELOC_CHUNK];
++};
++
++/* bind every relocation of the instance against the process's scope, then its own */
++static int inst_relocate(struct dl_proc *dp, struct dl_inst *in, int h, int fd)
++{
++	const struct llext_dyn *dyn = &in->img->dyn;
++	struct reloc_scratch *s = dl_zalloc(sizeof(*s));
++	elf_word count = dyn->rela_count + dyn->jmprel_count;
++	size_t pending = 0;
++	int ret = 0;
++
++	if (s == NULL) {
++		return -ENOMEM;
++	}
++	s->dl = (struct dl_loader)DL_LOADER(fd);
++	for (elf_word i = 0; (ret == 0) && (i < count); i++) {
++		struct llext_dyn_rel rel;
++		enum llext_dyn_reloc_kind kind;
++		const uint8_t *dest;
++		elf_addr addend;
++		elf_addr value;
++
++		ret = llext_dyn_reloc_next(&s->dl.ldr, dyn, &s->it, i, &rel);
++		if (ret != 0) {
++			break;
++		}
++		kind = arch_elf_dyn_reloc_kind(rel.type);
++		if (kind == LLEXT_DYN_RELOC_NONE) {
++			continue;
++		}
++		if ((kind == LLEXT_DYN_RELOC_UNSUPPORTED) ||
++		    (llext_dyn_segment(dyn, rel.offset, sizeof(value)) == NULL)) {
++			LOG_DBG("relocation %u: type %u at %lx", (unsigned int)i,
++				(unsigned int)rel.type, (unsigned long)rel.offset);
++			ret = -ENOEXEC;
++			break;
++		}
++		dest = (const uint8_t *)(in->span->base + rel.offset);
++		if (rel.has_addend) {
++			addend = rel.addend;
++		} else if (kind == LLEXT_DYN_RELOC_JUMP_SLOT) {
++			/* a jump slot of the REL format holds its lazy stub, no addend */
++			addend = 0;
++		} else {
++			/* the addend is in place: the file's bytes, through the kernel's view */
++			memcpy(&addend, dest, sizeof(addend));
++		}
++		if (kind == LLEXT_DYN_RELOC_RELATIVE) {
++			value = in->span->base + addend;
++		} else {
++			const elf_sym_t *sym = &dyn->syms[rel.sym];
++			const char *name = llext_dyn_str(dyn, sym->st_name);
++			uintptr_t addr;
++
++			if (!global_sym(dp, name, &addr) && !closure_sym(dp, h, name, &addr)) {
++				if (ELF_ST_BIND(sym->st_info) != STB_WEAK) {
++					LOG_DBG("%s: undefined symbol %s", in->img->name, name);
++					ret = -ENOENT;
++					break;
++				}
++				addr = 0;
++			}
++			value = addr + addend;
++		}
++		s->words[pending++] = (struct z_zvfs_mmap_word){
++			.addr = (uintptr_t)dest,
++			.value = value,
++		};
++		if (pending == ARRAY_SIZE(s->words)) {
++			ret = z_zvfs_mmap_write_words(dp->proc, s->words, pending);
++			pending = 0;
++		}
++	}
++	if ((ret == 0) && (pending > 0)) {
++		ret = z_zvfs_mmap_write_words(dp->proc, s->words, pending);
++	}
++	llext_free_metadata(s);
++	if ((ret == 0) && (dyn->relro_size != 0)) {
++		uintptr_t lo = ROUND_DOWN(dyn->relro_vaddr, DL_PAGE);
++		uintptr_t hi = ROUND_DOWN(dyn->relro_vaddr + dyn->relro_size, DL_PAGE);
++
++		if (hi > lo) {
++			ret = z_zvfs_mprotect_placed(dp->proc, (void *)(in->span->base + lo), hi - lo,
++						     ZVFS_PROT_READ);
++		}
++	}
++
++	return ret;
++}
++
++static int dl_open(struct dl_proc *dp, const char *path, int flags, int depth, llext_dl_t *out);
++
++static int dl_close_handle(struct dl_proc *dp, int h)
++{
++	struct dl_inst *in = inst_of(dp, h);
++
++	if (in == NULL) {
++		return -EBADF;
++	}
++	if (--in->refs > 0) {
++		return 0;
++	}
++	/* the needed instances were referenced by this one */
++	for (int d = 0; d < in->ndeps; d++) {
++		(void)dl_close_handle(dp, in->deps[d]);
++	}
++	inst_unmap(dp, in);
++	image_put(in->img);
++	in->img = NULL;
++
++	return 0;
++}
++
++/* an open instance a needed entry names: by the image's name */
++static int inst_named(const struct dl_proc *dp, const char *name)
++{
++	for (int h = 0; h < DL_MAX; h++) {
++		if ((dp->inst[h].img != NULL) && (strcmp(dp->inst[h].img->name, name) == 0)) {
++			return h;
++		}
++	}
++
++	return -1;
++}
++
++/* a needed object: one already open under that name, else the first on the search path */
++static int dl_open_needed(struct dl_proc *dp, const char *name, int flags, int depth,
++			  llext_dl_t *out)
++{
++	const char *dirs = CONFIG_LLEXT_DL_LIBRARY_PATH;
++	char *path;
++	int h = inst_named(dp, name);
++	int ret = -ENOENT;
++
++	if (h >= 0) {
++		if (dp->inst[h].img->opening) {
++			return -ELOOP;
++		}
++		dp->inst[h].refs++;
++		if ((flags & LLEXT_DL_GLOBAL) != 0) {
++			dp->inst[h].flags |= DL_GLOBAL;
++		}
++		*out = h;
++		return 0;
++	}
++	if (strchr(name, '/') != NULL) {
++		/* a path, where the parser allows one */
++		return dl_open(dp, name, flags, depth, out);
++	}
++	path = llext_alloc_metadata(CONFIG_LLEXT_DL_PATH_MAX);
++	if (path == NULL) {
++		return -ENOMEM;
++	}
++	while ((ret == -ENOENT) && (*dirs != '\0')) {
++		const char *end = strchr(dirs, ':');
++		size_t dirlen = (end == NULL) ? strlen(dirs) : (size_t)(end - dirs);
++
++		if (snprintf(path, CONFIG_LLEXT_DL_PATH_MAX, "%.*s/%s", (int)dirlen, dirs, name) <
++		    CONFIG_LLEXT_DL_PATH_MAX) {
++			ret = dl_open(dp, path, flags, depth, out);
++		}
++		dirs += dirlen + ((end != NULL) ? 1 : 0);
++	}
++	llext_free_metadata(path);
++
++	return ret;
++}
++
++static int dl_open(struct dl_proc *dp, const char *path, int flags, int depth, llext_dl_t *out)
++{
++	struct dl_image *img;
++	struct dl_inst *in = NULL;
++	int loaded = 1;
++	int fd;
++	int h;
++	int ret;
++
++	if (depth > CONFIG_LLEXT_DL_MAX_DEPTH) {
++		return -ELOOP;
++	}
++	fd = zvfs_open(path, ZVFS_O_RDONLY, 0);
++	if (fd < 0) {
++		return ((errno == ENOENT) || (errno == ENOTDIR)) ? -ENOENT : -errno;
++	}
++	img = image_get(fd, path, &ret);
++	if (img == NULL) {
++		goto close;
++	}
++	if (img->opening) {
++		/* needed by something it needs */
++		ret = -ELOOP;
++		goto put;
++	}
++	for (h = 0; h < DL_MAX; h++) {
++		if (dp->inst[h].img == img) {
++			/* open here already: another reference, the same handle */
++			dp->inst[h].refs++;
++			if ((flags & LLEXT_DL_GLOBAL) != 0) {
++				dp->inst[h].flags |= DL_GLOBAL;
++			}
++			*out = h;
++			ret = 0;
++			goto put;
++		}
++	}
++	for (h = 0; (h < DL_MAX) && (dp->inst[h].img != NULL); h++) {
++	}
++	if (h == DL_MAX) {
++		ret = -EMFILE;
++		goto put;
++	}
++	in = &dp->inst[h];
++	*in = (struct dl_inst){
++		.img = img,
++		.flags = ((flags & LLEXT_DL_GLOBAL) != 0) ? DL_GLOBAL : 0,
++	};
++	img->opening = true;
++
++	/* needed objects first, so they are bound and in load order before this one */
++	for (int i = 0; i < img->dyn.nneeded; i++) {
++		llext_dl_t dep;
++
++		ret = dl_open_needed(dp, llext_dyn_str(&img->dyn, img->dyn.needed[i]), flags,
++				     depth + 1, &dep);
++		if (ret < 0) {
++			goto unwind;
++		}
++		loaded += ret;
++		in->deps[in->ndeps++] = (int8_t)dep;
++	}
++	ret = inst_map(dp, in, fd);
++	if (ret != 0) {
++		goto unwind;
++	}
++	/* in the scope at its place in load order: its own definitions bind before the kernel's */
++	in->refs = 1;
++	in->seq = seq_next(dp);
++	ret = inst_relocate(dp, in, h, fd);
++	if (ret != 0) {
++		in->refs = 0;
++		inst_unmap(dp, in);
++		goto unwind;
++	}
++	img->opening = false;
++	(void)zvfs_close(fd);
++	*out = h;
++
++	return loaded;
++
++unwind:
++	for (int d = 0; d < in->ndeps; d++) {
++		(void)dl_close_handle(dp, in->deps[d]);
++	}
++	in->img = NULL;
++	img->opening = false;
++put:
++	image_put(img);
++close:
++	(void)zvfs_close(fd);
++
++	return ret;
++}
++
++static void graveyard_drain(void)
++{
++	while (true) {
++		struct dl_proc *dp = NULL;
++
++		K_SPINLOCK(&dl_graveyard_lock) {
++			sys_dnode_t *node = sys_dlist_get(&dl_graveyard);
++
++			if (node != NULL) {
++				dp = CONTAINER_OF(node, struct dl_proc, grave);
++			}
++		}
++		if (dp == NULL) {
++			break;
++		}
++		/* the process's mappings were orphaned at reap: they go before their spans */
++		z_zvfs_mmap_orphans_release();
++		for (int h = 0; h < DL_MAX; h++) {
++			if (dp->inst[h].img != NULL) {
++				span_put(dp->inst[h].span);
++				image_put(dp->inst[h].img);
++			}
++		}
++		llext_free_metadata(dp);
++	}
++}
++
++void z_llext_dl_release(struct k_process *proc)
++{
++	struct dl_proc *dp = proc->dl;
++
++	if (dp == NULL) {
++		return;
++	}
++	proc->dl = NULL;
++	K_SPINLOCK(&dl_graveyard_lock) {
++		sys_dlist_append(&dl_graveyard, &dp->grave);
++	}
++}
++
++int z_llext_dl_clone(struct k_process *child)
++{
++	struct dl_proc *dp = k_current_get()->process->dl;
++	struct dl_proc *cdp;
++
++	if (dp == NULL) {
++		return 0;
++	}
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	/* the tables of processes that exited since: a fork is a loader operation too */
++	graveyard_drain();
++	cdp = llext_alloc_metadata(sizeof(*cdp));
++	if (cdp == NULL) {
++		k_mutex_unlock(&dl_lock);
++		return -ENOMEM;
++	}
++	/* the same instances at the same addresses: the child's mappings are copies of the caller's */
++	*cdp = *dp;
++	cdp->proc = child;
++#ifdef CONFIG_PROCESS_VM
++	cdp->domain = z_process_vm_domain(child->vm);
++#endif
++	for (int h = 0; h < DL_MAX; h++) {
++		if (cdp->inst[h].img != NULL) {
++			cdp->inst[h].img->refs++;
++			cdp->inst[h].span->refs++;
++		}
++	}
++	child->dl = cdp;
++	k_mutex_unlock(&dl_lock);
++
++	return 0;
++}
++
++/* the caller's table, made on the first open */
++static struct dl_proc *dl_proc_get(bool create)
++{
++	struct k_process *proc = k_current_get()->process;
++	struct dl_proc *dp = proc->dl;
++
++	if ((dp == NULL) && create) {
++		dp = dl_zalloc(sizeof(*dp));
++		if (dp != NULL) {
++			dp->proc = proc;
++#ifdef CONFIG_USERSPACE
++			/* a user thread's objects go into its domain; a kernel thread's, the kernel's view */
++			if (k_is_in_user_syscall()) {
++				dp->domain = k_current_get()->mem_domain_info.mem_domain;
++			}
++#endif
++			proc->dl = dp;
++		}
++	}
++
++	return dp;
++}
++
++int z_impl_llext_dl_open(const char *path, int flags, llext_dl_t *handle)
++{
++	struct dl_proc *dp;
++	int ret;
++
++	if (((flags & ~(LLEXT_DL_NOW | LLEXT_DL_LAZY | LLEXT_DL_GLOBAL | LLEXT_DL_LOCAL)) != 0) ||
++	    ((flags & (LLEXT_DL_GLOBAL | LLEXT_DL_LOCAL)) == (LLEXT_DL_GLOBAL | LLEXT_DL_LOCAL))) {
++		return -EINVAL;
++	}
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	graveyard_drain();
++	dp = dl_proc_get(true);
++	if (dp == NULL) {
++		ret = -ENOMEM;
++	} else if (strchr(path, '/') == NULL) {
++		/* a name: an object open under it, else the search path */
++		ret = dl_open_needed(dp, path, flags, 1, handle);
++	} else {
++		ret = dl_open(dp, path, flags, 1, handle);
++	}
++	k_mutex_unlock(&dl_lock);
++
++	return ret;
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_llext_dl_open(const char *path, int flags, llext_dl_t *handle)
++{
++	llext_dl_t h = -1;
++	char *kpath;
++	int ret;
++
++	K_OOPS(K_SYSCALL_MEMORY_WRITE(handle, sizeof(*handle)));
++	kpath = k_usermode_string_alloc_copy(path, CONFIG_LLEXT_DL_PATH_MAX);
++	if (kpath == NULL) {
++		return -ENAMETOOLONG;
++	}
++	ret = z_impl_llext_dl_open(kpath, flags, &h);
++	k_free(kpath);
++	*handle = h;
++
++	return ret;
++}
++#include <zephyr/syscalls/llext_dl_open_mrsh.c>
++#endif /* CONFIG_USERSPACE */
++
++int z_impl_llext_dl_sym(llext_dl_t handle, const char *name, void **addr)
++{
++	struct dl_proc *dp;
++	uintptr_t value = 0;
++	bool found = false;
++	int ret = 0;
++
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	dp = dl_proc_get(false);
++	if (handle == LLEXT_DL_DEFAULT) {
++		/* a process without objects still sees the kernel's exports */
++		if (dp != NULL) {
++			found = global_sym(dp, name, &value);
++		} else {
++			value = (uintptr_t)llext_find_sym(NULL, name);
++			found = value != 0;
++		}
++	} else if (inst_of(dp, handle) == NULL) {
++		ret = -EBADF;
++	} else {
++		found = closure_sym(dp, handle, name, &value);
++	}
++	k_mutex_unlock(&dl_lock);
++	if (ret == 0) {
++		if (!found) {
++			return -ENOENT;
++		}
++		*addr = (void *)value;
++	}
++
++	return ret;
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_llext_dl_sym(llext_dl_t handle, const char *name, void **addr)
++{
++	void *value = NULL;
++	char *kname;
++	int ret;
++
++	K_OOPS(K_SYSCALL_MEMORY_WRITE(addr, sizeof(*addr)));
++	kname = k_usermode_string_alloc_copy(name, CONFIG_LLEXT_DL_PATH_MAX);
++	if (kname == NULL) {
++		return -ENAMETOOLONG;
++	}
++	ret = z_impl_llext_dl_sym(handle, kname, &value);
++	k_free(kname);
++	if (ret == 0) {
++		*addr = value;
++	}
++
++	return ret;
++}
++#include <zephyr/syscalls/llext_dl_sym_mrsh.c>
++#endif /* CONFIG_USERSPACE */
++
++int z_impl_llext_dl_sym_next(const void *caller, const char *name, void **addr)
++{
++	struct dl_proc *dp;
++	uintptr_t value = 0;
++	bool found;
++
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	dp = dl_proc_get(false);
++	found = (dp != NULL) ? next_sym(dp, (uintptr_t)caller, name, &value)
++			     : kernel_sym(name, &value);
++	k_mutex_unlock(&dl_lock);
++	if (!found) {
++		return -ENOENT;
++	}
++	*addr = (void *)value;
++
++	return 0;
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_llext_dl_sym_next(const void *caller, const char *name, void **addr)
++{
++	void *value = NULL;
++	char *kname;
++	int ret;
++
++	K_OOPS(K_SYSCALL_MEMORY_WRITE(addr, sizeof(*addr)));
++	kname = k_usermode_string_alloc_copy(name, CONFIG_LLEXT_DL_PATH_MAX);
++	if (kname == NULL) {
++		return -ENAMETOOLONG;
++	}
++	ret = z_impl_llext_dl_sym_next(caller, kname, &value);
++	k_free(kname);
++	if (ret == 0) {
++		*addr = value;
++	}
++
++	return ret;
++}
++#include <zephyr/syscalls/llext_dl_sym_next_mrsh.c>
++#endif /* CONFIG_USERSPACE */
++
++int z_impl_llext_dl_close(llext_dl_t handle)
++{
++	int ret;
++
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	ret = dl_close_handle(dl_proc_get(false), handle);
++	k_mutex_unlock(&dl_lock);
++
++	return ret;
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_llext_dl_close(llext_dl_t handle)
++{
++	return z_impl_llext_dl_close(handle);
++}
++#include <zephyr/syscalls/llext_dl_close_mrsh.c>
++#endif /* CONFIG_USERSPACE */
++
++int z_impl_llext_dl_info(llext_dl_t handle, struct llext_dl_info *info)
++{
++	struct dl_inst *in;
++	int ret = 0;
++
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	in = inst_of(dl_proc_get(false), handle);
++	if (in == NULL) {
++		ret = -EBADF;
++	} else {
++		const struct llext_dyn *dyn = &in->img->dyn;
++		uintptr_t base = in->span->base;
++
++		*info = (struct llext_dl_info){
++			.base = base,
++			.size = in->span->size,
++			.init = (dyn->init != 0) ? base + dyn->init : 0,
++			.fini = (dyn->fini != 0) ? base + dyn->fini : 0,
++			.init_array = (dyn->init_count != 0) ? base + dyn->init_array : 0,
++			.fini_array = (dyn->fini_count != 0) ? base + dyn->fini_array : 0,
++			.init_count = dyn->init_count,
++			.fini_count = dyn->fini_count,
++			.refs = in->refs,
++			.seq = in->seq,
++			.ndeps = in->ndeps,
++		};
++		for (int d = 0; d < in->ndeps; d++) {
++			info->deps[d] = in->deps[d];
++		}
++	}
++	k_mutex_unlock(&dl_lock);
++
++	return ret;
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_llext_dl_info(llext_dl_t handle, struct llext_dl_info *info)
++{
++	struct llext_dl_info kinfo;
++	int ret;
++
++	K_OOPS(K_SYSCALL_MEMORY_WRITE(info, sizeof(*info)));
++	ret = z_impl_llext_dl_info(handle, &kinfo);
++	if (ret == 0) {
++		*info = kinfo;
++	}
++
++	return ret;
++}
++#include <zephyr/syscalls/llext_dl_info_mrsh.c>
++#endif /* CONFIG_USERSPACE */
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+new file mode 100644
+index 00000000000..99b4cf0a37b
+--- /dev/null
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -0,0 +1,44 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++cmake_minimum_required(VERSION 3.28.0)
++find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
++project(llext_dl)
++
++target_sources(app PRIVATE src/main.c)
++
++# The corpus: the dependency-free object and its user from the parser's suite, a
++# chain of two more on top of them, and one with constructors and destructors.
++set(corpus ${ZEPHYR_BASE}/tests/subsys/llext/dynamic/src)
++add_llext_target(libdep
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libdep.so
++  SOURCES ${corpus}/libdep.c
++  TYPE    SHARED
++)
++add_llext_target(libuser
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libuser.so
++  SOURCES ${corpus}/libuser.c
++  TYPE    SHARED
++  NEEDED  libdep
++)
++add_llext_target(libdeep
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libdeep.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libdeep.c
++  TYPE    SHARED
++  NEEDED  libuser
++)
++add_llext_target(libdeeper
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libdeeper.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libdeeper.c
++  TYPE    SHARED
++  NEEDED  libdeep
++)
++add_llext_target(libinit
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libinit.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libinit.c
++  TYPE    SHARED
++)
++foreach(lib libdep libuser libdeep libdeeper libinit)
++  generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${lib}.so
++    ${ZEPHYR_BINARY_DIR}/include/generated/${lib}.inc)
++endforeach()
+diff --git a/tests/subsys/llext/dl/prj.conf b/tests/subsys/llext/dl/prj.conf
+new file mode 100644
+index 00000000000..9aca687b0d1
+--- /dev/null
++++ b/tests/subsys/llext/dl/prj.conf
+@@ -0,0 +1,24 @@
++CONFIG_ZTEST=y
++CONFIG_ZTEST_FATAL_HOOK=y
++CONFIG_LLEXT=y
++CONFIG_LLEXT_TYPE_ELF_SHAREDLIB=y
++CONFIG_LLEXT_DYNAMIC=y
++CONFIG_LLEXT_DL=y
++CONFIG_LLEXT_DL_MAX_PER_PROCESS=4
++CONFIG_LLEXT_DL_MAX_DEPTH=3
++CONFIG_LLEXT_DL_LIBRARY_PATH="/tmp/nowhere:/tmp/lib"
++CONFIG_LLEXT_HEAP_SIZE=64
++CONFIG_FILE_SYSTEM=y
++CONFIG_FILE_SYSTEM_TMPFS=y
++CONFIG_ZVFS=y
++CONFIG_ZVFS_FS=y
++CONFIG_ZVFS_MMAP=y
++CONFIG_ZVFS_MMAP_MAX=32
++CONFIG_ZVFS_OPEN_IGNORE_MIN=y
++CONFIG_ZVFS_OPEN_MAX=12
++CONFIG_PROCESS=y
++CONFIG_SYS_PROCESS=y
++CONFIG_HEAP_MEM_POOL_SIZE=32768
++CONFIG_MAIN_STACK_SIZE=4096
++CONFIG_ZTEST_STACK_SIZE=4096
++CONFIG_TEST_EXTRA_STACK_SIZE=2048
+diff --git a/tests/subsys/llext/dl/src/libdeep.c b/tests/subsys/llext/dl/src/libdeep.c
+new file mode 100644
+index 00000000000..93dd63bf419
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/libdeep.c
+@@ -0,0 +1,12 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++extern int user_twice(int a);
++
++int deep_thrice(int a)
++{
++	return user_twice(a) + a;
++}
+diff --git a/tests/subsys/llext/dl/src/libdeeper.c b/tests/subsys/llext/dl/src/libdeeper.c
+new file mode 100644
+index 00000000000..6717e819d41
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/libdeeper.c
+@@ -0,0 +1,12 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++extern int deep_thrice(int a);
++
++int deeper(int a)
++{
++	return deep_thrice(a) + 1;
++}
+diff --git a/tests/subsys/llext/dl/src/libinit.c b/tests/subsys/llext/dl/src/libinit.c
+new file mode 100644
+index 00000000000..da307811bcc
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/libinit.c
+@@ -0,0 +1,46 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <stdbool.h>
++#include <stddef.h>
++
++/* set by the constructors, in array order, cleared by the destructor */
++int init_marker;
++
++static void init_first(void)
++{
++	init_marker = 4;
++}
++
++static void init_second(void)
++{
++	init_marker *= 10;
++}
++
++static void fini_only(void)
++{
++	init_marker = -1;
++}
++
++void (*const init_array[])(void) __attribute__((section(".init_array"), used)) = {init_first,
++										  init_second};
++void (*const fini_array[])(void) __attribute__((section(".fini_array"), used)) = {fini_only};
++
++/* an undefined weak object: its GOT entry binds to zero */
++extern int weak_missing __attribute__((weak));
++
++int *weak_missing_addr(void)
++{
++	return &weak_missing;
++}
++
++/* a kernel export, bound at open */
++extern bool k_is_in_isr(void);
++
++bool init_in_isr(void)
++{
++	return k_is_in_isr();
++}
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+new file mode 100644
+index 00000000000..7d1c41d82ff
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -0,0 +1,535 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include <zephyr/fs/fs.h>
++#include <zephyr/kernel.h>
++#include <zephyr/llext/dl.h>
++#include <zephyr/sys/thread.h>
++#include <zephyr/sys/zvfs.h>
++#include <zephyr/sys/zvfs_fs.h>
++#include <zephyr/ztest.h>
++#include <zephyr/ztest_error_hook.h>
++
++#define MNT    "/tmp"
++#define LIB    MNT "/lib"
++#define LIBDEP LIB "/libdep.so"
++#define PAGE   CONFIG_MMU_PAGE_SIZE
++
++static const uint8_t libdep_so[] __aligned(8) = {
++#include "libdep.inc"
++};
++static const uint8_t libuser_so[] __aligned(8) = {
++#include "libuser.inc"
++};
++static const uint8_t libdeep_so[] __aligned(8) = {
++#include "libdeep.inc"
++};
++static const uint8_t libdeeper_so[] __aligned(8) = {
++#include "libdeeper.inc"
++};
++static const uint8_t libinit_so[] __aligned(8) = {
++#include "libinit.inc"
++};
++
++static struct fs_mount_t fs_mnt = {
++	.type = FS_TMPFS,
++	.mnt_point = MNT,
++};
++
++static void write_file(const char *path, const void *data, size_t len)
++{
++	int fd = zvfs_open(path, ZVFS_O_WRONLY | ZVFS_O_CREAT | ZVFS_O_TRUNC, 0600);
++
++	zassert_true(fd >= 0, "creating %s failed: %d", path, errno);
++	zassert_equal(zvfs_write(fd, data, len), (ssize_t)len, "writing %s failed: %d", path, errno);
++	zassert_ok(zvfs_close(fd));
++}
++
++/* opens @a path, expecting @a loaded objects to be loaded by it */
++static llext_dl_t dl_open_loading(const char *path, int flags, int loaded)
++{
++	llext_dl_t h = -1;
++	int ret = llext_dl_open(path, flags, &h);
++
++	zassert_true(ret >= 0, "opening %s failed: %d", path, ret);
++	zassert_equal(ret, loaded, "opening %s loaded %d objects, expected %d", path, ret, loaded);
++	zassert_true(h >= 0, "handle %d", h);
++
++	return h;
++}
++
++static llext_dl_t dl_open(const char *path, int flags)
++{
++	llext_dl_t h = -1;
++	int ret = llext_dl_open(path, flags, &h);
++
++	zassert_true(ret >= 0, "opening %s failed: %d", path, ret);
++	zassert_true(h >= 0, "handle %d", h);
++
++	return h;
++}
++
++static void *dl_sym(llext_dl_t h, const char *name)
++{
++	void *addr = NULL;
++	int ret = llext_dl_sym(h, name, &addr);
++
++	zassert_ok(ret, "%s in %d: %d", name, h, ret);
++	zassert_not_null(addr, "%s in %d", name, h);
++
++	return addr;
++}
++
++static void expect_open_error(const char *path, int flags, int err)
++{
++	llext_dl_t h = -1;
++	int ret = llext_dl_open(path, flags, &h);
++
++	zassert_equal(ret, err, "opening %s: %d, expected %d", path, ret, err);
++}
++
++/* page frames are counted in kernel mode only: the count is not a system call */
++static size_t frames_free(void)
++{
++	return k_is_user_context() ? 0 : k_mem_free_get();
++}
++
++static void expect_frames(size_t before, const char *what)
++{
++	if (!k_is_user_context()) {
++		zassert_equal(k_mem_free_get(), before, "%s: %zd bytes of frames", what,
++			      (ssize_t)before - (ssize_t)k_mem_free_get());
++	}
++}
++
++/* arguments, files that are not objects, and the search for needed objects */
++static void open_refused(void)
++{
++	expect_open_error(LIBDEP, LLEXT_DL_GLOBAL | LLEXT_DL_LOCAL, -EINVAL);
++	expect_open_error(LIBDEP, BIT(7), -EINVAL);
++	expect_open_error(LIB "/nope.so", 0, -ENOENT);
++	expect_open_error(LIB "/text.txt", 0, -ENOEXEC);
++	/* a chain one longer than the kernel follows */
++	expect_open_error(LIB "/libdeeper.so", 0, -ELOOP);
++}
++
++/*
++ * An object opened twice is one instance; a needed object is found by name on
++ * the search path; the open reports what it loaded.
++ */
++static void open_shared(void)
++{
++	size_t before = frames_free();
++	llext_dl_t dep = dl_open_loading(LIBDEP, LLEXT_DL_NOW, 1);
++	llext_dl_t again = dl_open_loading(LIBDEP, LLEXT_DL_LAZY, 0);
++	llext_dl_t user = dl_open_loading(LIB "/libuser.so", 0, 1);
++	struct llext_dl_info info;
++	void *a, *b;
++
++	zassert_equal(again, dep, "a second open gave another handle");
++	zassert_ok(llext_dl_info(user, &info));
++	zassert_equal(info.ndeps, 1);
++	zassert_equal(info.deps[0], dep, "libuser's libdep is another instance");
++	zassert_equal(info.refs, 1);
++	zassert_ok(llext_dl_info(dep, &info));
++	zassert_equal(info.refs, 3, "two opens and a needed reference");
++	/* a name: the object open under it, else the search path */
++	zassert_equal(dl_open_loading("libdep.so", 0, 0), dep, "a name found another object");
++	zassert_ok(llext_dl_close(dep));
++	expect_open_error("nope.so", 0, -ENOENT);
++	a = dl_sym(dep, "dep_add");
++	b = dl_sym(user, "dep_add");
++	zassert_equal(a, b, "the needed object's symbol differs from the handle's");
++
++	zassert_ok(llext_dl_close(again));
++	zassert_ok(llext_dl_close(dep));
++	/* libuser still holds libdep */
++	zassert_equal(dl_sym(user, "dep_add"), a);
++	zassert_ok(llext_dl_close(user));
++	zassert_equal(llext_dl_sym(dep, "dep_add", &a), -EBADF, "libdep outlived its last user");
++	expect_frames(before, "after closing everything");
++}
++
++/* the per-process limit counts needed objects too */
++static void open_limit(void)
++{
++	llext_dl_t h[CONFIG_LLEXT_DL_MAX_PER_PROCESS];
++	llext_dl_t dep, deep;
++
++	/* libdeep needs libuser needs libdep: three */
++	deep = dl_open_loading(LIB "/libdeep.so", 0, 3);
++	h[0] = dl_open(LIB "/libinit.so", 0);
++	expect_open_error(LIB "/libdeeper.so", 0, -EMFILE);
++	zassert_ok(llext_dl_close(h[0]));
++	/* room again, and the chain already open is no deeper for it */
++	h[0] = dl_open_loading(LIB "/libdeeper.so", 0, 1);
++	zassert_equal(((int (*)(int))dl_sym(h[0], "deeper"))(2), 2 * 2 + 2 + 1);
++	zassert_ok(llext_dl_close(h[0]));
++	dep = dl_sym(deep, "dep_add") != NULL ? 0 : -1;
++	zassert_equal(dep, 0);
++	zassert_ok(llext_dl_close(deep));
++	expect_open_error(LIB "/libdeeper.so", 0, -ELOOP);
++}
++
++#ifdef CONFIG_SYS_PROCESS
++static K_THREAD_STACK_DEFINE(child_stack, 4096);
++static struct k_thread child_thread;
++
++/* open two objects, call into one, and leave without closing */
++static void leaver(void *p1, void *p2, void *p3)
++{
++	llext_dl_t user, init;
++	int (*user_twice)(int);
++	int n = 0;
++
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	/* two objects loaded, then one */
++	if (llext_dl_open(LIB "/libuser.so", 0, &user) == 2) {
++		n++;
++		if (llext_dl_sym(user, "user_twice", (void **)&user_twice) == 0) {
++			n += user_twice(10);
++		}
++	}
++	if (llext_dl_open(LIB "/libinit.so", LLEXT_DL_GLOBAL, &init) == 1) {
++		n++;
++	}
++	k_exit(n);
++}
++
++/* what a process leaves open goes with it */
++static void open_process_exit(void)
++{
++	size_t before = frames_free();
++	struct sys_clone_args args = {
++		.entry = leaver,
++		.thread = &child_thread,
++		.stack = child_stack,
++		.stack_size = K_THREAD_STACK_SIZEOF(child_stack),
++		.prio = K_PRIO_PREEMPT(0),
++	};
++	k_pid_t child = NULL;
++	int wstatus = -1;
++	llext_dl_t h;
++
++	zassert_ok(sys_clone(&args, &child));
++	zassert_ok(k_waitpid(child, NULL, &wstatus, 0, K_FOREVER));
++	zassert_true(K_WIFEXITED(wstatus), "wait status 0x%x", wstatus);
++	zassert_equal(K_WEXITSTATUS(wstatus), 22, "the child got %d of 22", K_WEXITSTATUS(wstatus));
++	/* the next open buries the child's objects; nothing of them is in this process */
++	h = dl_open(LIBDEP, 0);
++	zassert_equal(llext_dl_sym(LLEXT_DL_DEFAULT, "init_marker", (void **)&child), -ENOENT,
++		      "the child's global object is in this process's scope");
++	zassert_ok(llext_dl_close(h));
++	expect_frames(before, "after the child's objects were buried");
++}
++#endif /* CONFIG_SYS_PROCESS */
++
++#ifdef CONFIG_PROCESS_VM
++static void fork_child(void *p1, void *p2, void *p3)
++{
++	llext_dl_t user = (llext_dl_t)(intptr_t)p1;
++	int (*user_twice)(int) = p2;
++	int **user_pointer = p3;
++	int (*dep_add)(int, int);
++	int seen = 0;
++
++	/* the inherited instance: its code runs, its handle resolves, its data is this process's */
++	seen |= (user_twice(1) == 2) ? BIT(0) : 0;
++	seen |= (user_twice(1) == 2) ? BIT(1) : 0;
++	seen |= (**user_pointer == 3) ? BIT(2) : 0;
++	seen |= (llext_dl_sym(user, "dep_add", (void **)&dep_add) == 0) ? BIT(3) : 0;
++	seen |= ((dep_add != NULL) && (dep_add(2, 2) == 4)) ? BIT(4) : 0;
++	seen |= (llext_dl_close(user) == 0) ? BIT(5) : 0;
++	seen |= (llext_dl_close(user) == -EBADF) ? BIT(6) : 0;
++	k_exit(seen);
++}
++
++/* a process cloned with its address space has the caller's objects, on copied data */
++static void open_fork(void)
++{
++	llext_dl_t user = dl_open(LIB "/libuser.so", 0);
++	int (*user_twice)(int) = dl_sym(user, "user_twice");
++	int **user_pointer = dl_sym(user, "user_pointer");
++	struct sys_clone_args args = {
++		.flags = SYS_CLONE_VM_COPY,
++		.entry = fork_child,
++		.p1 = (void *)(intptr_t)user,
++		.p2 = user_twice,
++		.p3 = user_pointer,
++		.stack_size = 4096,
++		.prio = k_thread_priority_get(k_current_get()),
++		.options = K_USER,
++	};
++	k_pid_t child = NULL;
++	int wstatus = -1;
++
++	zassert_equal(user_twice(1), 2);
++	zassert_equal(**user_pointer, 1);
++	zassert_ok(sys_clone(&args, &child));
++	zassert_ok(k_waitpid(child, NULL, &wstatus, 0, K_FOREVER));
++	zassert_true(K_WIFEXITED(wstatus), "wait status 0x%x", wstatus);
++	zassert_equal(K_WEXITSTATUS(wstatus), 0x7f, "the child saw %#x of 0x7f",
++		      K_WEXITSTATUS(wstatus));
++	/* the child's calls and close were its own */
++	zassert_equal(**user_pointer, 1, "the child's writes reached the parent");
++	zassert_equal(user_twice(1), 2);
++	zassert_equal(**user_pointer, 2);
++	zassert_ok(llext_dl_close(user));
++}
++#endif /* CONFIG_PROCESS_VM */
++
++ZTEST_USER(llext_dl, test_llext_dl_open)
++{
++	open_refused();
++	open_shared();
++	open_limit();
++#ifdef CONFIG_SYS_PROCESS
++	if (!k_is_user_context()) {
++		open_process_exit();
++	}
++#endif
++#ifdef CONFIG_PROCESS_VM
++	if (k_is_user_context()) {
++		open_fork();
++	}
++#endif
++}
++
++ZTEST_USER(llext_dl, test_llext_dl_sym)
++{
++	llext_dl_t dep = dl_open(LIBDEP, 0);
++	llext_dl_t user = dl_open(LIB "/libuser.so", 0);
++	llext_dl_t init;
++	int (*dep_add)(int, int) = dl_sym(dep, "dep_add");
++	const char *(*dep_who)(void) = dl_sym(dep, "dep_who");
++	int (*user_twice)(int) = dl_sym(user, "user_twice");
++	int *dep_counter = dl_sym(dep, "dep_counter");
++	int **user_pointer = dl_sym(user, "user_pointer");
++	int *(*weak_missing_addr)(void);
++	bool (*init_in_isr)(void);
++	void *addr = NULL;
++
++	/* the object's own symbols, and code bound through its GOT and PLT */
++	zassert_equal(dep_add(2, 3), 5);
++	zassert_equal(*dep_counter, 1);
++	zassert_str_equal(dep_who(), "libdep");
++	zassert_equal(user_twice(3), 6);
++	zassert_equal(*dep_counter, 3, "libuser's libdep is not this libdep");
++	zassert_equal(**user_pointer, 1, "the relocated pointer misses its target");
++
++	/* a handle names the object and what it needs, not the other way round */
++	zassert_equal(dl_sym(user, "dep_counter"), dep_counter);
++	zassert_equal(llext_dl_sym(dep, "user_twice", &addr), -ENOENT);
++	zassert_equal(llext_dl_sym(dep, "no_such_symbol", &addr), -ENOENT);
++	zassert_equal(llext_dl_sym(CONFIG_LLEXT_DL_MAX_PER_PROCESS, "dep_add", &addr), -EBADF);
++	zassert_equal(llext_dl_sym(-2, "dep_add", &addr), -EBADF);
++
++	/* the global scope: kernel exports always, an object's symbols once opened global */
++	zassert_ok(llext_dl_sym(LLEXT_DL_DEFAULT, "k_is_in_isr", &addr));
++	zassert_equal(addr, (void *)k_is_in_isr);
++	zassert_equal(llext_dl_sym(LLEXT_DL_DEFAULT, "dep_add", &addr), -ENOENT,
++		      "a local object is in the global scope");
++	init = dl_open(LIB "/libinit.so", LLEXT_DL_GLOBAL);
++	zassert_ok(llext_dl_sym(LLEXT_DL_DEFAULT, "init_marker", &addr));
++	zassert_equal(addr, dl_sym(init, "init_marker"));
++	zassert_equal(llext_dl_sym(LLEXT_DL_DEFAULT, "dep_add", &addr), -ENOENT);
++	/* a second open with LLEXT_DL_GLOBAL promotes an object */
++	zassert_equal(dl_open(LIBDEP, LLEXT_DL_GLOBAL), dep);
++	zassert_equal(dl_sym(LLEXT_DL_DEFAULT, "dep_add"), (void *)dep_add);
++	zassert_ok(llext_dl_close(dep));
++
++	/* bindings: an undefined weak object is null, a kernel export is the kernel's */
++	weak_missing_addr = dl_sym(init, "weak_missing_addr");
++	zassert_is_null(weak_missing_addr());
++	init_in_isr = dl_sym(init, "init_in_isr");
++	if (!k_is_user_context()) {
++		zassert_false(init_in_isr());
++	}
++
++	zassert_ok(llext_dl_close(init));
++	zassert_ok(llext_dl_close(user));
++	zassert_ok(llext_dl_close(dep));
++}
++
++/*
++ * libinit and libdeep are opened here in that order; libdep and libuser may be
++ * open already (the fault tests leave theirs), which puts them before both.
++ */
++ZTEST_USER(llext_dl, test_llext_dl_sym_next)
++{
++	llext_dl_t dep = dl_open(LIBDEP, 0);
++	llext_dl_t init = dl_open(LIB "/libinit.so", 0);
++	llext_dl_t deep = dl_open(LIB "/libdeep.so", 0);
++	const void *in_dep = dl_sym(dep, "dep_add");
++	const void *in_init = dl_sym(init, "init_marker");
++	const void *in_deep = dl_sym(deep, "deep_thrice");
++	void *addr = NULL;
++
++	/* from an object: the objects loaded after it, whatever their scope, then the kernel */
++	zassert_ok(llext_dl_sym_next(in_dep, "deep_thrice", &addr));
++	zassert_equal(addr, in_deep);
++	zassert_ok(llext_dl_sym_next(in_init, "deep_thrice", &addr));
++	zassert_equal(addr, in_deep);
++	zassert_equal(llext_dl_sym_next(in_deep, "deep_thrice", &addr), -ENOENT,
++		      "an object found itself after itself");
++	zassert_equal(llext_dl_sym_next(in_init, "init_marker", &addr), -ENOENT,
++		      "the next init_marker is the caller's own");
++	zassert_equal(llext_dl_sym_next(in_deep, "init_marker", &addr), -ENOENT,
++		      "an object loaded earlier is after");
++	zassert_ok(llext_dl_sym_next(in_deep, "k_is_in_isr", &addr));
++	zassert_equal(addr, (void *)k_is_in_isr);
++	/* from no object: everything, in load order */
++	zassert_ok(llext_dl_sym_next((const void *)k_is_in_isr, "init_marker", &addr));
++	zassert_equal(addr, in_init);
++	zassert_ok(llext_dl_sym_next(NULL, "dep_add", &addr));
++	zassert_equal(addr, in_dep);
++	zassert_equal(llext_dl_sym_next(NULL, "no_such_symbol", &addr), -ENOENT);
++
++	zassert_ok(llext_dl_close(deep));
++	zassert_ok(llext_dl_close(init));
++	zassert_ok(llext_dl_close(dep));
++}
++
++ZTEST_USER(llext_dl, test_llext_dl_close)
++{
++	size_t before = frames_free();
++	llext_dl_t dep = dl_open(LIBDEP, 0);
++	llext_dl_t user = dl_open(LIB "/libuser.so", 0);
++	int *dep_counter = dl_sym(dep, "dep_counter");
++	void *addr;
++
++	zassert_equal(llext_dl_close(CONFIG_LLEXT_DL_MAX_PER_PROCESS), -EBADF);
++	zassert_equal(llext_dl_close(-1), -EBADF);
++
++	/* every open is a reference; the last close of libuser drops its libdep reference */
++	zassert_equal(dl_open(LIB "/libuser.so", 0), user);
++	zassert_ok(llext_dl_close(user));
++	zassert_equal(dl_sym(user, "dep_counter"), dep_counter);
++	zassert_ok(llext_dl_close(user));
++	zassert_equal(llext_dl_sym(user, "user_twice", &addr), -EBADF);
++	zassert_equal(dl_sym(dep, "dep_counter"), dep_counter, "libdep went with libuser");
++	zassert_ok(llext_dl_close(dep));
++	zassert_equal(llext_dl_sym(dep, "dep_counter", &addr), -EBADF);
++	zassert_equal(llext_dl_close(dep), -EBADF);
++	expect_frames(before, "after the last close");
++
++	/* an object comes back as new: its data as in the file */
++	dep = dl_open(LIBDEP, 0);
++	dep_counter = dl_sym(dep, "dep_counter");
++	zassert_equal(*dep_counter, 0, "a reopened object kept its old data");
++	*dep_counter = 5;
++	zassert_ok(llext_dl_close(dep));
++	dep = dl_open(LIBDEP, 0);
++	zassert_equal(*(int *)dl_sym(dep, "dep_counter"), 0);
++	zassert_ok(llext_dl_close(dep));
++	expect_frames(before, "after reopening");
++}
++
++ZTEST_USER(llext_dl, test_llext_dl_info)
++{
++	llext_dl_t init = dl_open(LIB "/libinit.so", 0);
++	llext_dl_t user = dl_open(LIB "/libuser.so", 0);
++	struct llext_dl_info info;
++	int *init_marker = dl_sym(init, "init_marker");
++	void (**ctor)(void);
++	uint8_t seq_dep;
++
++	zassert_equal(llext_dl_info(CONFIG_LLEXT_DL_MAX_PER_PROCESS, &info), -EBADF);
++
++	zassert_ok(llext_dl_info(init, &info));
++	zassert_equal(info.base % PAGE, 0, "base %lx", (unsigned long)info.base);
++	zassert_true(info.size >= PAGE);
++	zassert_true(((uintptr_t)init_marker >= info.base) &&
++		     ((uintptr_t)init_marker < info.base + info.size));
++	zassert_equal(info.ndeps, 0);
++	zassert_equal(info.init, 0);
++	zassert_equal(info.fini, 0);
++	/* the arrays are relocated: the caller runs them, in order */
++	zassert_equal(info.init_count, 2);
++	zassert_equal(info.fini_count, 1);
++	zassert_equal(*init_marker, 0);
++	ctor = (void (**)(void))info.init_array;
++	for (int i = 0; i < info.init_count; i++) {
++		ctor[i]();
++	}
++	zassert_equal(*init_marker, 40, "constructors ran out of order or not at all: %d",
++		      *init_marker);
++	ctor = (void (**)(void))info.fini_array;
++	ctor[0]();
++	zassert_equal(*init_marker, -1);
++
++	zassert_equal(info.refs, 1);
++	zassert_ok(llext_dl_info(user, &info));
++	zassert_equal(info.ndeps, 1);
++	zassert_equal(info.init_count, 0);
++	zassert_equal(info.fini_count, 0);
++	/* load order: libinit, libuser's libdep, libuser; the numbers are the process's */
++	zassert_ok(llext_dl_info(info.deps[0], &info));
++	zassert_equal(info.refs, 1, "libdep is referenced by libuser alone");
++	seq_dep = info.seq;
++	zassert_ok(llext_dl_info(user, &info));
++	zassert_true(info.seq > seq_dep, "libuser (%u) before its libdep (%u)", info.seq, seq_dep);
++	zassert_ok(llext_dl_info(init, &info));
++	zassert_true(info.seq < seq_dep, "libinit (%u) after libdep (%u)", info.seq, seq_dep);
++	zassert_ok(llext_dl_close(user));
++	zassert_ok(llext_dl_close(init));
++}
++
++#ifdef CONFIG_TEST_USERSPACE
++/* the object's text is not the process's to write */
++ZTEST_USER(llext_dl, test_llext_dl_open_fault)
++{
++	llext_dl_t dep = dl_open(LIBDEP, 0);
++	uint8_t *text = dl_sym(dep, "dep_add");
++
++	ztest_set_fault_valid(true);
++	*text = 0;
++	ztest_test_fail();
++}
++
++/* the data bound at open stays bound: the GOT page is read-only */
++ZTEST_USER(llext_dl, test_llext_dl_open_relro_fault)
++{
++	llext_dl_t user = dl_open(LIB "/libuser.so", 0);
++	struct llext_dl_info info;
++	uintptr_t *got;
++
++	zassert_ok(llext_dl_info(user, &info));
++	/* the first writable page holds the dynamic section and the GOT */
++	got = (uintptr_t *)(info.base + info.size - 2 * PAGE);
++	ztest_set_fault_valid(true);
++	got[0] = 0;
++	ztest_test_fail();
++}
++#endif /* CONFIG_TEST_USERSPACE */
++
++static void *suite_setup(void)
++{
++	zassert_ok(fs_mount(&fs_mnt));
++	zassert_ok(fs_mkdir(LIB));
++	write_file(LIBDEP, libdep_so, sizeof(libdep_so));
++	write_file(LIB "/libuser.so", libuser_so, sizeof(libuser_so));
++	write_file(LIB "/libdeep.so", libdeep_so, sizeof(libdeep_so));
++	write_file(LIB "/libdeeper.so", libdeeper_so, sizeof(libdeeper_so));
++	write_file(LIB "/libinit.so", libinit_so, sizeof(libinit_so));
++	write_file(LIB "/text.txt", "not an object\n", 14);
++
++	return NULL;
++}
++
++static void suite_teardown(void *arg)
++{
++	ARG_UNUSED(arg);
++	(void)fs_unmount(&fs_mnt);
++}
++
++ZTEST_SUITE(llext_dl, NULL, suite_setup, NULL, NULL, suite_teardown);
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+new file mode 100644
+index 00000000000..6d411255262
+--- /dev/null
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -0,0 +1,44 @@
++common:
++  # the fault tests fault on purpose
++  ignore_faults: true
++  tags: llext
++  harness: ztest
++  filter: CONFIG_ARCH_HAS_LLEXT_DYNAMIC_RELOC and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
++  platform_allow:
++    - qemu_x86_64
++    - qemu_cortex_a53
++    - qemu_riscv64
++  extra_configs:
++    - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
++tests:
++  # kernel-mode callers: objects in the kernel's view, frame accounting
++  llext.dl:
++    integration_platforms:
++      - qemu_x86_64
++  # user-mode callers: objects in the caller's domain, protection faults
++  llext.dl.userspace:
++    tags: userspace
++    extra_configs:
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_MAX_THREAD_BYTES=3
++      # an object takes up to four partitions of the caller's domain
++      - CONFIG_MAX_DOMAIN_PARTITIONS=32
++      # a user thread opens a chain of objects inside one system call
++      - CONFIG_PRIVILEGED_STACK_SIZE=8192
++  # a process cloned with its address space keeps its objects
++  llext.dl.vm:
++    filter: CONFIG_ARCH_HAS_PROCESS_VM
++    tags: userspace
++    extra_configs:
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_PROCESS_VM=y
++      - CONFIG_CURRENT_THREAD_USE_TLS=n
++      - CONFIG_MAX_THREAD_BYTES=3
++      - CONFIG_MAX_DOMAIN_PARTITIONS=32
++      - CONFIG_PRIVILEGED_STACK_SIZE=8192
++      - CONFIG_SYS_THREAD_THREAD_MIN=2
++      - CONFIG_SYS_THREAD_STACK_MIN=2
++      - CONFIG_HEAP_MEM_POOL_SIZE=131072
++      - platform:qemu_riscv64/qemu_virt_riscv64:CONFIG_MAX_XLAT_TABLES=48
