@@ -1,0 +1,54 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 5b55eba639b..4be11302fcb 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -53,6 +53,7 @@ config ARM
+ 	  ARM architecture
+ 
+ config ARM64
++	select ARCH_HAS_EXEC_JUMP
+ 	select ARCH_HAS_LLEXT_DYNAMIC_RELOC
+ 	bool
+ 	select ARCH_IS_SET
+diff --git a/arch/arm64/core/CMakeLists.txt b/arch/arm64/core/CMakeLists.txt
+index 69129b11dfd..99885e80242 100644
+--- a/arch/arm64/core/CMakeLists.txt
++++ b/arch/arm64/core/CMakeLists.txt
+@@ -36,6 +36,7 @@ if(${SRAM_LENGTH} GREATER 11 OR ${KERNEL_VM_LENGTH} GREATER 11)
+ endif()
+ 
+ zephyr_library_sources_ifdef(CONFIG_LLEXT elf.c)
++zephyr_library_sources_ifdef(CONFIG_ARCH_HAS_EXEC_JUMP exec_jump.c)
+ zephyr_library_sources_ifdef(CONFIG_FPU_SHARING fpu.c fpu.S)
+ zephyr_library_sources_ifdef(CONFIG_ARM_PAC_PER_THREAD pac.c)
+ zephyr_library_sources_ifdef(CONFIG_ARM_MMU mmu.c mmu.S mmu_default_config.c)
+diff --git a/arch/arm64/core/exec_jump.c b/arch/arm64/core/exec_jump.c
+new file mode 100644
+index 00000000000..94c7152efb0
+--- /dev/null
++++ b/arch/arm64/core/exec_jump.c
+@@ -0,0 +1,24 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/kernel.h>
++
++#include <kernel_arch_interface.h>
++
++FUNC_NORETURN void arch_exec_jump(uintptr_t sp, uintptr_t entry)
++{
++	register uintptr_t x0 __asm__("x0") = sp;
++	register uintptr_t x1 __asm__("x1") = entry;
++
++	/* x0: no finalizer for the program to register */
++	__asm__ volatile("mov sp, x0\n\t"
++			 "mov x0, #0\n\t"
++			 "br x1\n\t"
++			 :
++			 : "r"(x0), "r"(x1)
++			 : "memory");
++	CODE_UNREACHABLE;
++}
