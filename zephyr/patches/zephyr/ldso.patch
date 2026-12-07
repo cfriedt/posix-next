@@ -1,0 +1,2177 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -1226,6 +1226,13 @@ config ARCH_HAS_LLEXT_DYNAMIC_RELOC
+ 	  it implements arch_elf_dyn_reloc_kind(), classifying the dynamic
+ 	  relocation types of its position-independent shared objects.
+ 
++config ARCH_HAS_LDSO
++	bool
++	help
++	  This hidden configuration should be selected by the architecture if
++	  the dynamic linker in user mode (lib/ldso) has its entry sequence
++	  and relocation table for it.
++
+ config ARCH_HAS_EXEC_JUMP
+ 	bool
+ 	help
+diff --git a/doc/services/index.rst b/doc/services/index.rst
+--- a/doc/services/index.rst
++++ b/doc/services/index.rst
+@@ -156,3 +156,4 @@ different platforms.
+ 
+          portability/index
+          zvfs/index
++   ldso/index
+diff --git a/doc/services/ldso/index.rst b/doc/services/ldso/index.rst
+new file mode 100644
+--- /dev/null
++++ b/doc/services/ldso/index.rst
+@@ -0,0 +1,60 @@
++.. _ldso:
++
++Dynamic linker in user mode (ld.so)
++###################################
++
++With :kconfig:option:`CONFIG_LDSO`, ``lib/ldso`` builds a dynamic linker that
++runs in user mode: a position-independent program an application installs as
++the program interpreter of its executables (the ``INTERP`` argument of
++``add_llext_target()``), under the path those executables name in their
++``PT_INTERP``. An application gets it from ``add_ldso_target(<target> OUTPUT
++<file>)`` and ships the file on the file system its executables are loaded
++from, as :zephyr_file:`tests/lib/ldso` does.
++
++The kernel (:kconfig:option:`CONFIG_LLEXT_DL_INTERP`) maps the executable and
++the linker as they are and enters the linker at ``_dlstart`` on the System V
++initial stack. The linker applies its own relative relocations before it
++touches a global, reads the auxiliary vector for the executable's program
++headers, maps the executable's needed objects (by name among the objects
++already open, then in the directories of
++:kconfig:option:`CONFIG_LLEXT_DL_LIBRARY_PATH`, and with
++:kconfig:option:`CONFIG_LDSO_LD_LIBRARY_PATH` those of ``LD_LIBRARY_PATH``
++first) with ``zvfs_mmap()`` as the kernel linker would: a reservation for the
++span, each segment placed in it from the file, zeros past the file's bytes,
++the pages of the read-only-after-relocation range apart so they can be
++protected. It binds every relocation in the executable's order: the executable
++and the objects in the global scope in load order, the linker's own exports,
++then the kernel's exported symbols through ``llext_dl_sym()``, then the
++object's own needed objects; protects ``PT_GNU_RELRO``; runs ``DT_INIT`` and
++``DT_INIT_ARRAY`` of needed objects before the objects that need them; binds
++the executable's ``environ``, if it exports one, to its environment; and calls
++``main(argc, argv, envp)``, whose return value goes to ``exit()``.
++
++It exports ``dlopen()``, ``dlsym()``, ``dlclose()`` and ``dlerror()`` with
++POSIX's signatures and ``RTLD_NOW``, ``RTLD_LAZY`` (bound at open all the same),
++``RTLD_GLOBAL``, ``RTLD_LOCAL``, ``RTLD_DEFAULT`` and ``RTLD_NEXT``, and the
++same entry points under the names of :ref:`<zephyr/llext/dlfcn.h> <llext>`
++(``llext_dlopen()``, ``llext_dlsym()``, ``llext_dlsym_at()``,
++``llext_dlclose()``, ``llext_dlerror()``), so a program that references either
++set binds to the linker itself. An error stays pending for ``dlerror()`` until
++it is read, through calls that succeed, as POSIX has it. Handles are the
++linker's objects; an object is opened once per process, reference counted, and
++unmapped, its destructors run first, when the last reference goes; its needed
++objects go with it. Everything the linker maps belongs to the process, so the
++kernel releases it when the process exits by any route, and a malformed object
++can hurt only the process that loads it. The limits are the kernel linker's:
++:kconfig:option:`CONFIG_LLEXT_DL_MAX_PER_PROCESS` objects,
++:kconfig:option:`CONFIG_LLEXT_DL_MAX_DEPTH` for a chain of needed objects,
++:kconfig:option:`CONFIG_LLEXT_DL_PATH_MAX` for a path. The linker makes its
++system calls directly, binds no kernel symbol, and has no C library: a leader's
++stack holds the initial stack it was started on, twice the argument budget
++(:kconfig:option:`CONFIG_SYS_PROCESS_ARG_BYTES`) for the vectors and the strings,
++and the thread-local block, before the program's own frames, so an interpreted
++process wants a leader stack a few kilobytes larger than the same program bound by
++the kernel linker (:kconfig:option:`CONFIG_SYS_THREAD_STACK_SIZE` for a pool-drawn
++leader); a forked child that runs deeper than its parent is the first to overflow.
++
++:zephyr_file:`tests/lib/ldso` starts the parser suite's corpus under the linker:
++an executable whose ``main()`` calls a needed object and reads its environment,
++run twice to show the pages shared and given back, and one that exercises each
++entry point and exits with a bit per check.
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -12,6 +12,7 @@ add_subdirectory(mem_blocks)
+ add_subdirectory(midi2)
+ add_subdirectory_ifdef(CONFIG_NET_BUF net_buf)
+ add_subdirectory(os)
++add_subdirectory_ifdef(CONFIG_LDSO ldso)
+ add_subdirectory(utils)
+ add_subdirectory_ifdef(CONFIG_SMF smf)
+ add_subdirectory_ifdef(CONFIG_MIN_HEAP min_heap)
+diff --git a/lib/Kconfig b/lib/Kconfig
+--- a/lib/Kconfig
++++ b/lib/Kconfig
+@@ -23,6 +23,8 @@ source "lib/net_buf/Kconfig"
+ 
+ source "lib/os/Kconfig"
+ 
++source "lib/ldso/Kconfig"
++
+ source "lib/smf/Kconfig"
+ 
+ source "lib/runtime/Kconfig"
+diff --git a/lib/ldso/CMakeLists.txt b/lib/ldso/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/CMakeLists.txt
+@@ -0,0 +1,36 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# The dynamic linker is not part of the kernel image: an application builds
++# it as a program of its own with add_ldso_target() and installs the output
++# where its executables' PT_INTERP points (the INTERP argument of their
++# add_llext_target() calls).
++set(LDSO_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "lib/ldso sources")
++
++# add_ldso_target(<target> OUTPUT <file>)
++#
++# Build ld.so as <file>, a shared object with no needed objects of its own,
++# bound at load time, every internal reference position independent, entered
++# at _dlstart with the stack the kernel laid out.
++function(add_ldso_target target_name)
++  set(single_args OUTPUT)
++  cmake_parse_arguments(PARSE_ARGV 1 LDSO "" "${single_args}" "")
++  zephyr_check_arguments_required_all("add_ldso_target" LDSO OUTPUT)
++
++  set(sources
++    ${LDSO_SOURCE_DIR}/dlstart.c
++    ${LDSO_SOURCE_DIR}/ldso.c
++    ${LDSO_SOURCE_DIR}/string.c
++  )
++  # internal references never go through the GOT: the bootstrap runs unrelocated
++  list(APPEND LLEXT_APPEND_FLAGS -fvisibility=hidden -fno-builtin -fno-stack-protector)
++  add_llext_target(${target_name}
++    OUTPUT  ${LDSO_OUTPUT}
++    SOURCES ${sources}
++    TYPE    SHARED
++    SONAME  ld.so
++    ENTRY   _dlstart
++  )
++  target_link_options(${target_name}_llext_lib PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined)
++  target_include_directories(${target_name}_llext_lib PRIVATE ${LDSO_SOURCE_DIR})
++endfunction()
+diff --git a/lib/ldso/Kconfig b/lib/ldso/Kconfig
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/Kconfig
+@@ -0,0 +1,26 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++config LDSO
++	bool "Dynamic linker in user mode (ld.so)"
++	depends on LLEXT_DL_INTERP && ARCH_HAS_LDSO
++	help
++	  Build lib/ldso as a position-independent program an application
++	  installs as the program interpreter of its executables (see
++	  add_ldso_target()). Started by the kernel on the executable's initial
++	  stack, it relocates itself, maps the executable's needed objects,
++	  binds every relocation in the process's own address space, runs the
++	  constructors and enters main(); it also provides dlopen(), dlsym(),
++	  dlclose() and dlerror() to the process. A bad object can hurt only
++	  the process that loads it.
++
++if LDSO
++
++config LDSO_LD_LIBRARY_PATH
++	bool "Honour LD_LIBRARY_PATH"
++	help
++	  Search the directories of the LD_LIBRARY_PATH environment variable
++	  before the built-in search path (CONFIG_LLEXT_DL_LIBRARY_PATH).
++	  Without this the variable is ignored.
++
++endif # LDSO
+diff --git a/lib/ldso/arch/ldso_arch.h b/lib/ldso/arch/ldso_arch.h
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/arch/ldso_arch.h
+@@ -0,0 +1,22 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* the architecture's relocation types and entry sequence */
++
++#ifndef ZEPHYR_LIB_LDSO_ARCH_LDSO_ARCH_H_
++#define ZEPHYR_LIB_LDSO_ARCH_LDSO_ARCH_H_
++
++#if defined(CONFIG_X86)
++#include "x86.h"
++#elif defined(CONFIG_ARM64)
++#include "arm64.h"
++#elif defined(CONFIG_RISCV)
++#include "riscv.h"
++#else
++#error "no dynamic linker support for this architecture"
++#endif
++
++#endif /* ZEPHYR_LIB_LDSO_ARCH_LDSO_ARCH_H_ */
+diff --git a/lib/ldso/dlstart.c b/lib/ldso/dlstart.c
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/dlstart.c
+@@ -0,0 +1,74 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * The bootstrap: entered by the kernel on the initial stack, with nothing
++ * relocated. It reaches only what the linker resolved relative to the program
++ * counter (hidden symbols, its own frame), applies the linker's relative
++ * relocations, and hands over to the linker proper.
++ */
++
++#include "ldso.h"
++
++__asm__(LDSO_ENTRY_ASM);
++
++extern char __ehdr_start[] __attribute__((visibility("hidden")));
++extern elf_dyn_t _DYNAMIC[] __attribute__((visibility("hidden")));
++
++__attribute__((visibility("hidden"), used, noreturn)) void __dlstart(uintptr_t *sp);
++
++void __dlstart(uintptr_t *sp)
++{
++	uintptr_t base = (uintptr_t)__ehdr_start;
++	uintptr_t rela = 0, relasz = 0, jmprel = 0, pltrelsz = 0;
++
++	for (const elf_dyn_t *d = _DYNAMIC; d->d_tag != DT_NULL; d++) {
++		switch (d->d_tag) {
++		case DT_RELA:
++			rela = d->d_un.d_ptr;
++			break;
++		case DT_RELASZ:
++			relasz = d->d_un.d_val;
++			break;
++		case DT_JMPREL:
++			jmprel = d->d_un.d_ptr;
++			break;
++		case DT_PLTRELSZ:
++			pltrelsz = d->d_un.d_val;
++			break;
++		default:
++			break;
++		}
++	}
++	/* the linker's own references: relative, and its own symbols, bound to itself */
++	for (int pass = 0; pass < 2; pass++) {
++		const elf_rela_t *r = (const elf_rela_t *)(base + ((pass == 0) ? rela : jmprel));
++		size_t n = ((pass == 0) ? relasz : pltrelsz) / sizeof(elf_rela_t);
++
++		for (size_t i = 0; i < n; i++) {
++			uintptr_t *where = (uintptr_t *)(base + r[i].r_offset);
++			elf_word type = ELF_R_TYPE(r[i].r_info);
++
++			if (type == LDSO_R_RELATIVE) {
++				*where = base + (uintptr_t)r[i].r_addend;
++			} else if ((type == LDSO_R_SYMBOL) || (type == LDSO_R_GLOB_DAT) ||
++				   (type == LDSO_R_JUMP_SLOT)) {
++				const elf_sym_t *sym = NULL;
++				const elf_dyn_t *d;
++
++				for (d = _DYNAMIC; d->d_tag != DT_NULL; d++) {
++					if (d->d_tag == DT_SYMTAB) {
++						sym = (const elf_sym_t *)(base + d->d_un.d_ptr);
++					}
++				}
++				*where = base + sym[ELF_R_SYM(r[i].r_info)].st_value +
++					 (uintptr_t)r[i].r_addend;
++			}
++		}
++	}
++
++	__dls2(sp, base);
++}
+diff --git a/lib/ldso/ldso.c b/lib/ldso/ldso.c
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/ldso.c
+@@ -0,0 +1,1044 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * The dynamic linker proper: maps the executable's needed objects and what the
++ * process opens later, binds their relocations in the process's own address
++ * space, runs constructors and destructors, enters main(), and provides
++ * dlopen(), dlsym(), dlclose() and dlerror(). Everything it does is undone by
++ * the kernel when the process goes: it owns nothing the process does not.
++ */
++
++#include "ldso.h"
++#include "sys.h"
++
++#define EXPORT __attribute__((visibility("default")))
++
++static struct dso dsos[LDSO_MAX_DSO];
++static struct dso *head;
++static struct dso *tail;
++static struct dso *exec_dso;
++static struct dso *ldso_dso;
++static char **environ_vec;
++
++/* the last error, for dlerror(); cleared when read */
++static char error_buf[128];
++/* an error pending for dlerror(); one raised by the call in progress */
++static bool error_set;
++static bool error_new;
++
++/* one at a time through the loader; a load is rare */
++static volatile int lock_held;
++
++/* the loader's buffers, off the stack: a process's leader has a small one */
++static elf_phdr_t ph_buf[LDSO_MAX_PHDR];
++static char path_buf[LDSO_PATH_MAX];
++
++static void lock(void)
++{
++	while (__atomic_exchange_n(&lock_held, 1, __ATOMIC_ACQUIRE) != 0) {
++		sys_yield();
++	}
++}
++
++static void unlock(void)
++{
++	__atomic_store_n(&lock_held, 0, __ATOMIC_RELEASE);
++}
++
++static void error_cat(const char *s)
++{
++	size_t n = strlen(error_buf);
++
++	strlcpy(error_buf + n, s, sizeof(error_buf) - n);
++	error_set = true;
++	error_new = true;
++}
++
++/* "<object>: <what>" or "<object>: <what> <detail>" */
++static void error_set3(const char *object, const char *what, const char *detail)
++{
++	error_buf[0] = '\0';
++	if (object != NULL) {
++		error_cat(object);
++		error_cat(": ");
++	}
++	error_cat(what);
++	if (detail != NULL) {
++		error_cat(" ");
++		error_cat(detail);
++	}
++}
++
++static void error_print(void)
++{
++	(void)sys_write(2, "ld.so: ", 7);
++	(void)sys_write(2, error_buf, strlen(error_buf));
++	(void)sys_write(2, "\n", 1);
++}
++
++#ifdef CONFIG_LDSO_LD_LIBRARY_PATH
++static bool has_prefix(const char *s, const char *prefix)
++{
++	while (*prefix != '\0') {
++		if (*s++ != *prefix++) {
++			return false;
++		}
++	}
++
++	return true;
++}
++#endif /* CONFIG_LDSO_LD_LIBRARY_PATH */
++
++static const char *basename_of(const char *path)
++{
++	const char *s = strchr(path, '/');
++	const char *last = path;
++
++	while (s != NULL) {
++		last = s + 1;
++		s = strchr(last, '/');
++	}
++
++	return last;
++}
++
++static struct dso *dso_alloc(void)
++{
++	for (size_t i = 0; i < LDSO_MAX_DSO; i++) {
++		if (dsos[i].refs == 0) {
++			memset(&dsos[i], 0, sizeof(dsos[i]));
++			dsos[i].refs = 1;
++			return &dsos[i];
++		}
++	}
++
++	return NULL;
++}
++
++static void dso_link(struct dso *d)
++{
++	d->prev = tail;
++	d->next = NULL;
++	if (tail != NULL) {
++		tail->next = d;
++	} else {
++		head = d;
++	}
++	tail = d;
++}
++
++static void dso_unlink(struct dso *d)
++{
++	if (d->prev != NULL) {
++		d->prev->next = d->next;
++	} else {
++		head = d->next;
++	}
++	if (d->next != NULL) {
++		d->next->prev = d->prev;
++	} else {
++		tail = d->prev;
++	}
++}
++
++/* what the dynamic section says, resolved against the load address */
++static int dso_parse_dynamic(struct dso *d)
++{
++	uintptr_t base = d->base;
++	size_t relasz = 0, pltrelsz = 0, init_sz = 0, fini_sz = 0;
++	uintptr_t pltrel = DT_RELA;
++
++	for (const elf_dyn_t *dyn = d->dynamic; dyn->d_tag != DT_NULL; dyn++) {
++		uintptr_t v = dyn->d_un.d_val;
++
++		switch (dyn->d_tag) {
++		case DT_SYMTAB:
++			d->syms = (const elf_sym_t *)(base + v);
++			break;
++		case DT_STRTAB:
++			d->strs = (const char *)(base + v);
++			break;
++		case DT_STRSZ:
++			d->strsz = v;
++			break;
++		case DT_HASH:
++			d->hash = (const uint32_t *)(base + v);
++			break;
++		case DT_RELA:
++			d->rela = (const elf_rela_t *)(base + v);
++			break;
++		case DT_RELASZ:
++			relasz = v;
++			break;
++		case DT_JMPREL:
++			d->jmprel = (const elf_rela_t *)(base + v);
++			break;
++		case DT_PLTRELSZ:
++			pltrelsz = v;
++			break;
++		case DT_PLTREL:
++			pltrel = v;
++			break;
++		case DT_INIT:
++			d->init = (void (*)(void))(base + v);
++			break;
++		case DT_FINI:
++			d->fini = (void (*)(void))(base + v);
++			break;
++		case DT_INIT_ARRAY:
++			d->init_array = (void (**)(void))(base + v);
++			break;
++		case DT_INIT_ARRAYSZ:
++			init_sz = v;
++			break;
++		case DT_FINI_ARRAY:
++			d->fini_array = (void (**)(void))(base + v);
++			break;
++		case DT_FINI_ARRAYSZ:
++			fini_sz = v;
++			break;
++		case DT_TEXTREL:
++			return -1;
++		case DT_FLAGS:
++			if ((v & DF_TEXTREL) != 0) {
++				return -1;
++			}
++			break;
++		default:
++			break;
++		}
++	}
++	if ((d->syms == NULL) || (d->strs == NULL) || (pltrel != DT_RELA)) {
++		return -1;
++	}
++	d->rela_count = relasz / sizeof(elf_rela_t);
++	d->jmprel_count = pltrelsz / sizeof(elf_rela_t);
++	d->init_count = init_sz / sizeof(void *);
++	d->fini_count = fini_sz / sizeof(void *);
++
++	return 0;
++}
++
++static const char *dso_soname(const struct dso *d)
++{
++	for (const elf_dyn_t *dyn = d->dynamic; dyn->d_tag != DT_NULL; dyn++) {
++		if ((dyn->d_tag == DT_SONAME) && (dyn->d_un.d_val < d->strsz)) {
++			return d->strs + dyn->d_un.d_val;
++		}
++	}
++
++	return NULL;
++}
++
++static uint32_t sysv_hash(const char *name)
++{
++	uint32_t h = 0;
++
++	for (const unsigned char *s = (const unsigned char *)name; *s != '\0'; s++) {
++		h = (h << 4) + *s;
++		h ^= (h >> 24) & 0xf0;
++	}
++
++	return h & 0x0fffffff;
++}
++
++static bool sym_defined(const elf_sym_t *sym)
++{
++	unsigned int bind = ELF_ST_BIND(sym->st_info);
++	unsigned int vis = ELF_ST_VISIBILITY(sym->st_other);
++
++	return (sym->st_shndx != SHN_UNDEF) && ((bind == STB_GLOBAL) || (bind == STB_WEAK)) &&
++	       ((vis == STV_DEFAULT) || (vis == STV_PROTECTED));
++}
++
++/* a defined symbol of the object by name, through its hash table or a scan */
++static const elf_sym_t *dso_sym(const struct dso *d, const char *name)
++{
++	if (d->hash != NULL) {
++		uint32_t nbucket = d->hash[0];
++		uint32_t nchain = d->hash[1];
++		const uint32_t *bucket = &d->hash[2];
++		const uint32_t *chain = &bucket[nbucket];
++
++		if (nbucket == 0) {
++			return NULL;
++		}
++		for (uint32_t i = bucket[sysv_hash(name) % nbucket]; (i != 0) && (i < nchain);
++		     i = chain[i]) {
++			const elf_sym_t *sym = &d->syms[i];
++
++			if ((sym->st_name < d->strsz) && sym_defined(sym) &&
++			    (strcmp(d->strs + sym->st_name, name) == 0)) {
++				return sym;
++			}
++		}
++		return NULL;
++	}
++
++	return NULL;
++}
++
++static inline uintptr_t sym_addr(const struct dso *d, const elf_sym_t *sym)
++{
++	return (sym->st_shndx == SHN_ABS) ? sym->st_value : d->base + sym->st_value;
++}
++
++/* the object and its needed objects, breadth first, without repeats */
++static size_t closure(struct dso *root, struct dso **out, size_t max)
++{
++	size_t n = 0;
++
++	out[n++] = root;
++	for (size_t i = 0; (i < n) && (n < max); i++) {
++		for (size_t j = 0; (j < out[i]->ndeps) && (n < max); j++) {
++			struct dso *dep = out[i]->deps[j];
++			bool seen = false;
++
++			for (size_t k = 0; k < n; k++) {
++				if (out[k] == dep) {
++					seen = true;
++					break;
++				}
++			}
++			if (!seen) {
++				out[n++] = dep;
++			}
++		}
++	}
++
++	return n;
++}
++
++/*
++ * The global scope: the executable, then the objects in it in load order
++ * (the executable's needed objects and those opened with RTLD_GLOBAL), then
++ * the linker's own exports, then the kernel's.
++ */
++static bool global_lookup(const char *name, uintptr_t *addr)
++{
++	void *kaddr = NULL;
++
++	for (struct dso *d = head; d != NULL; d = d->next) {
++		if ((d->flags & DSO_GLOBAL) != 0) {
++			const elf_sym_t *sym = dso_sym(d, name);
++
++			if (sym != NULL) {
++				*addr = sym_addr(d, sym);
++				return true;
++			}
++		}
++	}
++	if (ldso_dso != NULL) {
++		const elf_sym_t *sym = dso_sym(ldso_dso, name);
++
++		if (sym != NULL) {
++			*addr = sym_addr(ldso_dso, sym);
++			return true;
++		}
++	}
++	if (sys_kernel_sym(name, &kaddr) == 0) {
++		*addr = (uintptr_t)kaddr;
++		return true;
++	}
++
++	return false;
++}
++
++/* the scope of a handle: the object and its needed objects, breadth first */
++static bool closure_lookup(struct dso *root, const char *name, uintptr_t *addr)
++{
++	struct dso *order[LDSO_MAX_DSO];
++	size_t n = closure(root, order, LDSO_MAX_DSO);
++
++	for (size_t i = 0; i < n; i++) {
++		const elf_sym_t *sym = dso_sym(order[i], name);
++
++		if (sym != NULL) {
++			*addr = sym_addr(order[i], sym);
++			return true;
++		}
++	}
++
++	return false;
++}
++
++/* bind one object's relocations: the global scope first, then its own closure */
++static int dso_relocate(struct dso *d)
++{
++	for (int pass = 0; pass < 2; pass++) {
++		const elf_rela_t *r = (pass == 0) ? d->rela : d->jmprel;
++		size_t n = (pass == 0) ? d->rela_count : d->jmprel_count;
++
++		for (size_t i = 0; i < n; i++) {
++			uintptr_t *where = (uintptr_t *)(d->base + r[i].r_offset);
++			elf_word type = ELF_R_TYPE(r[i].r_info);
++			uintptr_t value;
++
++			if (type == LDSO_R_NONE) {
++				continue;
++			}
++			if (type == LDSO_R_RELATIVE) {
++				value = d->base + (uintptr_t)r[i].r_addend;
++			} else if ((type == LDSO_R_SYMBOL) || (type == LDSO_R_GLOB_DAT) ||
++				   (type == LDSO_R_JUMP_SLOT)) {
++				const elf_sym_t *sym = &d->syms[ELF_R_SYM(r[i].r_info)];
++				const char *name = d->strs + sym->st_name;
++
++				if (!global_lookup(name, &value) && !closure_lookup(d, name, &value)) {
++					if (ELF_ST_BIND(sym->st_info) != STB_WEAK) {
++						error_set3(d->name, "undefined symbol:", name);
++						return -1;
++					}
++					value = 0;
++				}
++				value += (uintptr_t)r[i].r_addend;
++			} else {
++				error_set3(d->name, "unsupported relocation type", NULL);
++				return -1;
++			}
++			*where = value;
++		}
++	}
++	if (d->relro_size != 0) {
++		uintptr_t lo = ROUND_DOWN(d->base + d->relro_addr, LDSO_PAGE);
++		uintptr_t hi = ROUND_DOWN(d->base + d->relro_addr + d->relro_size, LDSO_PAGE);
++
++		if (hi > lo) {
++			(void)sys_mprotect((void *)lo, hi - lo, ZVFS_PROT_READ);
++		}
++	}
++	d->flags |= DSO_RELOCATED;
++
++	return 0;
++}
++
++static int map_segment(struct dso *d, int fd, size_t off, uintptr_t lo, uintptr_t hi, int prot)
++{
++	void *addr = (void *)(d->base + lo);
++
++	if (hi <= lo) {
++		return 0;
++	}
++
++	return sys_mmap(hi - lo, prot, ZVFS_MAP_PRIVATE | ZVFS_MAP_FIXED | ((fd < 0) ? ZVFS_MAP_ANONYMOUS : 0),
++			fd, off, &addr);
++}
++
++/*
++ * Map the object behind @a fd: a reservation for its whole span, then each
++ * loadable segment placed in it from the file, in pieces at the page
++ * boundaries of the read-only-after-relocation range, zeros for the rest.
++ */
++static int dso_map(struct dso *d, int fd, const elf_ehdr_t *ehdr, const elf_phdr_t *ph)
++{
++	uintptr_t end = 0;
++	uintptr_t relro_lo = 0, relro_hi = 0;
++	uintptr_t prev_end = 0;
++	const elf_phdr_t *phdr_seg = NULL;
++	void *reservation = NULL;
++
++	for (size_t i = 0; i < ehdr->e_phnum; i++) {
++		if (ph[i].p_type == PT_LOAD) {
++			if ((ph[i].p_vaddr < prev_end) || ((ph[i].p_vaddr - ph[i].p_offset) % LDSO_PAGE != 0) ||
++			    (ph[i].p_filesz > ph[i].p_memsz) ||
++			    ((ph[i].p_flags & (PF_W | PF_X)) == (PF_W | PF_X))) {
++				error_set3(d->name, "malformed segment", NULL);
++				return -1;
++			}
++			prev_end = ph[i].p_vaddr + ph[i].p_memsz;
++			end = ROUND_UP(prev_end, LDSO_PAGE);
++		} else if (ph[i].p_type == PT_GNU_RELRO) {
++			relro_lo = ROUND_DOWN(ph[i].p_vaddr, LDSO_PAGE);
++			relro_hi = ROUND_DOWN(ph[i].p_vaddr + ph[i].p_memsz, LDSO_PAGE);
++			d->relro_addr = ph[i].p_vaddr;
++			d->relro_size = ph[i].p_memsz;
++		} else if ((ph[i].p_type == PT_GNU_STACK) && ((ph[i].p_flags & PF_X) != 0)) {
++			error_set3(d->name, "executable stack", NULL);
++			return -1;
++		}
++	}
++	if (end == 0) {
++		error_set3(d->name, "nothing to load", NULL);
++		return -1;
++	}
++	if (sys_mmap(end, ZVFS_PROT_NONE, ZVFS_MAP_PRIVATE | ZVFS_MAP_ANONYMOUS, -1, 0, &reservation) != 0) {
++		error_set3(d->name, "out of address space", NULL);
++		return -1;
++	}
++	d->base = (uintptr_t)reservation;
++	d->span = end;
++	d->flags |= DSO_MAPPED;
++
++	for (size_t i = 0; i < ehdr->e_phnum; i++) {
++		const elf_phdr_t *seg = &ph[i];
++		uintptr_t start, file_end, mem_end, cut[4];
++		int prot;
++
++		if (seg->p_type != PT_LOAD) {
++			continue;
++		}
++		start = ROUND_DOWN(seg->p_vaddr, LDSO_PAGE);
++		file_end = ROUND_UP(seg->p_vaddr + seg->p_filesz, LDSO_PAGE);
++		mem_end = ROUND_UP(seg->p_vaddr + seg->p_memsz, LDSO_PAGE);
++		prot = ZVFS_PROT_READ | (((seg->p_flags & PF_W) != 0) ? ZVFS_PROT_WRITE : 0) |
++		       (((seg->p_flags & PF_X) != 0) ? ZVFS_PROT_EXEC : 0);
++		cut[0] = start;
++		cut[1] = CLAMP(relro_lo, start, file_end);
++		cut[2] = CLAMP(relro_hi, start, file_end);
++		cut[3] = file_end;
++		for (int c = 0; c < 3; c++) {
++			if (map_segment(d, fd, ROUND_DOWN(seg->p_offset, LDSO_PAGE) + (cut[c] - start), cut[c],
++					cut[c + 1], prot) != 0) {
++				error_set3(d->name, "cannot map segment", NULL);
++				return -1;
++			}
++		}
++		if (map_segment(d, -1, 0, file_end, mem_end, prot) != 0) {
++			error_set3(d->name, "cannot map segment", NULL);
++			return -1;
++		}
++		if ((seg->p_memsz > seg->p_filesz) && ((seg->p_vaddr + seg->p_filesz) % LDSO_PAGE != 0)) {
++			/* the file's bytes after the segment's are not its: zeros */
++			uintptr_t tail = d->base + seg->p_vaddr + seg->p_filesz;
++
++			memset((void *)tail, 0, d->base + file_end - tail);
++		}
++		if ((seg->p_offset <= ehdr->e_phoff) &&
++		    (ehdr->e_phoff + (size_t)ehdr->e_phnum * ehdr->e_phentsize <= seg->p_offset + seg->p_filesz)) {
++			phdr_seg = seg;
++		}
++		if (ph[i].p_type == PT_DYNAMIC) {
++			d->dynamic = (const elf_dyn_t *)(d->base + ph[i].p_vaddr);
++		}
++	}
++	for (size_t i = 0; i < ehdr->e_phnum; i++) {
++		if (ph[i].p_type == PT_DYNAMIC) {
++			d->dynamic = (const elf_dyn_t *)(d->base + ph[i].p_vaddr);
++		}
++	}
++	if ((d->dynamic == NULL) || (phdr_seg == NULL)) {
++		error_set3(d->name, "no dynamic section", NULL);
++		return -1;
++	}
++	d->phdr = (const elf_phdr_t *)(d->base + phdr_seg->p_vaddr + (ehdr->e_phoff - phdr_seg->p_offset));
++	d->phnum = ehdr->e_phnum;
++
++	return 0;
++}
++
++static void dso_unmap(struct dso *d)
++{
++	if ((d->flags & DSO_MAPPED) != 0) {
++		(void)sys_munmap((void *)d->base, d->span);
++	}
++	d->refs = 0;
++}
++
++static struct dso *load_needed(const char *name, unsigned int flags, int depth);
++
++/* open @a path as an object, map it, read its needed objects; a reference */
++static struct dso *load_path(const char *path, unsigned int flags, int depth, bool *missing)
++{
++	elf_phdr_t *ph = ph_buf;
++	elf_ehdr_t ehdr;
++	struct zvfs_stat st;
++	struct dso *d = NULL;
++	const char *soname;
++	int fd;
++
++	*missing = false;
++	fd = sys_open(path);
++	if (fd < 0) {
++		*missing = true;
++		return NULL;
++	}
++	if (sys_fstat(fd, &st) != 0) {
++		error_set3(path, "cannot stat", NULL);
++		goto close;
++	}
++	/* the same file already open: a reference */
++	for (d = head; d != NULL; d = d->next) {
++		if ((d->dev == st.dev) && (d->ino == st.ino) && ((d->flags & DSO_LDSO) == 0)) {
++			d->refs++;
++			d->flags |= flags & DSO_GLOBAL;
++			(void)sys_close(fd);
++			return d;
++		}
++	}
++	if ((sys_pread(fd, &ehdr, sizeof(ehdr), 0) != (long)sizeof(ehdr)) ||
++	    (ehdr.e_ident[0] != 0x7f) || (ehdr.e_ident[1] != 'E') || (ehdr.e_ident[2] != 'L') ||
++	    (ehdr.e_ident[3] != 'F') ||
++	    (ehdr.e_type != ET_DYN) || (ehdr.e_phentsize != sizeof(elf_phdr_t)) ||
++	    (ehdr.e_phnum == 0) || (ehdr.e_phnum > LDSO_MAX_PHDR) ||
++	    (sys_pread(fd, ph, (size_t)ehdr.e_phnum * sizeof(elf_phdr_t), ehdr.e_phoff) !=
++	     (long)((size_t)ehdr.e_phnum * sizeof(elf_phdr_t)))) {
++		error_set3(path, "not a shared object", NULL);
++		goto close;
++	}
++	d = dso_alloc();
++	if (d == NULL) {
++		error_set3(path, "too many objects open", NULL);
++		goto close;
++	}
++	strlcpy(d->name, basename_of(path), sizeof(d->name));
++	d->dev = st.dev;
++	d->ino = st.ino;
++	d->flags = flags & DSO_GLOBAL;
++	if ((dso_map(d, fd, &ehdr, ph) != 0) || (dso_parse_dynamic(d) != 0)) {
++		if (!error_new) {
++			error_set3(path, "unusable dynamic section", NULL);
++		}
++		goto unmap;
++	}
++	soname = dso_soname(d);
++	if (soname != NULL) {
++		strlcpy(d->name, soname, sizeof(d->name));
++	}
++	(void)sys_close(fd);
++	fd = -1;
++	/* needed objects first, so they are in load order before this one */
++	for (const elf_dyn_t *dyn = d->dynamic; dyn->d_tag != DT_NULL; dyn++) {
++		struct dso *dep;
++
++		if (dyn->d_tag != DT_NEEDED) {
++			continue;
++		}
++		if (d->ndeps == LDSO_MAX_NEEDED) {
++			error_set3(d->name, "too many needed objects", NULL);
++			goto unmap;
++		}
++		dep = load_needed(d->strs + dyn->d_un.d_val, flags, depth + 1);
++		if (dep == NULL) {
++			goto unmap;
++		}
++		d->deps[d->ndeps++] = dep;
++	}
++	dso_link(d);
++
++	return d;
++
++unmap:
++	for (size_t i = 0; i < d->ndeps; i++) {
++		d->deps[i]->refs--;
++	}
++	dso_unmap(d);
++close:
++	if (fd >= 0) {
++		(void)sys_close(fd);
++	}
++
++	return NULL;
++}
++
++/* a needed object: one already open under the name, else the first on the search path */
++static struct dso *load_needed(const char *name, unsigned int flags, int depth)
++{
++	const char *dirs[] = {
++#ifdef CONFIG_LDSO_LD_LIBRARY_PATH
++		NULL,
++#endif
++		CONFIG_LLEXT_DL_LIBRARY_PATH,
++	};
++	char *path = path_buf;
++	struct dso *d;
++
++	if (depth > CONFIG_LLEXT_DL_MAX_DEPTH) {
++		error_set3(name, "dependency chain too deep", NULL);
++		return NULL;
++	}
++	for (d = head; d != NULL; d = d->next) {
++		if (strcmp(d->name, name) == 0) {
++			d->refs++;
++			d->flags |= flags & DSO_GLOBAL;
++			return d;
++		}
++	}
++	if (strchr(name, '/') != NULL) {
++		bool missing;
++
++		d = load_path(name, flags, depth, &missing);
++		if ((d == NULL) && missing) {
++			error_set3(name, "cannot open", NULL);
++		}
++		return d;
++	}
++#ifdef CONFIG_LDSO_LD_LIBRARY_PATH
++	for (char **e = environ_vec; (e != NULL) && (*e != NULL); e++) {
++		if (has_prefix(*e, "LD_LIBRARY_PATH=")) {
++			dirs[0] = *e + sizeof("LD_LIBRARY_PATH=") - 1;
++		}
++	}
++#endif
++	for (size_t i = 0; i < ARRAY_SIZE(dirs); i++) {
++		const char *p = dirs[i];
++
++		while ((p != NULL) && (*p != '\0')) {
++			const char *end = strchr(p, ':');
++			size_t dirlen = (end == NULL) ? strlen(p) : (size_t)(end - p);
++			size_t namelen = strlen(name);
++			bool missing;
++
++			if (dirlen + 1 + namelen < LDSO_PATH_MAX) {
++				memcpy(path, p, dirlen);
++				path[dirlen] = '/';
++				memcpy(path + dirlen + 1, name, namelen + 1);
++				d = load_path(path, flags, depth, &missing);
++				if ((d != NULL) || !missing) {
++					return d;
++				}
++			}
++			p += dirlen + ((end != NULL) ? 1 : 0);
++		}
++	}
++	error_set3(name, "cannot open shared object file: No such file or directory", NULL);
++
++	return NULL;
++}
++
++/* relocate every object not yet bound, needed objects before the ones that need them */
++static int relocate_all(void)
++{
++	for (struct dso *d = head; d != NULL; d = d->next) {
++		if (((d->flags & (DSO_RELOCATED | DSO_LDSO)) == 0) && (dso_relocate(d) != 0)) {
++			return -1;
++		}
++	}
++
++	return 0;
++}
++
++static void run_init(struct dso *d)
++{
++	if ((d->flags & (DSO_INIT_DONE | DSO_LDSO)) != 0) {
++		return;
++	}
++	d->flags |= DSO_INIT_DONE;
++	for (size_t i = 0; i < d->ndeps; i++) {
++		run_init(d->deps[i]);
++	}
++	if (d->init != NULL) {
++		d->init();
++	}
++	for (size_t i = 0; i < d->init_count; i++) {
++		d->init_array[i]();
++	}
++}
++
++static void run_fini(struct dso *d)
++{
++	for (size_t i = d->fini_count; i > 0; i--) {
++		d->fini_array[i - 1]();
++	}
++	if (d->fini != NULL) {
++		d->fini();
++	}
++}
++
++/* drop a reference; at zero the object goes, its needed objects after it */
++static void dso_release(struct dso *d)
++{
++	if (--d->refs > 0) {
++		return;
++	}
++	if ((d->flags & DSO_INIT_DONE) != 0) {
++		run_fini(d);
++	}
++	dso_unlink(d);
++	for (size_t i = 0; i < d->ndeps; i++) {
++		dso_release(d->deps[i]);
++	}
++	dso_unmap(d);
++}
++
++/* the object whose text holds @a pc, for RTLD_NEXT */
++static struct dso *dso_of_pc(uintptr_t pc)
++{
++	for (struct dso *d = head; d != NULL; d = d->next) {
++		if ((pc >= d->base) && (pc < d->base + d->span)) {
++			return d;
++		}
++	}
++
++	return NULL;
++}
++
++static bool handle_valid(const void *handle)
++{
++	for (struct dso *d = head; d != NULL; d = d->next) {
++		if (d == handle) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
++/*
++ * The entry points, under POSIX's names and under those of
++ * <zephyr/llext/dlfcn.h>, so a program binds either to the linker. An error
++ * stays pending until dlerror() reads it, through calls that succeed.
++ */
++EXPORT void *dlopen(const char *file, int mode)
++{
++	unsigned int flags = ((mode & LDSO_RTLD_GLOBAL) != 0) ? DSO_GLOBAL : 0;
++	struct dso *d;
++
++	lock();
++	error_new = false;
++	if (file == NULL) {
++		d = exec_dso;
++		d->refs++;
++	} else {
++		d = load_needed(file, flags, 1);
++		if ((d != NULL) && (relocate_all() != 0)) {
++			dso_release(d);
++			d = NULL;
++		}
++		if (d != NULL) {
++			run_init(d);
++		}
++	}
++	unlock();
++
++	return d;
++}
++
++static void *dlsym_at(void *handle, const char *name, const void *pc)
++{
++	uintptr_t addr = 0;
++	bool found;
++
++	lock();
++	error_new = false;
++	if (handle == LDSO_RTLD_DEFAULT) {
++		found = global_lookup(name, &addr);
++	} else if (handle == LDSO_RTLD_NEXT) {
++		struct dso *caller = dso_of_pc((uintptr_t)pc);
++
++		found = false;
++		for (struct dso *d = (caller != NULL) ? caller->next : NULL; d != NULL; d = d->next) {
++			const elf_sym_t *sym = dso_sym(d, name);
++
++			if (sym != NULL) {
++				addr = sym_addr(d, sym);
++				found = true;
++				break;
++			}
++		}
++		if (!found) {
++			void *kaddr = NULL;
++
++			found = sys_kernel_sym(name, &kaddr) == 0;
++			addr = (uintptr_t)kaddr;
++		}
++	} else if (!handle_valid(handle)) {
++		error_set3(NULL, "invalid handle", NULL);
++		found = false;
++	} else {
++		found = closure_lookup(handle, name, &addr);
++	}
++	if (!found && !error_new) {
++		error_set3(NULL, "undefined symbol:", name);
++	}
++	unlock();
++
++	return found ? (void *)addr : NULL;
++}
++
++EXPORT void *dlsym(void *handle, const char *name)
++{
++	return dlsym_at(handle, name, __builtin_return_address(0));
++}
++
++EXPORT void *llext_dlsym(void *handle, const char *name)
++{
++	return dlsym_at(handle, name, __builtin_return_address(0));
++}
++
++EXPORT void *llext_dlsym_at(void *handle, const char *name, const void *caller)
++{
++	return dlsym_at(handle, name, caller);
++}
++
++EXPORT int dlclose(void *handle)
++{
++	int ret = 0;
++
++	lock();
++	error_new = false;
++	if (!handle_valid(handle)) {
++		error_set3(NULL, "invalid handle", NULL);
++		ret = -1;
++	} else if (handle != exec_dso) {
++		dso_release(handle);
++	} else {
++		exec_dso->refs--;
++	}
++	unlock();
++
++	return ret;
++}
++
++EXPORT char *dlerror(void)
++{
++	if (!error_set) {
++		return NULL;
++	}
++	error_set = false;
++
++	return error_buf;
++}
++
++EXPORT __typeof(dlopen) llext_dlopen __attribute__((alias("dlopen")));
++EXPORT __typeof(dlclose) llext_dlclose __attribute__((alias("dlclose")));
++EXPORT __typeof(dlerror) llext_dlerror __attribute__((alias("dlerror")));
++
++/* the linker's own object, from its dynamic section, for its exports and RTLD_NEXT */
++static void ldso_self(uintptr_t base)
++{
++	extern elf_dyn_t _DYNAMIC[] __attribute__((visibility("hidden")));
++	extern char __ehdr_start[] __attribute__((visibility("hidden")));
++	const elf_ehdr_t *ehdr = (const elf_ehdr_t *)__ehdr_start;
++	const elf_phdr_t *ph = (const elf_phdr_t *)(base + ehdr->e_phoff);
++	struct dso *d = dso_alloc();
++
++	d->base = base;
++	d->dynamic = _DYNAMIC;
++	d->phdr = ph;
++	d->phnum = ehdr->e_phnum;
++	for (size_t i = 0; i < ehdr->e_phnum; i++) {
++		if (ph[i].p_type == PT_LOAD) {
++			d->span = ROUND_UP(ph[i].p_vaddr + ph[i].p_memsz, LDSO_PAGE);
++		}
++	}
++	(void)dso_parse_dynamic(d);
++	d->flags = DSO_LDSO | DSO_RELOCATED | DSO_INIT_DONE;
++	strlcpy(d->name, "ld.so", sizeof(d->name));
++	ldso_dso = d;
++	dso_link(d);
++}
++
++/* the executable the kernel mapped, from the auxiliary vector */
++static int exec_self(uintptr_t phdr, size_t phnum, size_t phent)
++{
++	const elf_phdr_t *ph = (const elf_phdr_t *)phdr;
++	struct dso *d = dso_alloc();
++	uintptr_t base = 0;
++	bool have_base = false;
++
++	if ((phent != sizeof(elf_phdr_t)) || (phnum == 0)) {
++		error_set3("executable", "bad program headers", NULL);
++		return -1;
++	}
++	for (size_t i = 0; i < phnum; i++) {
++		if (ph[i].p_type == PT_PHDR) {
++			base = phdr - ph[i].p_vaddr;
++			have_base = true;
++		}
++	}
++	if (!have_base) {
++		error_set3("executable", "no PT_PHDR", NULL);
++		return -1;
++	}
++	d->base = base;
++	d->phdr = ph;
++	d->phnum = phnum;
++	strlcpy(d->name, "executable", sizeof(d->name));
++	for (size_t i = 0; i < phnum; i++) {
++		if (ph[i].p_type == PT_LOAD) {
++			d->span = ROUND_UP(ph[i].p_vaddr + ph[i].p_memsz, LDSO_PAGE);
++		} else if (ph[i].p_type == PT_DYNAMIC) {
++			d->dynamic = (const elf_dyn_t *)(base + ph[i].p_vaddr);
++		} else if (ph[i].p_type == PT_GNU_RELRO) {
++			d->relro_addr = ph[i].p_vaddr;
++			d->relro_size = ph[i].p_memsz;
++		}
++	}
++	if ((d->dynamic == NULL) || (dso_parse_dynamic(d) != 0)) {
++		error_set3("executable", "unusable dynamic section", NULL);
++		return -1;
++	}
++	d->flags = DSO_EXEC | DSO_GLOBAL;
++	exec_dso = d;
++	/* the executable comes first in the global scope: its needed objects follow it */
++	dso_link(d);
++	for (const elf_dyn_t *dyn = d->dynamic; dyn->d_tag != DT_NULL; dyn++) {
++		struct dso *dep;
++
++		if (dyn->d_tag != DT_NEEDED) {
++			continue;
++		}
++		if (d->ndeps == LDSO_MAX_NEEDED) {
++			error_set3("executable", "too many needed objects", NULL);
++			return -1;
++		}
++		dep = load_needed(d->strs + dyn->d_un.d_val, DSO_GLOBAL, 1);
++		if (dep == NULL) {
++			return -1;
++		}
++		d->deps[d->ndeps++] = dep;
++	}
++
++	return 0;
++}
++
++FUNC_NORETURN void __dls2(uintptr_t *sp, uintptr_t base)
++{
++	long argc = (long)sp[0];
++	char **argv = (char **)&sp[1];
++	char **envp = &argv[argc + 1];
++	uintptr_t *auxv;
++	uintptr_t phdr = 0, phnum = 0, phent = 0;
++	int (*main_fn)(int, char **, char **);
++	void (*exit_fn)(int) = NULL;
++	uintptr_t addr;
++	int status;
++
++	environ_vec = envp;
++	for (auxv = (uintptr_t *)envp; *auxv != 0; auxv++) {
++	}
++	for (auxv++; auxv[0] != AT_NULL; auxv += 2) {
++		switch (auxv[0]) {
++		case AT_PHDR:
++			phdr = auxv[1];
++			break;
++		case AT_PHNUM:
++			phnum = auxv[1];
++			break;
++		case AT_PHENT:
++			phent = auxv[1];
++			break;
++		default:
++			break;
++		}
++	}
++
++	ldso_self(base);
++	if ((exec_self(phdr, phnum, phent) != 0) || (relocate_all() != 0)) {
++		error_print();
++		sys_exit(127);
++	}
++	/* the executable's environ, if it exports one, is the environment it was entered with */
++	if (closure_lookup(exec_dso, "environ", &addr)) {
++		*(char ***)addr = envp;
++	}
++	if (!closure_lookup(exec_dso, "main", &addr)) {
++		error_set3("executable", "no main", NULL);
++		error_print();
++		sys_exit(127);
++	}
++	main_fn = (int (*)(int, char **, char **))addr;
++	if (global_lookup("exit", &addr)) {
++		exit_fn = (void (*)(int))addr;
++	}
++	run_init(exec_dso);
++	status = main_fn((int)argc, argv, envp);
++	if (exit_fn != NULL) {
++		exit_fn(status);
++	}
++	sys_exit(status);
++}
+diff --git a/lib/ldso/ldso.h b/lib/ldso/ldso.h
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/ldso.h
+@@ -0,0 +1,88 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_LIB_LDSO_LDSO_H_
++#define ZEPHYR_LIB_LDSO_LDSO_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <zephyr/toolchain.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/llext/elf.h>
++
++#include "arch/ldso_arch.h"
++
++#define LDSO_PAGE CONFIG_MMU_PAGE_SIZE
++/* the executable and the linker, plus what the process may open */
++#define LDSO_MAX_DSO (CONFIG_LLEXT_DL_MAX_PER_PROCESS + 2)
++#define LDSO_MAX_NEEDED CONFIG_LLEXT_DYNAMIC_MAX_NEEDED
++#define LDSO_MAX_PHDR 16
++#define LDSO_NAME_MAX 32
++#define LDSO_PATH_MAX CONFIG_LLEXT_DL_PATH_MAX
++
++/* dlopen() modes, as <zephyr/llext/dlfcn.h> and POSIX spell them */
++#define LDSO_RTLD_LAZY   1
++#define LDSO_RTLD_NOW    2
++#define LDSO_RTLD_GLOBAL 0x100
++#define LDSO_RTLD_LOCAL  0
++#define LDSO_RTLD_DEFAULT ((void *)0)
++#define LDSO_RTLD_NEXT    ((void *)-1)
++
++/* dso flags */
++#define DSO_EXEC      BIT(0) /* the executable */
++#define DSO_LDSO      BIT(1) /* the linker itself */
++#define DSO_GLOBAL    BIT(2) /* in the global scope */
++#define DSO_RELOCATED BIT(3)
++#define DSO_INIT_DONE BIT(4)
++#define DSO_MAPPED    BIT(5) /* owns a reservation to unmap */
++
++struct dso {
++	struct dso *next;
++	struct dso *prev;
++	uintptr_t base;
++	size_t span;
++	const elf_phdr_t *phdr;
++	size_t phnum;
++	const elf_dyn_t *dynamic;
++	const elf_sym_t *syms;
++	const char *strs;
++	size_t strsz;
++	const uint32_t *hash;
++	const elf_rela_t *rela;
++	size_t rela_count;
++	const elf_rela_t *jmprel;
++	size_t jmprel_count;
++	uintptr_t relro_addr;
++	size_t relro_size;
++	void (*init)(void);
++	void (*fini)(void);
++	void (**init_array)(void);
++	size_t init_count;
++	void (**fini_array)(void);
++	size_t fini_count;
++	struct dso *deps[LDSO_MAX_NEEDED];
++	size_t ndeps;
++	uint32_t dev;
++	uint64_t ino;
++	int refs;
++	unsigned int flags;
++	char name[LDSO_NAME_MAX];
++};
++
++/* string.c: the linker's own, it links no C library */
++void *memcpy(void *dst, const void *src, size_t n);
++void *memset(void *s, int c, size_t n);
++size_t strlen(const char *s);
++int strcmp(const char *a, const char *b);
++char *strchr(const char *s, int c);
++size_t strlcpy(char *dst, const char *src, size_t size);
++
++/* ldso.c */
++FUNC_NORETURN void __dls2(uintptr_t *sp, uintptr_t base);
++
++#endif /* ZEPHYR_LIB_LDSO_LDSO_H_ */
+diff --git a/lib/ldso/string.c b/lib/ldso/string.c
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/string.c
+@@ -0,0 +1,76 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include "ldso.h"
++
++void *memcpy(void *dst, const void *src, size_t n)
++{
++	uint8_t *d = dst;
++	const uint8_t *s = src;
++
++	while (n-- > 0) {
++		*d++ = *s++;
++	}
++
++	return dst;
++}
++
++void *memset(void *s, int c, size_t n)
++{
++	uint8_t *p = s;
++
++	while (n-- > 0) {
++		*p++ = (uint8_t)c;
++	}
++
++	return s;
++}
++
++size_t strlen(const char *s)
++{
++	size_t n = 0;
++
++	while (s[n] != '\0') {
++		n++;
++	}
++
++	return n;
++}
++
++int strcmp(const char *a, const char *b)
++{
++	while ((*a != '\0') && (*a == *b)) {
++		a++;
++		b++;
++	}
++
++	return (int)(unsigned char)*a - (int)(unsigned char)*b;
++}
++
++char *strchr(const char *s, int c)
++{
++	for (; *s != '\0'; s++) {
++		if (*s == (char)c) {
++			return (char *)s;
++		}
++	}
++
++	return (c == '\0') ? (char *)s : NULL;
++}
++
++size_t strlcpy(char *dst, const char *src, size_t size)
++{
++	size_t n = strlen(src);
++
++	if (size > 0) {
++		size_t c = (n < size - 1) ? n : size - 1;
++
++		memcpy(dst, src, c);
++		dst[c] = '\0';
++	}
++
++	return n;
++}
+diff --git a/lib/ldso/sys.h b/lib/ldso/sys.h
+new file mode 100644
+--- /dev/null
++++ b/lib/ldso/sys.h
+@@ -0,0 +1,91 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * The system calls the dynamic linker makes, invoked directly: it runs in user
++ * mode only and binds no kernel symbol, so the inline stubs, which fall back to
++ * the kernel's implementations when not in user mode, are not for it.
++ */
++
++#ifndef ZEPHYR_LIB_LDSO_SYS_H_
++#define ZEPHYR_LIB_LDSO_SYS_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <zephyr/toolchain.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/syscall.h>
++#include <zephyr/sys/fdtable.h>
++#include <zephyr/sys/zvfs.h>
++
++struct zvfs_stat;
++
++static inline int sys_open(const char *path)
++{
++	return (int)arch_syscall_invoke4((uintptr_t)ZVFS_AT_FDCWD, (uintptr_t)path, ZVFS_O_RDONLY, 0,
++					 K_SYSCALL_ZVFS_OPENAT);
++}
++
++static inline int sys_close(int fd)
++{
++	return (int)arch_syscall_invoke1((uintptr_t)fd, K_SYSCALL_ZVFS_CLOSE);
++}
++
++static inline long sys_pread(int fd, void *buf, size_t len, size_t off)
++{
++	return (long)arch_syscall_invoke4((uintptr_t)fd, (uintptr_t)buf, len, (uintptr_t)&off,
++					  K_SYSCALL_ZVFS_READ_OFFSET);
++}
++
++static inline long sys_write(int fd, const void *buf, size_t len)
++{
++	return (long)arch_syscall_invoke4((uintptr_t)fd, (uintptr_t)buf, len, 0,
++					  K_SYSCALL_ZVFS_WRITE_OFFSET);
++}
++
++static inline int sys_fstat(int fd, struct zvfs_stat *st)
++{
++	return (int)arch_syscall_invoke2((uintptr_t)fd, (uintptr_t)st, K_SYSCALL_ZVFS_FSTAT);
++}
++
++static inline int sys_mmap(size_t len, int prot, int flags, int fd, size_t off, void **addr)
++{
++	return (int)arch_syscall_invoke6(len, (uintptr_t)prot, (uintptr_t)flags, (uintptr_t)fd, off,
++					 (uintptr_t)addr, K_SYSCALL_ZVFS_MMAP);
++}
++
++static inline int sys_mprotect(void *addr, size_t len, int prot)
++{
++	return (int)arch_syscall_invoke3((uintptr_t)addr, len, (uintptr_t)prot,
++					 K_SYSCALL_ZVFS_MPROTECT);
++}
++
++static inline int sys_munmap(void *addr, size_t len)
++{
++	return (int)arch_syscall_invoke2((uintptr_t)addr, len, K_SYSCALL_ZVFS_MUNMAP);
++}
++
++/* a symbol the kernel exports, through the kernel linker's global scope */
++static inline int sys_kernel_sym(const char *name, void **addr)
++{
++	return (int)arch_syscall_invoke3((uintptr_t)-1, (uintptr_t)name, (uintptr_t)addr,
++					 K_SYSCALL_LLEXT_DL_SYM);
++}
++
++static inline void sys_yield(void)
++{
++	(void)arch_syscall_invoke0(K_SYSCALL_K_YIELD);
++}
++
++static inline FUNC_NORETURN void sys_exit(int status)
++{
++	for (;;) {
++		(void)arch_syscall_invoke1((uintptr_t)status, K_SYSCALL_K_EXIT);
++	}
++}
++
++#endif /* ZEPHYR_LIB_LDSO_SYS_H_ */
+diff --git a/lib/os/process.c b/lib/os/process.c
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -1609,29 +1609,52 @@ static inline __maybe_unused void process_image_cloexec(void)
+ 
+ /* the leader's trampoline, in whichever mode the child was asked for */
+ #ifdef CONFIG_LLEXT_DL_INTERP
+-/* argc, the vectors, the auxiliary vector and 16 random bytes: as many words as that can take */
++/*
++ * The strings and the vectors, the auxiliary vector and 16 random bytes: as
++ * many words as the argument budget can fill.
++ */
+ #define INTERP_AUXV_ENTRIES 9
+ #define INTERP_STACK_WORDS                                                                         \
+-	(CONFIG_SYS_PROCESS_ARG_BYTES / sizeof(uintptr_t) + 1 + 2 * (INTERP_AUXV_ENTRIES + 1) +   \
++	(2 * (CONFIG_SYS_PROCESS_ARG_BYTES / sizeof(uintptr_t)) + 3 + 2 * (INTERP_AUXV_ENTRIES + 1) + \
+ 	 16 / sizeof(uintptr_t))
+ 
++static uint8_t *interp_push(uint8_t *top, const void *data, size_t len)
++{
++	top -= len;
++	(void)memcpy(top, data, len);
++
++	return top;
++}
++
+ /*
+- * The System V initial stack for a program interpreter, built on the leader's
+- * own stack below the vectors it was given, whose strings stay where they are;
+- * the leader enters the interpreter on it and never comes back.
++ * The System V initial stack for a program interpreter, on the leader's own
++ * stack: the strings at the top, the vectors below them, nothing the
++ * interpreter's frames could reach; the leader enters the interpreter on it
++ * and never comes back.
+  */
+ static FUNC_NORETURN void process_interp_enter(const struct sys_process_start *start, int argc,
+ 					       char **argv, char **envp)
+ {
+ 	uintptr_t stack[INTERP_STACK_WORDS] __aligned(16);
+-	uintptr_t *random = &stack[INTERP_STACK_WORDS - 16 / sizeof(uintptr_t)];
++	uint8_t *top = (uint8_t *)&stack[INTERP_STACK_WORDS];
+ 	uintptr_t *vec = stack;
++	uintptr_t *random;
+ 	int envc = 0;
+ 
+ 	while (envp[envc] != NULL) {
+ 		envc++;
+ 	}
++	top -= 16;
++	random = (uintptr_t *)top;
+ 	sys_rand_get(random, 16);
++	for (int i = envc; i > 0; i--) {
++		top = interp_push(top, envp[i - 1], strlen(envp[i - 1]) + 1);
++		envp[i - 1] = (char *)top;
++	}
++	for (int i = argc; i > 0; i--) {
++		top = interp_push(top, argv[i - 1], strlen(argv[i - 1]) + 1);
++		argv[i - 1] = (char *)top;
++	}
+ 	*vec++ = (uintptr_t)argc;
+ 	for (int i = 0; i < argc; i++) {
+ 		*vec++ = (uintptr_t)argv[i];
+@@ -1660,8 +1683,10 @@ static FUNC_NORETURN void process_interp_enter(const struct sys_process_start *s
+ 	}
+ 	*vec++ = AT_NULL;
+ 	*vec++ = 0;
+-	__ASSERT_NO_MSG(vec <= random);
++	__ASSERT_NO_MSG((uint8_t *)vec <= top);
+ 
++	/* the C library's view of the vectors is the one the interpreter gets */
++	z_process_state_start(argc, (char **)&stack[1], (char **)&stack[argc + 2], NULL);
+ 	arch_exec_jump((uintptr_t)stack, start->interp.entry);
+ }
+ #endif /* CONFIG_LLEXT_DL_INTERP */
+@@ -1727,7 +1752,6 @@ static void process_leader_entry(void *p1, void *p2, void *p3)
+ #ifdef CONFIG_LLEXT_DL_INTERP
+ 	if (start.interp.entry != 0) {
+ 		process_image_cloexec();
+-		z_process_state_start(argc, argv, &argv[argc + 1], NULL);
+ 		process_interp_enter(&start, argc, argv, &argv[argc + 1]);
+ 	}
+ #endif /* CONFIG_LLEXT_DL_INTERP */
+diff --git a/tests/lib/ldso/CMakeLists.txt b/tests/lib/ldso/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/tests/lib/ldso/CMakeLists.txt
+@@ -0,0 +1,44 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++cmake_minimum_required(VERSION 3.28.0)
++find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
++project(ldso)
++
++target_sources(app PRIVATE src/main.c)
++
++# the dynamic linker, two libraries from the parser's corpus, and two executables
++# interpreted by it: one that runs its main() against a library, one that opens them
++add_ldso_target(ldso OUTPUT ${PROJECT_BINARY_DIR}/llext/ld.so)
++set(corpus ${ZEPHYR_BASE}/tests/subsys/llext/dynamic/src)
++add_llext_target(libdep
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libdep.so
++  SOURCES ${corpus}/libdep.c
++  TYPE    SHARED
++)
++add_llext_target(libuser
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libuser.so
++  SOURCES ${corpus}/libuser.c
++  TYPE    SHARED
++  NEEDED  libdep
++)
++add_llext_target(hello
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/hello
++  SOURCES ${ZEPHYR_BASE}/tests/subsys/llext/dl/src/hello.c
++  TYPE    SHARED
++  NEEDED  libdep
++  INTERP  /tmp/lib/ld.so
++  ENTRY   main
++)
++add_llext_target(dlapp
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/dlapp
++  SOURCES ${PROJECT_SOURCE_DIR}/src/dlapp.c
++  TYPE    SHARED
++  INTERP  /tmp/lib/ld.so
++  ENTRY   main
++)
++foreach(obj ld.so libdep.so libuser.so hello dlapp)
++  string(REPLACE "." "_" inc ${obj})
++  generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${obj}
++    ${ZEPHYR_BINARY_DIR}/include/generated/${inc}.inc)
++endforeach()
+diff --git a/tests/lib/ldso/prj.conf b/tests/lib/ldso/prj.conf
+new file mode 100644
+--- /dev/null
++++ b/tests/lib/ldso/prj.conf
+@@ -0,0 +1,33 @@
++CONFIG_ZTEST=y
++CONFIG_ZTEST_FATAL_HOOK=y
++CONFIG_LLEXT=y
++CONFIG_LLEXT_TYPE_ELF_SHAREDLIB=y
++CONFIG_LLEXT_DYNAMIC=y
++CONFIG_LLEXT_DL=y
++CONFIG_LLEXT_DL_INTERP=y
++CONFIG_LDSO=y
++CONFIG_LLEXT_DL_LIBRARY_PATH="/tmp/nowhere:/tmp/lib"
++CONFIG_LLEXT_HEAP_SIZE=64
++CONFIG_FILE_SYSTEM=y
++CONFIG_FILE_SYSTEM_TMPFS=y
++CONFIG_ZVFS=y
++CONFIG_ZVFS_FS=y
++CONFIG_ZVFS_MMAP=y
++CONFIG_ZVFS_MMAP_MAX=64
++CONFIG_ZVFS_OPEN_IGNORE_MIN=y
++CONFIG_ZVFS_OPEN_MAX=16
++CONFIG_PROCESS=y
++CONFIG_SYS_PROCESS=y
++CONFIG_SYS_PROCESS_EXEC=y
++CONFIG_SYS_PROCESS_MAX=4
++CONFIG_SYS_PROCESS_STATE_AREA=4096
++CONFIG_TEST_RANDOM_GENERATOR=y
++CONFIG_TEST_USERSPACE=y
++CONFIG_USERSPACE=y
++CONFIG_MAX_THREAD_BYTES=3
++CONFIG_MAX_DOMAIN_PARTITIONS=48
++CONFIG_PRIVILEGED_STACK_SIZE=8192
++CONFIG_HEAP_MEM_POOL_SIZE=65536
++CONFIG_MAIN_STACK_SIZE=4096
++CONFIG_ZTEST_STACK_SIZE=4096
++CONFIG_TEST_EXTRA_STACK_SIZE=2048
+diff --git a/tests/lib/ldso/src/dlapp.c b/tests/lib/ldso/src/dlapp.c
+new file mode 100644
+--- /dev/null
++++ b/tests/lib/ldso/src/dlapp.c
+@@ -0,0 +1,204 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * An executable that exercises one of the linker's entry points, named by its
++ * first argument, and exits with a bit per check passed. The entry points
++ * bind to the linker itself, which is in every process's global scope.
++ */
++
++#include <stddef.h>
++
++#define RTLD_NOW     2
++#define RTLD_GLOBAL  0x100
++#define RTLD_DEFAULT ((void *)0)
++#define RTLD_NEXT    ((void *)-1)
++
++extern void *dlopen(const char *file, int mode);
++extern void *dlsym(void *handle, const char *name);
++extern int dlclose(void *handle);
++extern char *dlerror(void);
++/* the same entry points under the names of <zephyr/llext/dlfcn.h> */
++extern void *llext_dlopen(const char *file, int mode);
++extern void *llext_dlsym(void *handle, const char *name);
++extern void *llext_dlsym_at(void *handle, const char *name, const void *caller);
++extern int llext_dlclose(void *handle);
++extern char *llext_dlerror(void);
++
++/* a definition of libdep's name, for RTLD_NEXT: the next one is libdep's */
++const char *dep_who(void)
++{
++	return "dlapp";
++}
++
++static int str_eq(const char *a, const char *b)
++{
++	while ((*a != '\0') && (*a == *b)) {
++		a++;
++		b++;
++	}
++
++	return *a == *b;
++}
++
++static int check_open(void)
++{
++	int bits = 0;
++	void *user, *again, *self;
++
++	/* a needed object found on the search path, with its own needed object */
++	user = dlopen("libuser.so", RTLD_NOW);
++	bits |= (user != NULL) ? 1 : 0;
++	/* the same object again: the same handle */
++	again = dlopen("libuser.so", RTLD_NOW);
++	bits |= (again == user) ? 2 : 0;
++	/* a missing object: no handle, an error */
++	bits |= ((dlopen("libnope.so", RTLD_NOW) == NULL) && (dlerror() != NULL)) ? 4 : 0;
++	/* a path, and the executable itself */
++	bits |= (dlopen("/tmp/lib/libdep.so", RTLD_NOW) != NULL) ? 8 : 0;
++	self = dlopen(NULL, RTLD_NOW);
++	bits |= ((self != NULL) && (self != user)) ? 16 : 0;
++	/* a file that is not an object */
++	bits |= ((dlopen("/tmp/lib/text.txt", RTLD_NOW) == NULL) && (dlerror() != NULL)) ? 32 : 0;
++	/* the native name binds to the same linker */
++	bits |= (llext_dlopen("libuser.so", RTLD_NOW) == user) ? 64 : 0;
++
++	return bits;
++}
++
++static int check_sym(void)
++{
++	int bits = 0;
++	void *user = dlopen("libuser.so", RTLD_NOW);
++	void *dep = dlopen("libdep.so", RTLD_NOW | RTLD_GLOBAL);
++	int (*user_twice)(int);
++	int *dep_counter;
++
++	if ((user == NULL) || (dep == NULL)) {
++		return 0;
++	}
++	/* the object's own symbol, bound and callable; its needed object's through the handle */
++	user_twice = dlsym(user, "user_twice");
++	bits |= ((user_twice != NULL) && (user_twice(2) == 4)) ? 1 : 0;
++	dep_counter = dlsym(user, "dep_counter");
++	bits |= ((dep_counter != NULL) && (*dep_counter == 2)) ? 2 : 0;
++	bits |= (dlsym(dep, "dep_counter") == dep_counter) ? 4 : 0;
++	/* a handle names the object and what it needs, not the other way round */
++	bits |= (dlsym(dep, "user_twice") == NULL) ? 8 : 0;
++	/* the global scope: a global object, not a local one; the kernel's exports */
++	bits |= (dlsym(RTLD_DEFAULT, "dep_add") != NULL) ? 16 : 0;
++	bits |= (dlsym(RTLD_DEFAULT, "user_twice") == NULL) ? 32 : 0;
++	bits |= (dlsym(RTLD_DEFAULT, "k_is_in_isr") != NULL) ? 64 : 0;
++	/* an unknown symbol: an error, cleared once read */
++	bits |= ((dlsym(user, "no_such_symbol") == NULL) && (dlerror() != NULL) && (dlerror() == NULL))
++			? 128
++			: 0;
++	return bits;
++}
++
++/* the status is eight bits wide: RTLD_NEXT and the native names are a run of their own */
++static int check_next(void)
++{
++	int bits = 0;
++	void *user = dlopen("libuser.so", RTLD_NOW);
++	void *dep = dlopen("libdep.so", RTLD_NOW);
++	int (*user_twice)(int);
++	void *next;
++
++	if ((user == NULL) || (dep == NULL)) {
++		return 0;
++	}
++	user_twice = dlsym(user, "user_twice");
++	/* the next definition after the caller's own: libdep's, loaded after this executable */
++	next = dlsym(RTLD_NEXT, "dep_who");
++	bits |= ((next != NULL) && (next != (void *)dep_who)) ? 1 : 0;
++	bits |= ((next != NULL) && str_eq(((const char *(*)(void))next)(), "libdep")) ? 2 : 0;
++	/* the kernel's exports come last */
++	bits |= (dlsym(RTLD_NEXT, "k_is_in_isr") != NULL) ? 4 : 0;
++	/* the native names: the same lookups, the caller given or taken */
++	bits |= (llext_dlsym(user, "user_twice") == (void *)user_twice) ? 8 : 0;
++	bits |= (llext_dlsym_at(RTLD_NEXT, "dep_who", (const void *)dep_who) == next) ? 16 : 0;
++	/* on behalf of libdep: nothing after it defines dep_who */
++	bits |= (llext_dlsym_at(RTLD_NEXT, "dep_who", dlsym(dep, "dep_who")) == NULL) ? 32 : 0;
++
++	return bits;
++}
++
++static int check_close(void)
++{
++	int bits = 0;
++	void *user = dlopen("libuser.so", RTLD_NOW);
++	void *again = dlopen("libuser.so", RTLD_NOW);
++
++	if (user == NULL) {
++		return 0;
++	}
++	/* every open is a reference; the native name closes the same way */
++	bits |= (llext_dlclose(again) == 0) ? 1 : 0;
++	bits |= (dlsym(user, "user_twice") != NULL) ? 2 : 0;
++	bits |= (dlclose(user) == 0) ? 4 : 0;
++	/* gone: the handle is stale, and the object's needed object went with it */
++	bits |= ((dlsym(user, "user_twice") == NULL) && (dlerror() != NULL)) ? 8 : 0;
++	bits |= (dlclose(user) != 0) ? 16 : 0;
++	bits |= (dlsym(RTLD_DEFAULT, "dep_add") == NULL) ? 32 : 0;
++	/* and comes back as new */
++	user = dlopen("libuser.so", RTLD_NOW);
++	bits |= ((user != NULL) && (*(int *)dlsym(user, "dep_counter") == 0)) ? 64 : 0;
++	bits |= (dlclose(user) == 0) ? 128 : 0;
++
++	return bits;
++}
++
++static int check_error(void)
++{
++	int bits = 0;
++	char *msg;
++
++	/* nothing yet */
++	bits |= (dlerror() == NULL) ? 1 : 0;
++	(void)dlopen("libnope.so", RTLD_NOW);
++	msg = dlerror();
++	bits |= ((msg != NULL) && (msg[0] == 'l')) ? 2 : 0;
++	/* read once */
++	bits |= (dlerror() == NULL) ? 4 : 0;
++	/* a success leaves a pending error for dlerror() */
++	(void)dlopen("libnope.so", RTLD_NOW);
++	bits |= ((dlopen("libdep.so", RTLD_NOW) != NULL) && (dlerror() != NULL) && (dlerror() == NULL))
++			? 8
++			: 0;
++	bits |= ((dlclose((void *)0x10) != 0) && (dlerror() != NULL)) ? 16 : 0;
++	/* the native name reads the same error */
++	bits |= ((dlclose((void *)0x10) != 0) && (llext_dlerror() != NULL) && (dlerror() == NULL))
++			? 32
++			: 0;
++
++	return bits;
++}
++
++int main(int argc, char **argv, char **envp)
++{
++	(void)envp;
++	if (argc < 2) {
++		return 0;
++	}
++	if (str_eq(argv[1], "open")) {
++		return check_open();
++	}
++	if (str_eq(argv[1], "sym")) {
++		return check_sym();
++	}
++	if (str_eq(argv[1], "next")) {
++		return check_next();
++	}
++	if (str_eq(argv[1], "close")) {
++		return check_close();
++	}
++	if (str_eq(argv[1], "error")) {
++		return check_error();
++	}
++
++	return 0;
++}
+diff --git a/tests/lib/ldso/src/main.c b/tests/lib/ldso/src/main.c
+new file mode 100644
+--- /dev/null
++++ b/tests/lib/ldso/src/main.c
+@@ -0,0 +1,162 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include <zephyr/fs/fs.h>
++#include <zephyr/kernel.h>
++#include <zephyr/sys/process.h>
++#include <zephyr/sys/thread.h>
++#include <zephyr/sys/zvfs.h>
++#include <zephyr/sys/zvfs_fs.h>
++#include <zephyr/ztest.h>
++
++#define MNT "/tmp"
++#define LIB MNT "/lib"
++#define BIN MNT "/bin"
++
++static const uint8_t ld_so[] __aligned(8) = {
++#include "ld_so.inc"
++};
++static const uint8_t libdep_so[] __aligned(8) = {
++#include "libdep_so.inc"
++};
++static const uint8_t libuser_so[] __aligned(8) = {
++#include "libuser_so.inc"
++};
++static const uint8_t hello_exe[] __aligned(8) = {
++#include "hello.inc"
++};
++static const uint8_t dlapp_exe[] __aligned(8) = {
++#include "dlapp.inc"
++};
++
++static struct fs_mount_t fs_mnt = {
++	.type = FS_TMPFS,
++	.mnt_point = MNT,
++};
++
++/* the leader builds the initial stack on its own and the linker runs on it */
++static K_THREAD_STACK_DEFINE(child_stack, 8192);
++static struct k_thread child_thread;
++
++static void write_file(const char *path, const void *data, size_t len)
++{
++	int fd = zvfs_open(path, ZVFS_O_WRONLY | ZVFS_O_CREAT | ZVFS_O_TRUNC, 0600);
++
++	zassert_true(fd >= 0, "creating %s failed: %d", path, errno);
++	zassert_equal(zvfs_write(fd, data, len), (ssize_t)len, "writing %s failed: %d", path, errno);
++	zassert_ok(zvfs_close(fd));
++}
++
++/* run @a path as a user-mode process with the arguments given; its exit status */
++static int run(const char *path, char *const *argv, char *const *envp)
++{
++	struct sys_clone_args args = {
++		.flags = SYS_CLONE_PAUSED,
++		.thread = &child_thread,
++		.stack = child_stack,
++		.stack_size = K_THREAD_STACK_SIZEOF(child_stack),
++		.prio = k_thread_priority_get(k_current_get()),
++		.options = K_USER,
++		.argv = argv,
++		.envp = envp,
++	};
++	k_pid_t child = NULL;
++	int wstatus = -1;
++	int ret;
++
++	ret = sys_clone(&args, &child);
++	zassert_ok(ret, "sys_clone failed: %d", ret);
++	ret = sys_exec_load(child, path);
++	zassert_ok(ret, "loading %s failed: %d", path, ret);
++	k_thread_start(child);
++	zassert_ok(k_waitpid(child, NULL, &wstatus, 0, K_FOREVER));
++	zassert_true(K_WIFEXITED(wstatus), "wait status 0x%x", wstatus);
++
++	return K_WEXITSTATUS(wstatus);
++}
++
++static int run_dlapp(const char *check)
++{
++	char *const argv[] = {"dlapp", (char *)check, NULL};
++	char *const envp[] = {NULL};
++
++	return run(BIN "/dlapp", argv, envp);
++}
++
++/* the linker starts an executable: needed objects bound, environ set, main() entered */
++ZTEST(ldso, test_ldso_start)
++{
++	char *const argv[] = {"hello", "x", NULL};
++	char *const envp[] = {"E=1", NULL};
++	size_t before = k_mem_free_get();
++	int status;
++
++	/* main(2, {"hello", "x"}, {"E=1"}) with libdep's dep_add: 2 + 40 + 1 + 10 */
++	status = run(BIN "/hello", argv, envp);
++	zassert_equal(status, 53, "hello exited with %d", status);
++	/* twice: the pages are shared and given back */
++	status = run(BIN "/hello", argv, envp);
++	zassert_equal(status, 53, "hello exited with %d", status);
++	k_sleep(K_MSEC(10));
++	zassert_equal(k_mem_free_get(), before, "%zd bytes of frames after two runs",
++		      (ssize_t)before - (ssize_t)k_mem_free_get());
++}
++
++ZTEST(ldso, test_dlopen)
++{
++	int bits = run_dlapp("open");
++
++	zassert_equal(bits, 0x7f, "dlopen checks: %#x of 0x7f", bits);
++}
++
++ZTEST(ldso, test_dlsym)
++{
++	int bits = run_dlapp("sym");
++
++	zassert_equal(bits, 0xff, "dlsym checks: %#x of 0xff", bits);
++	bits = run_dlapp("next");
++	zassert_equal(bits, 0x3f, "RTLD_NEXT checks: %#x of 0x3f", bits);
++}
++
++ZTEST(ldso, test_dlclose)
++{
++	int bits = run_dlapp("close");
++
++	zassert_equal(bits, 0xff, "dlclose checks: %#x of 0xff", bits);
++}
++
++ZTEST(ldso, test_dlerror)
++{
++	int bits = run_dlapp("error");
++
++	zassert_equal(bits, 0x3f, "dlerror checks: %#x of 0x3f", bits);
++}
++
++static void *suite_setup(void)
++{
++	zassert_ok(fs_mount(&fs_mnt));
++	zassert_ok(fs_mkdir(LIB));
++	zassert_ok(fs_mkdir(BIN));
++	write_file(LIB "/ld.so", ld_so, sizeof(ld_so));
++	write_file(LIB "/libdep.so", libdep_so, sizeof(libdep_so));
++	write_file(LIB "/libuser.so", libuser_so, sizeof(libuser_so));
++	write_file(LIB "/text.txt", "not an object\n", 14);
++	write_file(BIN "/hello", hello_exe, sizeof(hello_exe));
++	write_file(BIN "/dlapp", dlapp_exe, sizeof(dlapp_exe));
++
++	return NULL;
++}
++
++static void suite_teardown(void *arg)
++{
++	ARG_UNUSED(arg);
++	(void)fs_unmount(&fs_mnt);
++}
++
++ZTEST_SUITE(ldso, NULL, suite_setup, NULL, NULL, suite_teardown);
+diff --git a/tests/lib/ldso/testcase.yaml b/tests/lib/ldso/testcase.yaml
+new file mode 100644
+--- /dev/null
++++ b/tests/lib/ldso/testcase.yaml
+@@ -0,0 +1,17 @@
++common:
++  tags:
++    - llext
++    - userspace
++  harness: ztest
++  filter: CONFIG_ARCH_HAS_LDSO and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
++  platform_allow:
++    - qemu_x86_64
++    - qemu_cortex_a53
++    - qemu_riscv64
++  extra_configs:
++    - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
++    - platform:qemu_x86_64/atom:CONFIG_X86_MAX_ADDITIONAL_MEM_DOMAINS=8
++tests:
++  lib.ldso:
++    integration_platforms:
++      - qemu_x86_64
