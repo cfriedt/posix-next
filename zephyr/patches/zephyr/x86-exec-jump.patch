@@ -1,0 +1,60 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+index c4ec3e86911..5b55eba639b 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -121,6 +121,7 @@ config SPARC
+ 	  SPARC architecture
+ 
+ config X86
++	select ARCH_HAS_EXEC_JUMP
+ 	select ARCH_HAS_LLEXT_DYNAMIC_RELOC
+ 	bool
+ 	select ARCH_HAS_SIGNAL_FAULT if USERSPACE
+diff --git a/arch/x86/core/CMakeLists.txt b/arch/x86/core/CMakeLists.txt
+index 9245dc96387..1af5b0bf06c 100644
+--- a/arch/x86/core/CMakeLists.txt
++++ b/arch/x86/core/CMakeLists.txt
+@@ -6,6 +6,7 @@ zephyr_library()
+ zephyr_library_sources(cpuhalt.c)
+ zephyr_library_sources_ifdef(CONFIG_LOAPIC irq_system_apic.c)
+ zephyr_library_sources(prep_c.c)
++zephyr_library_sources_ifdef(CONFIG_ARCH_HAS_EXEC_JUMP exec_jump.c)
+ zephyr_library_sources(fatal.c)
+ zephyr_library_sources(cpuid.c)
+ zephyr_library_sources(spec_ctrl.c)
+diff --git a/arch/x86/core/exec_jump.c b/arch/x86/core/exec_jump.c
+new file mode 100644
+index 00000000000..b506d3b7859
+--- /dev/null
++++ b/arch/x86/core/exec_jump.c
+@@ -0,0 +1,30 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <zephyr/kernel.h>
++
++#include <kernel_arch_interface.h>
++
++FUNC_NORETURN void arch_exec_jump(uintptr_t sp, uintptr_t entry)
++{
++#ifdef CONFIG_X86_64
++	/* rdx: no finalizer for the program to register */
++	__asm__ volatile("movq %%rdi, %%rsp\n\t"
++			 "xorl %%edx, %%edx\n\t"
++			 "jmp *%%rsi\n\t"
++			 :
++			 : "D"(sp), "S"(entry)
++			 : "memory");
++#else
++	__asm__ volatile("movl %%edi, %%esp\n\t"
++			 "xorl %%edx, %%edx\n\t"
++			 "jmp *%%esi\n\t"
++			 :
++			 : "D"(sp), "S"(entry)
++			 : "memory");
++#endif /* CONFIG_X86_64 */
++	CODE_UNREACHABLE;
++}
