@@ -5523,3 +5523,33 @@ patches:
       and random bytes) and exits with a bit per check; the interp.userspace
       scenario runs it as a child's image and over a process's own image,
       and refuses an executable whose interpreter is missing.
+  - path: zephyr/ldso.patch
+    sha256sum: 14e4cc7c2607b71209806ec8f22bdabbbaf507db1eaf28966f670e500d82ce2e
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-07
+    upstreamable: true
+    comments: |
+      lib/ldso: the dynamic linker in user mode (CONFIG_LDSO, default n;
+      needs LLEXT_DL_INTERP and an architecture with ARCH_HAS_LDSO): a
+      position-independent program an application builds with
+      add_ldso_target() and installs as its executables' PT_INTERP. Entered
+      by the kernel on the System V initial stack, it relocates itself (hidden
+      visibility, -Bsymbolic: relative and own-symbol relocations only), reads
+      the auxiliary vector, maps the executable's needed objects with
+      zvfs_mmap() (reservation, MAP_FIXED pieces, RELRO pages apart, zeros
+      past the file), binds relocations in the executable's order (global
+      scope in load order, its own exports, the kernel's exports through
+      llext_dl_sym(), then the object's closure), protects RELRO, runs
+      constructors needed-first, binds environ and calls main(), then exit().
+      It exports dlopen/dlsym/dlclose/dlerror with POSIX's signatures and
+      RTLD_NOW/LAZY/GLOBAL/LOCAL/DEFAULT/NEXT, and the same entry points under
+      the names of <zephyr/llext/dlfcn.h> (llext_dlopen, llext_dlsym,
+      llext_dlsym_at with the caller given, llext_dlclose, llext_dlerror);
+      handles are its objects, reference counted per process; an error stays
+      pending for dlerror() through calls that succeed, as POSIX has it.
+      Direct system calls, no C library, no kernel symbol bound, buffers off
+      the stack. The architecture's entry sequence and relocation types come
+      with each architecture's commit. tests/lib/ldso runs an executable and
+      an entry-point exerciser under it; doc/services/ldso describes it.
