@@ -1,0 +1,820 @@
+diff --git a/doc/services/llext/api.rst b/doc/services/llext/api.rst
+index 78ada1e9361..0641679b6bc 100644
+--- a/doc/services/llext/api.rst
++++ b/doc/services/llext/api.rst
+@@ -11,4 +11,6 @@ API Reference
+ 
+ .. doxygengroup:: llext_dl
+ 
++.. doxygengroup:: llext_dlfcn
++
+ .. doxygengroup:: llext_inspect_apis
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index 0be086cba5b..5b3f82c8d06 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -194,6 +194,21 @@ and what a process leaves open goes when it is reaped. The limits are
+ a chain of objects does so inside one system call: its privileged stack must
+ hold the file system's open path for every level of the chain.
+ 
++With :kconfig:option:`CONFIG_LLEXT_DLFCN` the same comes in the shape of
++``<dlfcn.h>``, from ``<zephyr/llext/dlfcn.h>``: :c:func:`llext_dlopen` takes a
++mode of ``LLEXT_RTLD_NOW`` or ``LLEXT_RTLD_LAZY`` (bound at open all the same)
++with ``LLEXT_RTLD_GLOBAL`` or ``LLEXT_RTLD_LOCAL``, returns an opaque handle,
++or NULL and an error, and runs the constructors of the objects it loaded, the
++needed ones first; :c:func:`llext_dlsym` looks up through a handle,
++``LLEXT_RTLD_DEFAULT`` or ``LLEXT_RTLD_NEXT``, the last from its own return
++address (:c:func:`llext_dlsym_at` from an address given, for a wrapper whose
++return address is not its caller's); :c:func:`llext_dlclose` runs the
++destructors of the objects its reference was the last on, the newest object's
++first, before they go; :c:func:`llext_dlerror` returns the text of the last
++failure, once, per thread (:kconfig:option:`CONFIG_LLEXT_DLFCN_ERROR_MAX`
++bytes), kept through calls that succeed. A process started through a program
++interpreter binds these names to the interpreter, which exports them itself.
++
+ An executable is a shared object that exports ``main()``: ``sys_exec_load()``
+ recognizes an ``ET_DYN`` file and loads it the same way, as the image of the
+ paused child it is given or as the caller's pending image, its needed objects
+diff --git a/include/zephyr/llext/dlfcn.h b/include/zephyr/llext/dlfcn.h
+new file mode 100644
+index 00000000000..71af36f0666
+--- /dev/null
++++ b/include/zephyr/llext/dlfcn.h
+@@ -0,0 +1,100 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_INCLUDE_LLEXT_DLFCN_H_
++#define ZEPHYR_INCLUDE_LLEXT_DLFCN_H_
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Shared objects in processes, dlfcn style
++ * @defgroup llext_dlfcn Shared objects in processes, dlfcn style
++ * @ingroup llext_apis
++ *
++ * The shape of <dlfcn.h> over @ref llext_dl: opaque handles, a mode word,
++ * the last error as text, read once, per thread. An open runs the
++ * constructors of the objects it loaded, a close the destructors of the
++ * objects it releases, in the caller's context. A process started through
++ * a program interpreter binds these names to the interpreter, which exports
++ * them itself.
++ *
++ * @{
++ */
++
++/** Accepted for compatibility: every object is bound at open */
++#define LLEXT_RTLD_LAZY 1
++/** Bind every relocation at open */
++#define LLEXT_RTLD_NOW 2
++/** The object's symbols are reachable through its handle only (the default) */
++#define LLEXT_RTLD_LOCAL 0
++/** The object's symbols join the process's global scope */
++#define LLEXT_RTLD_GLOBAL 0x100
++/** The process's global scope, as a handle to llext_dlsym() */
++#define LLEXT_RTLD_DEFAULT ((void *)0)
++/** The objects loaded after the caller's, as a handle to llext_dlsym() */
++#define LLEXT_RTLD_NEXT ((void *)-1)
++
++/**
++ * @brief Load a shared object into the calling process
++ *
++ * @param file Path of the object, or a name the kernel searches its directories for;
++ *             NULL for the program itself, a handle on the global scope
++ * @param mode LLEXT_RTLD_NOW or LLEXT_RTLD_LAZY, with LLEXT_RTLD_GLOBAL or LLEXT_RTLD_LOCAL
++ * @return A handle, or NULL with the error for llext_dlerror()
++ */
++void *llext_dlopen(const char *file, int mode);
++
++/**
++ * @brief Look a symbol up through a handle
++ *
++ * @param handle A handle from llext_dlopen(), LLEXT_RTLD_DEFAULT or LLEXT_RTLD_NEXT
++ * @param name Name of the symbol
++ * @return The symbol's address, or NULL with the error for llext_dlerror()
++ */
++void *llext_dlsym(void *handle, const char *name);
++
++/**
++ * @brief Look a symbol up through a handle on behalf of a caller
++ *
++ * What llext_dlsym() does for LLEXT_RTLD_NEXT from its own return address,
++ * from @a caller: for a wrapper whose return address is not its caller's.
++ *
++ * @param handle A handle from llext_dlopen(), LLEXT_RTLD_DEFAULT or LLEXT_RTLD_NEXT
++ * @param name Name of the symbol
++ * @param caller An address in the object the lookup is for
++ * @return The symbol's address, or NULL with the error for llext_dlerror()
++ */
++void *llext_dlsym_at(void *handle, const char *name, const void *caller);
++
++/**
++ * @brief Drop a reference on an object
++ *
++ * The destructors of the objects the last reference releases run first,
++ * the newest object's first.
++ *
++ * @param handle A handle from llext_dlopen()
++ * @retval 0 on success
++ * @retval -1 with the error for llext_dlerror()
++ */
++int llext_dlclose(void *handle);
++
++/**
++ * @brief The calling thread's last error, once
++ *
++ * @return The text of the error of the last call that failed since the last
++ *         call to llext_dlerror(), or NULL when none did
++ */
++char *llext_dlerror(void);
++
++/** @} */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ZEPHYR_INCLUDE_LLEXT_DLFCN_H_ */
+diff --git a/subsys/llext/CMakeLists.txt b/subsys/llext/CMakeLists.txt
+index 4c6484c134b..21908c48919 100644
+--- a/subsys/llext/CMakeLists.txt
++++ b/subsys/llext/CMakeLists.txt
+@@ -19,6 +19,7 @@ if(CONFIG_LLEXT)
+   zephyr_library_sources_ifdef(CONFIG_FILE_SYSTEM fs_loader.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_DYNAMIC llext_dynamic.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_DL llext_dl.c)
++  zephyr_library_sources_ifdef(CONFIG_LLEXT_DLFCN llext_dlfcn.c)
+   # the process loader reserves kernel address space and places mappings for a process
+   zephyr_library_include_directories_ifdef(CONFIG_LLEXT_DL
+     ${ZEPHYR_BASE}/kernel/include ${ARCH_DIR}/${ARCH}/include)
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+index 827398b43fc..718878d6739 100644
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -159,6 +159,27 @@ config LLEXT_DL_LIBRARY_PATH
+ 	  Colon-separated directories in which a needed object is looked for
+ 	  by name, in order, after the objects the process already has open.
+ 
++config LLEXT_DLFCN
++	bool "Shared objects in processes, dlfcn style"
++	# the last error is the thread's
++	depends on THREAD_LOCAL_STORAGE
++	help
++	  llext_dlopen(), llext_dlsym(), llext_dlclose() and llext_dlerror():
++	  the shape of <dlfcn.h> over the kernel linker's system calls, with
++	  opaque handles, the constructors of the objects an open loads and
++	  the destructors of the objects a close releases run by the caller,
++	  and the last error as text, per thread, which is why thread-local
++	  storage is required. Selected by the consumers that offer <dlfcn.h>.
++
++config LLEXT_DLFCN_ERROR_MAX
++	int "Longest error text of llext_dlerror()"
++	depends on LLEXT_DLFCN
++	default 96
++	range 32 1024
++	help
++	  Bytes of the per-thread buffer the text of the last error is kept
++	  in; a longer text is cut.
++
+ endif # LLEXT_DL
+ 
+ config LLEXT_REGION_BLOCKS
+diff --git a/subsys/llext/llext_dlfcn.c b/subsys/llext/llext_dlfcn.c
+new file mode 100644
+index 00000000000..cb599b53c25
+--- /dev/null
++++ b/subsys/llext/llext_dlfcn.c
+@@ -0,0 +1,275 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/llext/dl.h>
++#include <zephyr/llext/dlfcn.h>
++#include <zephyr/llext/symbol.h>
++#include <zephyr/sys/util.h>
++
++/* the kernel's handles count from zero: shifted past the null handle and the program's */
++#define HANDLE_BASE 2
++#define HANDLE_SELF ((void *)1)
++
++#define MAX_OPEN CONFIG_LLEXT_DL_MAX_PER_PROCESS
++BUILD_ASSERT(MAX_OPEN <= 32, "a closure is tracked in a 32-bit set");
++
++static Z_THREAD_LOCAL char error_buf[CONFIG_LLEXT_DLFCN_ERROR_MAX];
++static Z_THREAD_LOCAL bool error_set;
++
++/* a handle's object and what it needs, breadth first, with what the kernel reports of each */
++struct closure {
++	llext_dl_t h[MAX_OPEN];
++	uint16_t refs[MAX_OPEN];
++	uint8_t seq[MAX_OPEN];
++	uint8_t ndeps[MAX_OPEN];
++	int8_t deps[MAX_OPEN][CONFIG_LLEXT_DYNAMIC_MAX_NEEDED];
++	int n;
++};
++
++static void error_fmt(const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	(void)vsnprintf(error_buf, sizeof(error_buf), fmt, ap);
++	va_end(ap);
++	error_set = true;
++}
++
++static void *to_handle(llext_dl_t h)
++{
++	return (void *)((uintptr_t)h + HANDLE_BASE);
++}
++
++static bool from_handle(void *handle, llext_dl_t *h)
++{
++	uintptr_t v = (uintptr_t)handle;
++
++	if ((v < HANDLE_BASE) || (v - HANDLE_BASE >= MAX_OPEN)) {
++		return false;
++	}
++	*h = (llext_dl_t)(v - HANDLE_BASE);
++
++	return true;
++}
++
++static int closure_index(const struct closure *c, llext_dl_t h)
++{
++	for (int i = 0; i < c->n; i++) {
++		if (c->h[i] == h) {
++			return i;
++		}
++	}
++
++	return -1;
++}
++
++static int closure_collect(llext_dl_t root, struct closure *c)
++{
++	struct llext_dl_info info;
++	uint32_t seen = BIT(root);
++	int ret;
++
++	c->n = 0;
++	c->h[c->n++] = root;
++	for (int i = 0; i < c->n; i++) {
++		ret = llext_dl_info(c->h[i], &info);
++		if (ret != 0) {
++			return ret;
++		}
++		c->refs[i] = info.refs;
++		c->seq[i] = info.seq;
++		c->ndeps[i] = info.ndeps;
++		for (int d = 0; d < info.ndeps; d++) {
++			c->deps[i][d] = (int8_t)info.deps[d];
++			if ((seen & BIT(info.deps[d])) == 0) {
++				seen |= BIT(info.deps[d]);
++				c->h[c->n++] = info.deps[d];
++			}
++		}
++	}
++
++	return 0;
++}
++
++/* the closure's indices by load order, oldest first */
++static void closure_order(const struct closure *c, int8_t *order)
++{
++	for (int i = 0; i < c->n; i++) {
++		int j = i;
++
++		while ((j > 0) && (c->seq[order[j - 1]] > c->seq[i])) {
++			order[j] = order[j - 1];
++			j--;
++		}
++		order[j] = (int8_t)i;
++	}
++}
++
++static void run_init(llext_dl_t h)
++{
++	struct llext_dl_info info;
++
++	if (llext_dl_info(h, &info) != 0) {
++		return;
++	}
++	if (info.init != 0) {
++		((void (*)(void))info.init)();
++	}
++	for (uint16_t i = 0; i < info.init_count; i++) {
++		((void (**)(void))info.init_array)[i]();
++	}
++}
++
++static void run_fini(llext_dl_t h)
++{
++	struct llext_dl_info info;
++
++	if (llext_dl_info(h, &info) != 0) {
++		return;
++	}
++	for (uint16_t i = info.fini_count; i > 0; i--) {
++		((void (**)(void))info.fini_array)[i - 1]();
++	}
++	if (info.fini != 0) {
++		((void (*)(void))info.fini)();
++	}
++}
++
++void *llext_dlopen(const char *file, int mode)
++{
++	struct closure c;
++	int8_t order[MAX_OPEN];
++	llext_dl_t h = -1;
++	int flags = 0;
++	int loaded;
++
++	if ((mode & ~(LLEXT_RTLD_LAZY | LLEXT_RTLD_NOW | LLEXT_RTLD_GLOBAL)) != 0) {
++		error_fmt("%s: invalid mode %#x", (file != NULL) ? file : "", mode);
++		return NULL;
++	}
++	if (file == NULL) {
++		return HANDLE_SELF;
++	}
++	if ((mode & LLEXT_RTLD_LAZY) != 0) {
++		flags |= LLEXT_DL_LAZY;
++	}
++	if (((mode & LLEXT_RTLD_NOW) != 0) || (flags == 0)) {
++		flags |= LLEXT_DL_NOW;
++	}
++	flags |= ((mode & LLEXT_RTLD_GLOBAL) != 0) ? LLEXT_DL_GLOBAL : LLEXT_DL_LOCAL;
++	loaded = llext_dl_open(file, flags, &h);
++	if (loaded < 0) {
++		error_fmt("%s: %s", file, strerror(-loaded));
++		return NULL;
++	}
++	/* the objects this open loaded are the newest of the closure: their constructors, oldest first */
++	if ((loaded > 0) && (closure_collect(h, &c) == 0)) {
++		closure_order(&c, order);
++		for (int i = MAX(c.n - loaded, 0); i < c.n; i++) {
++			run_init(c.h[order[i]]);
++		}
++	}
++
++	return to_handle(h);
++}
++EXPORT_SYMBOL(llext_dlopen);
++
++void *llext_dlsym_at(void *handle, const char *name, const void *caller)
++{
++	void *addr = NULL;
++	llext_dl_t h;
++	int ret;
++
++	if ((handle == LLEXT_RTLD_DEFAULT) || (handle == HANDLE_SELF)) {
++		ret = llext_dl_sym(LLEXT_DL_DEFAULT, name, &addr);
++	} else if (handle == LLEXT_RTLD_NEXT) {
++		ret = llext_dl_sym_next(caller, name, &addr);
++	} else if (!from_handle(handle, &h)) {
++		ret = -EBADF;
++	} else {
++		ret = llext_dl_sym(h, name, &addr);
++	}
++	if (ret == -EBADF) {
++		error_fmt("invalid handle");
++	} else if (ret != 0) {
++		error_fmt("undefined symbol: %s", name);
++	}
++
++	return (ret == 0) ? addr : NULL;
++}
++EXPORT_SYMBOL(llext_dlsym_at);
++
++void *llext_dlsym(void *handle, const char *name)
++{
++	return llext_dlsym_at(handle, name, __builtin_return_address(0));
++}
++EXPORT_SYMBOL(llext_dlsym);
++
++int llext_dlclose(void *handle)
++{
++	struct closure c;
++	int8_t order[MAX_OPEN];
++	uint16_t drops[MAX_OPEN] = {0};
++	uint32_t released = 0;
++	bool more = true;
++	llext_dl_t h;
++
++	if (handle == HANDLE_SELF) {
++		return 0;
++	}
++	if (!from_handle(handle, &h) || (closure_collect(h, &c) != 0)) {
++		error_fmt("invalid handle");
++		return -1;
++	}
++	/* what this close releases: the object with its last reference, then what only it held */
++	drops[0] = 1;
++	while (more) {
++		more = false;
++		for (int i = 0; i < c.n; i++) {
++			if (((released & BIT(i)) != 0) || (drops[i] != c.refs[i])) {
++				continue;
++			}
++			released |= BIT(i);
++			more = true;
++			for (int d = 0; d < c.ndeps[i]; d++) {
++				drops[closure_index(&c, c.deps[i][d])]++;
++			}
++		}
++	}
++	/* their destructors, the newest object's first, while everything is still mapped */
++	closure_order(&c, order);
++	for (int i = c.n - 1; i >= 0; i--) {
++		if ((released & BIT(order[i])) != 0) {
++			run_fini(c.h[order[i]]);
++		}
++	}
++	if (llext_dl_close(h) != 0) {
++		error_fmt("invalid handle");
++		return -1;
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL(llext_dlclose);
++
++char *llext_dlerror(void)
++{
++	if (!error_set) {
++		return NULL;
++	}
++	error_set = false;
++
++	return error_buf;
++}
++EXPORT_SYMBOL(llext_dlerror);
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+index 00e5656ace2..3f4bd35b3fa 100644
+--- a/tests/subsys/llext/dl/CMakeLists.txt
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -84,3 +84,16 @@ foreach(lib libdep libuser libdeep libdeeper libinit)
+   generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${lib}.so
+     ${ZEPHYR_BINARY_DIR}/include/generated/${lib}.inc)
+ endforeach()
++# The dlfcn-shaped interface, and an object needing the one with constructors
++# and destructors, for the order theirs run in.
++if(CONFIG_LLEXT_DLFCN)
++target_sources(app PRIVATE src/dlfcn.c)
++add_llext_target(libuseinit
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libuseinit.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libuseinit.c
++  TYPE    SHARED
++  NEEDED  libinit
++)
++generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libuseinit.so
++  ${ZEPHYR_BINARY_DIR}/include/generated/libuseinit.inc)
++endif()
+diff --git a/tests/subsys/llext/dl/src/dlfcn.c b/tests/subsys/llext/dl/src/dlfcn.c
+new file mode 100644
+index 00000000000..55786147f24
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/dlfcn.c
+@@ -0,0 +1,232 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <string.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/llext/dlfcn.h>
++#include <zephyr/ztest.h>
++
++#define LIB       "/tmp/lib"
++#define LIBDEP    LIB "/libdep.so"
++#define LIBUSER   LIB "/libuser.so"
++#define LIBINIT   LIB "/libinit.so"
++#define LIBUSEINIT LIB "/libuseinit.so"
++
++/* the message's arguments are evaluated whatever the outcome: the error is read on failure only */
++static void *open_ok(const char *file, int mode)
++{
++	void *h = llext_dlopen(file, mode);
++
++	if (h == NULL) {
++		zassert_not_null(h, "opening %s failed: %s", file, llext_dlerror());
++	}
++
++	return h;
++}
++
++static void *sym_ok(void *handle, const char *name)
++{
++	void *addr = llext_dlsym(handle, name);
++
++	if (addr == NULL) {
++		zassert_not_null(addr, "%s: %s", name, llext_dlerror());
++	}
++
++	return addr;
++}
++
++/* an error is pending and names @a what; reading it clears it */
++static void expect_error(const char *what)
++{
++	const char *msg = llext_dlerror();
++
++	zassert_not_null(msg, "no error for %s", what);
++	zassert_not_null(strstr(msg, what), "'%s' does not name %s", msg, what);
++	zassert_is_null(llext_dlerror(), "the error was not cleared by reading it");
++}
++
++/*
++ * The fault tests of the suite leave libdep and libuser open in user mode,
++ * libdep global: the checks that need a fresh object use libinit and the object
++ * that needs it.
++ */
++ZTEST_USER(llext_dl, test_llext_dlopen)
++{
++	void *self, *dep, *again, *user, *init;
++	int *init_marker;
++
++	/* the program itself: a handle on the global scope, nothing loaded */
++	self = open_ok(NULL, LLEXT_RTLD_NOW);
++	zassert_equal(sym_ok(self, "k_is_in_isr"), (void *)k_is_in_isr);
++
++	/* a mode that is not one, a missing file, a file that is not an object */
++	zassert_is_null(llext_dlopen(LIBDEP, LLEXT_RTLD_NOW | 0x8));
++	expect_error("mode");
++	zassert_is_null(llext_dlopen(LIB "/nope.so", LLEXT_RTLD_NOW));
++	expect_error("nope.so");
++	zassert_is_null(llext_dlopen(LIB "/text.txt", LLEXT_RTLD_NOW));
++	expect_error("text.txt");
++
++	/* one instance however often; lazy binds now; a needed object by name on the search path */
++	dep = open_ok(LIBDEP, LLEXT_RTLD_NOW);
++	again = open_ok(LIBDEP, LLEXT_RTLD_LAZY);
++	zassert_equal(again, dep, "a second open gave another handle");
++	zassert_not_equal(dep, self);
++	user = open_ok(LIBUSER, LLEXT_RTLD_NOW);
++	zassert_equal(sym_ok(user, "dep_add"), sym_ok(dep, "dep_add"), "libuser's libdep is another");
++
++	/* local by default, global on request and from then on */
++	init = open_ok(LIBINIT, LLEXT_RTLD_NOW);
++	init_marker = sym_ok(init, "init_marker");
++	zassert_is_null(llext_dlsym(LLEXT_RTLD_DEFAULT, "init_marker"));
++	expect_error("init_marker");
++	zassert_equal(open_ok(LIBINIT, LLEXT_RTLD_NOW | LLEXT_RTLD_GLOBAL), init);
++	zassert_equal(sym_ok(LLEXT_RTLD_DEFAULT, "init_marker"), init_marker);
++
++	/* constructors ran at the first open, in order, and not again */
++	zassert_equal(*init_marker, 40, "constructors: %d", *init_marker);
++	*init_marker = 7;
++	zassert_equal(open_ok(LIBINIT, LLEXT_RTLD_LAZY), init);
++	zassert_equal(*init_marker, 7, "constructors ran again");
++
++	zassert_ok(llext_dlclose(init));
++	zassert_ok(llext_dlclose(init));
++	zassert_ok(llext_dlclose(init));
++	zassert_ok(llext_dlclose(user));
++	zassert_ok(llext_dlclose(again));
++	zassert_ok(llext_dlclose(dep));
++	zassert_ok(llext_dlclose(self));
++}
++
++ZTEST_USER(llext_dl, test_llext_dlsym)
++{
++	void *dep = open_ok(LIBDEP, LLEXT_RTLD_NOW);
++	void *user = open_ok(LIBUSER, LLEXT_RTLD_NOW);
++	void *init = open_ok(LIBINIT, LLEXT_RTLD_NOW);
++	int (*user_twice)(int) = sym_ok(user, "user_twice");
++
++	/* the object's own, bound and callable; its needed object's through its handle */
++	zassert_equal(user_twice(2), 4);
++	zassert_equal(sym_ok(user, "dep_add"), sym_ok(dep, "dep_add"));
++	zassert_is_null(llext_dlsym(dep, "user_twice"));
++	expect_error("user_twice");
++
++	/* the global scope: the kernel's exports, local objects not */
++	zassert_equal(sym_ok(LLEXT_RTLD_DEFAULT, "k_is_in_isr"), (void *)k_is_in_isr);
++	zassert_is_null(llext_dlsym(LLEXT_RTLD_DEFAULT, "init_marker"));
++	expect_error("init_marker");
++
++	/* after the caller's object: this code is in none, so every object, then the kernel */
++	zassert_equal(sym_ok(LLEXT_RTLD_NEXT, "dep_add"), sym_ok(dep, "dep_add"));
++	zassert_equal(sym_ok(LLEXT_RTLD_NEXT, "k_is_in_isr"), (void *)k_is_in_isr);
++
++	/* a handle that is not one */
++	zassert_is_null(llext_dlsym((void *)0x1000, "dep_add"));
++	expect_error("handle");
++
++	zassert_ok(llext_dlclose(init));
++	zassert_ok(llext_dlclose(user));
++	zassert_ok(llext_dlclose(dep));
++}
++
++ZTEST_USER(llext_dl, test_llext_dlsym_at)
++{
++	void *dep = open_ok(LIBDEP, LLEXT_RTLD_NOW);
++	void *user = open_ok(LIBUSER, LLEXT_RTLD_NOW);
++	void *in_dep = sym_ok(dep, "dep_add");
++	void *in_user = sym_ok(user, "user_twice");
++
++	/* on behalf of libdep: libuser came after it; of libuser: nothing did, then the kernel */
++	zassert_equal(llext_dlsym_at(LLEXT_RTLD_NEXT, "user_twice", in_dep), in_user);
++	zassert_is_null(llext_dlsym_at(LLEXT_RTLD_NEXT, "dep_add", in_user));
++	expect_error("dep_add");
++	zassert_equal(llext_dlsym_at(LLEXT_RTLD_NEXT, "k_is_in_isr", in_user), (void *)k_is_in_isr);
++	/* the caller matters to LLEXT_RTLD_NEXT alone */
++	zassert_equal(llext_dlsym_at(user, "dep_add", in_dep), in_dep);
++	zassert_equal(llext_dlsym_at(LLEXT_RTLD_DEFAULT, "k_is_in_isr", in_user),
++		      (void *)k_is_in_isr);
++
++	zassert_ok(llext_dlclose(user));
++	zassert_ok(llext_dlclose(dep));
++}
++
++static ZTEST_BMEM int fini_seen;
++
++static void fini_hook(int marker)
++{
++	fini_seen = marker;
++}
++
++ZTEST_USER(llext_dl, test_llext_dlclose)
++{
++	void *useinit, *init;
++	int *init_marker;
++
++	/* a handle that is not one; the program's, which has nothing to release */
++	zassert_equal(llext_dlclose((void *)0x1000), -1);
++	expect_error("handle");
++	zassert_equal(llext_dlclose(NULL), -1);
++	expect_error("handle");
++	zassert_ok(llext_dlclose(llext_dlopen(NULL, LLEXT_RTLD_NOW)));
++
++	/* every open is a reference; the last close takes the needed objects along */
++	useinit = open_ok(LIBUSEINIT, LLEXT_RTLD_NOW);
++	zassert_equal(open_ok(LIBUSEINIT, LLEXT_RTLD_NOW), useinit);
++	zassert_ok(llext_dlclose(useinit));
++	zassert_not_null(sym_ok(useinit, "init_marker"));
++	zassert_ok(llext_dlclose(useinit));
++	zassert_is_null(llext_dlsym(useinit, "init_marker"));
++	expect_error("handle");
++	zassert_equal(llext_dlclose(useinit), -1);
++	expect_error("handle");
++
++	/*
++	 * Destructors: those of what a close releases, the newest object's
++	 * first, before anything is unmapped. libuseinit needs libinit, whose
++	 * constructors ran first.
++	 */
++	useinit = open_ok(LIBUSEINIT, LLEXT_RTLD_NOW);
++	zassert_equal(*(int *)sym_ok(useinit, "useinit_marker"), 40,
++		      "libinit's constructors had not run when libuseinit's did");
++	init = open_ok(LIBINIT, LLEXT_RTLD_NOW);
++	init_marker = sym_ok(init, "init_marker");
++	*(void (**)(int))sym_ok(useinit, "useinit_fini_hook") = fini_hook;
++	fini_seen = 0;
++	zassert_ok(llext_dlclose(useinit));
++	zassert_equal(fini_seen, 40, "libuseinit's destructor saw %d", fini_seen);
++	zassert_equal(*init_marker, 40, "libinit went with libuseinit, or its destructor ran");
++	zassert_ok(llext_dlclose(init));
++	/* without the extra reference libinit goes too, its destructor after libuseinit's */
++	useinit = open_ok(LIBUSEINIT, LLEXT_RTLD_NOW);
++	zassert_equal(*(int *)sym_ok(useinit, "useinit_marker"), 40, "a new libinit was not built");
++	*(void (**)(int))sym_ok(useinit, "useinit_fini_hook") = fini_hook;
++	fini_seen = 0;
++	zassert_ok(llext_dlclose(useinit));
++	zassert_equal(fini_seen, 40, "libinit's destructor ran before libuseinit's: %d", fini_seen);
++	zassert_is_null(llext_dlsym(useinit, "useinit_marker"));
++	expect_error("handle");
++}
++
++ZTEST_USER(llext_dl, test_llext_dlerror)
++{
++	void *dep;
++
++	(void)llext_dlerror();
++	zassert_is_null(llext_dlerror(), "an error with nothing failed");
++	/* a failure's text, once */
++	zassert_is_null(llext_dlopen(LIB "/nope.so", LLEXT_RTLD_NOW));
++	expect_error("nope.so");
++	/* a success leaves a pending error */
++	zassert_is_null(llext_dlopen(LIB "/nope.so", LLEXT_RTLD_NOW));
++	dep = open_ok(LIBDEP, LLEXT_RTLD_NOW);
++	expect_error("nope.so");
++	/* the newest failure wins */
++	zassert_is_null(llext_dlopen(LIB "/nope.so", LLEXT_RTLD_NOW));
++	zassert_is_null(llext_dlsym(dep, "no_such_symbol"));
++	expect_error("no_such_symbol");
++	zassert_ok(llext_dlclose(dep));
++}
+diff --git a/tests/subsys/llext/dl/src/libuseinit.c b/tests/subsys/llext/dl/src/libuseinit.c
+new file mode 100644
+index 00000000000..8c4a6daca1d
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/libuseinit.c
+@@ -0,0 +1,33 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * Needs libinit: its constructor records what libinit's left, its destructor
++ * reports what libinit's marker is when it runs, through a hook the test
++ * installs.
++ */
++
++#include <stddef.h>
++
++extern int init_marker;
++
++int useinit_marker;
++void (*useinit_fini_hook)(int);
++
++static void useinit_init(void)
++{
++	useinit_marker = init_marker;
++}
++
++static void useinit_fini(void)
++{
++	if (useinit_fini_hook != NULL) {
++		useinit_fini_hook(init_marker);
++	}
++}
++
++void (*const init_array[])(void) __attribute__((section(".init_array"), used)) = {useinit_init};
++void (*const fini_array[])(void) __attribute__((section(".fini_array"), used)) = {useinit_fini};
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+index 57266059ee1..ed9fd877316 100644
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -37,6 +37,11 @@ static const uint8_t libdeeper_so[] __aligned(8) = {
+ static const uint8_t libinit_so[] __aligned(8) = {
+ #include "libinit.inc"
+ };
++#ifdef CONFIG_LLEXT_DLFCN
++static const uint8_t libuseinit_so[] __aligned(8) = {
++#include "libuseinit.inc"
++};
++#endif
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+ static const uint8_t hello_exe[] __aligned(8) = {
+ #include "hello.inc"
+@@ -728,6 +733,9 @@ static void *suite_setup(void)
+ 	write_file(LIB "/libdeep.so", libdeep_so, sizeof(libdeep_so));
+ 	write_file(LIB "/libdeeper.so", libdeeper_so, sizeof(libdeeper_so));
+ 	write_file(LIB "/libinit.so", libinit_so, sizeof(libinit_so));
++#ifdef CONFIG_LLEXT_DLFCN
++	write_file(LIB "/libuseinit.so", libuseinit_so, sizeof(libuseinit_so));
++#endif
+ 	write_file(LIB "/text.txt", "not an object\n", 14);
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+ 	zassert_ok(fs_mkdir(BIN));
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+index 05f74eaf4f8..82e12179558 100644
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -26,6 +26,23 @@ tests:
+       - CONFIG_MAX_DOMAIN_PARTITIONS=32
+       # a user thread opens a chain of objects inside one system call
+       - CONFIG_PRIVILEGED_STACK_SIZE=8192
++  # the dlfcn-shaped interface over the system calls: handles, constructors, errors
++  llext.dl.dlfcn:
++    extra_configs:
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      - CONFIG_LLEXT_DLFCN=y
++    integration_platforms:
++      - qemu_x86_64
++  llext.dl.dlfcn.userspace:
++    tags: userspace
++    extra_configs:
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      - CONFIG_LLEXT_DLFCN=y
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_MAX_THREAD_BYTES=3
++      - CONFIG_MAX_DOMAIN_PARTITIONS=32
++      - CONFIG_PRIVILEGED_STACK_SIZE=8192
+   # executables through the kernel linker: a child's image, a self-exec
+   llext.dl.exec:
+     extra_configs:
