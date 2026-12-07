@@ -5387,3 +5387,40 @@ patches:
       (R_RISCV_32 on 32-bit) is a symbol relocation, R_RISCV_JUMP_SLOT a jump
       slot, R_RISCV_RELATIVE relative; selects ARCH_HAS_LLEXT_DYNAMIC_RELOC,
       which enables tests/subsys/llext/dynamic on qemu_riscv64.
+  - path: zephyr/llext-dl.patch
+    sha256sum: 3b8cd424e58d1e57e15015c839d05714ff909244fed905ab1c948d5e6fe43d5e
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-07
+    upstreamable: true
+    comments: |
+      llext: CONFIG_LLEXT_DL (default n, selected by consumers that link
+      dynamically) loads position-independent shared objects into
+      processes: llext_dl_open() maps an object's segments from the file
+      through the page cache into the caller's domain at a reservation of
+      its own, needed objects first (by name among the open objects, then
+      on CONFIG_LLEXT_DL_LIBRARY_PATH, where a name without a slash given to
+      the open is found the same way), binds every relocation against the
+      process's scope (global objects in load order, kernel exports, then
+      the object's closure), protects the PT_GNU_RELRO pages and returns a
+      per-process handle and the number of objects it loaded, so the caller
+      knows whose constructors to run; llext_dl_sym(), llext_dl_sym_next()
+      (the objects loaded after the one holding the caller's address, then
+      the kernel's exports), llext_dl_info() (constructors, destructors,
+      reference count, load-order number and dependencies for the caller to
+      run and reason about) and llext_dl_close() complete the API, with
+      syscall handlers. Images are parsed once per file identity and shared
+      across processes; instances are per process, reference counted,
+      numbered in load order (renumbered when the counter wraps); a clone of
+      the address space inherits them and reap buries them for the next
+      open. Limits: LLEXT_DL_MAX_PER_PROCESS, LLEXT_DL_MAX_DEPTH,
+      LLEXT_DL_PATH_MAX. The process record gains a system-layer pointer.
+      tests/subsys/llext/dl covers it from kernel mode, user mode (text and
+      RELRO write faults) and across a fork on the three MMU boards.
+
+      An instance is in the process's scope at its place in load order while
+      its own relocations bind, so a definition of its own comes before the
+      kernel's export of the same name (an executable's environ); relocations
+      are read a chunk and written a page at a time, through
+      llext_dyn_reloc_next() and z_zvfs_mmap_write_words().
