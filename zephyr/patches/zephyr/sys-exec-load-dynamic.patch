@@ -1,0 +1,918 @@
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -194,7 +194,19 @@ and what a process leaves open goes when it is reaped. The limits are
+ a chain of objects does so inside one system call: its privileged stack must
+ hold the file system's open path for every level of the chain.
+ 
++An executable is a shared object that exports ``main()``: ``sys_exec_load()``
++recognizes an ``ET_DYN`` file and loads it the same way, as the image of the
++paused child it is given or as the caller's pending image, its needed objects
++first and all of them in the process's global scope, so a missing object or
++symbol fails the load and not the process; the leader enters ``main()`` with
++the exported ``environ``, if there is one, bound to its environment. A
++user-mode image process gets its C library state area as one more mapping of
++its own. The objects of the image a process replaces go with it; the file
++pages of an executable and its objects are shared by every process running
++them.
++
+ :zephyr_file:`tests/subsys/llext/dl` runs the corpus of the parser's suite and
+ three more objects through the API from kernel mode, from user mode (where it
+ also shows the text and the read-only data of an object faulting on a write)
+-and across a clone of the address space.
++and across a clone of the address space, and an executable through
++``sys_exec_load()`` into a child and over a process's own image.
+diff --git a/include/zephyr/sys/process.h b/include/zephyr/sys/process.h
+--- a/include/zephyr/sys/process.h
++++ b/include/zephyr/sys/process.h
+@@ -198,7 +198,10 @@ __syscall void sys_process_cloexec(void);
+  * sys_clone() with staged arguments and no entry point. The image's main()
+  * receives the staged vectors as main(argc, argv, envp) and its return value
+  * is the process's exit status. The extension is unloaded when the process
+- * is reaped. Requires @kconfig{CONFIG_SYS_PROCESS_EXEC}.
++ * is reaped. Requires @kconfig{CONFIG_SYS_PROCESS_EXEC}. The load runs on the
++ * calling thread's stack, the privileged one from user mode: a kernel-mode
++ * leader loading its own next image needs room for the loader on its own
++ * stack, under 3 KiB on 64-bit targets.
+  *
+  * With @a child the calling thread, itself the leader of its process, the
+  * image is loaded as the pending image of the caller's own process, to be
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -289,11 +289,32 @@ static inline void z_process_image_drop(struct k_process *proc)
+ }
+ #endif /* CONFIG_SYS_PROCESS_EXEC */
+ 
++/* an executable shared object loaded as a process image, what its process starts with */
++struct z_llext_dl_exec {
++	const void *main;
++	const void *environ;
++	void *state_area;
++	size_t state_size;
++};
++
+ #ifdef CONFIG_LLEXT_DL
+ /* the shared objects of a process being reaped: buried, unmapped before the next open */
+ void z_llext_dl_release(struct k_process *proc);
+ /* the caller's shared objects, referenced again for a child cloned with its address space */
+ int z_llext_dl_clone(struct k_process *child);
++/*
++ * Load the executable shared object at @a path, its needed objects first, as the image of
++ * @a proc into @a domain, pending until the next image switch when @a pending, with
++ * @a state_size writable bytes of its own appended for the C library.
++ */
++int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, const char *path,
++			 bool pending, size_t state_size, struct z_llext_dl_exec *out);
++/* the executable pending for @a proc, if there is one */
++bool z_llext_dl_exec_pending(struct k_process *proc, struct z_llext_dl_exec *out);
++/* the process's objects go; the pending executable and its needed objects are its objects now */
++void z_llext_dl_exec_switch(struct k_process *proc);
++/* @a addr lies in a mapping of one of the process's objects */
++bool z_llext_dl_covers(struct k_process *proc, uintptr_t addr);
+ #else
+ static inline void z_llext_dl_release(struct k_process *proc)
+ {
+@@ -304,6 +325,34 @@ static inline int z_llext_dl_clone(struct k_process *child)
+ 	ARG_UNUSED(child);
+ 	return 0;
+ }
++static inline int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain,
++				       const char *path, bool pending, size_t state_size,
++				       struct z_llext_dl_exec *out)
++{
++	ARG_UNUSED(proc);
++	ARG_UNUSED(domain);
++	ARG_UNUSED(path);
++	ARG_UNUSED(pending);
++	ARG_UNUSED(state_size);
++	ARG_UNUSED(out);
++	return -ENOEXEC;
++}
++static inline bool z_llext_dl_exec_pending(struct k_process *proc, struct z_llext_dl_exec *out)
++{
++	ARG_UNUSED(proc);
++	ARG_UNUSED(out);
++	return false;
++}
++static inline void z_llext_dl_exec_switch(struct k_process *proc)
++{
++	ARG_UNUSED(proc);
++}
++static inline bool z_llext_dl_covers(struct k_process *proc, uintptr_t addr)
++{
++	ARG_UNUSED(proc);
++	ARG_UNUSED(addr);
++	return false;
++}
+ #endif /* CONFIG_LLEXT_DL */
+ #endif /* CONFIG_PROCESS */
+ 
+diff --git a/lib/os/process.c b/lib/os/process.c
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -1940,13 +1940,13 @@ static struct k_mem_domain *process_image_domain(struct k_process *proc, k_tid_t
+  * of the current one except the current image, which the exec switch
+  * installs.
+  */
+-static struct k_mem_domain *process_next_domain(struct k_process *proc,
+-						  const struct llext *next)
++static struct k_mem_domain *process_next_domain(struct k_process *proc, bool own_arena)
+ {
+ 	struct k_mem_domain *cur = proc->domain;
+ 	struct k_mem_domain *d;
+ 	struct llext *img = proc->image;
+ 
++	ARG_UNUSED(own_arena);
+ 	if (proc->domain_next != NULL) {
+ 		return proc->domain_next;
+ 	}
+@@ -1968,9 +1968,13 @@ static struct k_mem_domain *process_next_domain(struct k_process *proc,
+ 				break;
+ 			}
+ 		}
++		/* the objects loaded into the process go with its image */
++		if (z_llext_dl_covers(proc, part->start)) {
++			of_image = true;
++		}
+ #if Z_MALLOC_PARTITION_EXISTS && (CONFIG_SYS_PROCESS_STATE_AREA > 0)
+ 		/* an image with an arena of its own has no business in the boot arena */
+-		if ((next->rw_extra_size != 0U) && (part->start == z_malloc_partition.start)) {
++		if (own_arena && (part->start == z_malloc_partition.start)) {
+ 			continue;
+ 		}
+ #endif /* Z_MALLOC_PARTITION_EXISTS && CONFIG_SYS_PROCESS_STATE_AREA */
+@@ -1985,12 +1989,94 @@ static struct k_mem_domain *process_next_domain(struct k_process *proc,
+ }
+ #endif /* CONFIG_USERSPACE */
+ 
++#ifdef CONFIG_LLEXT_DL
++/* the ELF type of an image file, or a negative error */
++static int exec_image_type(const char *path)
++{
++	struct fs_file_t f;
++	elf_ehdr_t ehdr;
++	ssize_t n;
++	int ret;
++
++	fs_file_t_init(&f);
++	ret = fs_open(&f, path, FS_O_READ);
++	if (ret < 0) {
++		return ret;
++	}
++	n = fs_read(&f, &ehdr, sizeof(ehdr));
++	(void)fs_close(&f);
++	if (n != (ssize_t)sizeof(ehdr)) {
++		return -ENOEXEC;
++	}
++	if (memcmp(ehdr.e_ident, "\177ELF", 4) != 0) {
++		return -ENOEXEC;
++	}
++
++	return ehdr.e_type;
++}
++#endif /* CONFIG_LLEXT_DL */
++
++#ifdef CONFIG_LLEXT_DL
++/*
++ * An executable shared object: the kernel linker maps it and its needed
++ * objects into the child's domain, or into the pending domain of a self-exec.
++ * -ENOEXEC means the file is not one, and another loader may still take it.
++ */
++static int exec_load_dynamic(struct k_process *proc, k_tid_t child, const char *path,
++			     struct clone_argblock *blk)
++{
++	struct k_mem_domain *domain = NULL;
++	struct z_llext_dl_exec img;
++	size_t state_size = 0;
++	int ret;
++
++#ifdef CONFIG_USERSPACE
++	domain = process_image_domain(proc, child);
++#if CONFIG_SYS_PROCESS_STATE_AREA > 0
++	if ((child->base.user_options & K_USER) != 0U) {
++		/* a user-mode image process owns its C library state */
++		state_size = CONFIG_SYS_PROCESS_STATE_AREA;
++	}
++#endif /* CONFIG_SYS_PROCESS_STATE_AREA */
++	if ((domain != NULL) && (blk == NULL) && (proc->domain != NULL)) {
++		domain = process_next_domain(proc, state_size != 0);
++		if (domain == NULL) {
++			return -ENOMEM;
++		}
++	}
++#endif /* CONFIG_USERSPACE */
++	ret = z_llext_dl_exec_load(proc, domain, path, blk == NULL, state_size, &img);
++	if (ret != 0) {
++		return ret;
++	}
++	if (blk == NULL) {
++		struct llext *prev = proc->image_next;
++
++		/* a pending extension image is replaced */
++		proc->image_next = NULL;
++		if (prev != NULL) {
++#ifdef CONFIG_USERSPACE
++			(void)llext_remove_domain(prev, domain);
++#endif /* CONFIG_USERSPACE */
++			(void)llext_unload(&prev);
++		}
++	} else {
++		proc->state_area = img.state_area;
++		proc->state_area_size = img.state_size;
++		*(const void **)&blk->start.main = img.main;
++		*(const void **)&blk->start.environ = img.environ;
++	}
++
++	return 0;
++}
++#endif /* CONFIG_LLEXT_DL */
++
+ /* the load into @a proc: for its paused child @a child, or pending for the caller (@a blk NULL) */
+ static int exec_load(k_tid_t child, struct k_process *proc, struct clone_argblock *blk,
+ 		     const char *path)
+ {
+ 	static atomic_t exec_instance;
+-	struct llext_fs_loader fldr = LLEXT_FS_LOADER(path);
++	struct llext_fs_loader *fldr;
+ 	struct llext_load_param param = LLEXT_LOAD_PARAM_DEFAULT;
+ 	struct llext *ext = NULL;
+ 	char name[LLEXT_MAX_NAME_LEN + 1];
+@@ -2014,6 +2100,19 @@ static int exec_load(k_tid_t child, struct k_process *proc, struct clone_argbloc
+ 	/* images of already-reaped processes give their memory back first */
+ 	image_graveyard_drain();
+ 
++#ifdef CONFIG_LLEXT_DL
++	ret = exec_image_type(path);
++	if (ret < 0) {
++		return (ret == -ENOEXEC) ? -ENOEXEC : -ENOENT;
++	}
++	if (ret == ET_DYN) {
++		ret = exec_load_dynamic(proc, child, path, blk);
++		if (ret != -ENOEXEC) {
++			return ret;
++		}
++	}
++#endif /* CONFIG_LLEXT_DL */
++
+ #if defined(CONFIG_USERSPACE) && (CONFIG_SYS_PROCESS_STATE_AREA > 0)
+ 	if ((child->base.user_options & K_USER) != 0U) {
+ 		/* a user-mode image process owns its C library state */
+@@ -2021,7 +2120,13 @@ static int exec_load(k_tid_t child, struct k_process *proc, struct clone_argbloc
+ 	}
+ #endif /* CONFIG_USERSPACE && CONFIG_SYS_PROCESS_STATE_AREA */
+ 
+-	ret = llext_load(&fldr.loader, name, &ext, &param);
++	fldr = k_malloc(sizeof(*fldr));
++	if (fldr == NULL) {
++		return -ENOMEM;
++	}
++	*fldr = (struct llext_fs_loader)LLEXT_FS_LOADER(path);
++	ret = llext_load(&fldr->loader, name, &ext, &param);
++	k_free(fldr);
+ 	if (ret < 0) {
+ 		switch (ret) {
+ 		case -ENOMEM:
+@@ -2047,7 +2152,7 @@ static int exec_load(k_tid_t child, struct k_process *proc, struct clone_argbloc
+ 		struct k_mem_domain *domain = process_image_domain(proc, child);
+ 
+ 		if ((domain != NULL) && (blk == NULL) && (proc->domain != NULL)) {
+-			domain = process_next_domain(proc, ext);
++			domain = process_next_domain(proc, ext->rw_extra_size != 0U);
+ 			if (domain == NULL) {
+ 				(void)llext_unload(&ext);
+ 				return -ENOMEM;
+@@ -2210,6 +2315,10 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 	struct clone_argblock *blk = NULL;
+ 	const void *main_sym = NULL;
+ 	const void *environ_sym = NULL;
++#ifdef CONFIG_SYS_PROCESS_EXEC
++	struct z_llext_dl_exec dl_img = {0};
++	bool dl_pending = false;
++#endif /* CONFIG_SYS_PROCESS_EXEC */
+ 	int ret = 0;
+ 
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+@@ -2219,9 +2328,7 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 		ret = -EINVAL;
+ 	} else if (entry == NULL) {
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+-		if (proc->image_next == NULL) {
+-			ret = -ENOENT;
+-		} else {
++		if (proc->image_next != NULL) {
+ 			main_sym = llext_find_sym(&((struct llext *)proc->image_next)->exp_tab,
+ 						  "main");
+ 			if (main_sym == NULL) {
+@@ -2230,6 +2337,12 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 				environ_sym = llext_find_sym(
+ 					&((struct llext *)proc->image_next)->exp_tab, "environ");
+ 			}
++		} else if (z_llext_dl_exec_pending(proc, &dl_img)) {
++			dl_pending = true;
++			main_sym = dl_img.main;
++			environ_sym = dl_img.environ;
++		} else {
++			ret = -ENOENT;
+ 		}
+ #else
+ 		ret = -ENOENT;
+@@ -2268,6 +2381,12 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 		proc->image_next = NULL;
+ 		exec_text_switch(proc);
+ 		process_state_from_image(proc, proc->image);
++		if (dl_pending) {
++			proc->state_area = dl_img.state_area;
++			proc->state_area_size = dl_img.state_size;
++		}
++		/* the objects of the old image go; the pending executable's are the process's */
++		z_llext_dl_exec_switch(proc);
+ #ifdef CONFIG_USERSPACE
+ 		if (proc->domain_next != NULL) {
+ 			/* the switch: the old domain, old image and all, is retired */
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -85,6 +85,12 @@ struct dl_proc {
+ 	sys_dnode_t grave;
+ 	struct dl_inst inst[DL_MAX];
+ 	uint8_t seq;
++	/* the executable loaded as the process image and what its process starts with */
++	struct z_llext_dl_exec exec;
++	/* the state area's reservation, shared with forked copies like an instance's */
++	struct dl_span *state;
++	/* the objects of an image switch not yet made */
++	struct dl_proc *next;
+ };
+ 
+ static K_MUTEX_DEFINE(dl_lock);
+@@ -727,6 +733,32 @@ close:
+ 	return ret;
+ }
+ 
++/* every object of the table and the table itself; a dead owner's mappings are orphans already */
++static void proc_free(struct dl_proc *dp, bool alive)
++{
++	if (dp->next != NULL) {
++		proc_free(dp->next, alive);
++	}
++	for (int h = 0; h < DL_MAX; h++) {
++		if (dp->inst[h].img == NULL) {
++			continue;
++		}
++		if (alive) {
++			z_zvfs_munmap_placed(dp->proc, (void *)dp->inst[h].span->base,
++					     dp->inst[h].span->size);
++		}
++		span_put(dp->inst[h].span);
++		image_put(dp->inst[h].img);
++	}
++	if (dp->state != NULL) {
++		if (alive) {
++			z_zvfs_munmap_placed(dp->proc, (void *)dp->state->base, dp->state->size);
++		}
++		span_put(dp->state);
++	}
++	llext_free_metadata(dp);
++}
++
+ static void graveyard_drain(void)
+ {
+ 	while (true) {
+@@ -744,14 +776,156 @@ static void graveyard_drain(void)
+ 		}
+ 		/* the process's mappings were orphaned at reap: they go before their spans */
+ 		z_zvfs_mmap_orphans_release();
+-		for (int h = 0; h < DL_MAX; h++) {
+-			if (dp->inst[h].img != NULL) {
+-				span_put(dp->inst[h].span);
+-				image_put(dp->inst[h].img);
++		proc_free(dp, false);
++	}
++}
++
++static struct dl_proc *proc_alloc(struct k_process *proc, struct k_mem_domain *domain)
++{
++	struct dl_proc *dp = dl_zalloc(sizeof(*dp));
++
++	if (dp != NULL) {
++		dp->proc = proc;
++		dp->domain = domain;
++	}
++
++	return dp;
++}
++
++int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, const char *path,
++			 bool pending, size_t state_size, struct z_llext_dl_exec *out)
++{
++	struct dl_proc *dp;
++	uintptr_t sym;
++	llext_dl_t h;
++	int ret;
++
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	graveyard_drain();
++	dp = proc_alloc(proc, domain);
++	if (dp == NULL) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	/* the executable and its needed objects are the process's global scope */
++	ret = dl_open(dp, path, LLEXT_DL_GLOBAL | LLEXT_DL_NOW, 1, &h);
++	if (ret < 0) {
++		goto free;
++	}
++	if (!closure_sym(dp, h, "main", &sym)) {
++		/* an object, not an executable */
++		ret = -ENOEXEC;
++		goto free;
++	}
++	dp->exec.main = (const void *)sym;
++	if (closure_sym(dp, h, "environ", &sym)) {
++		dp->exec.environ = (const void *)sym;
++	}
++	if (state_size != 0) {
++		dp->state = dl_zalloc(sizeof(*dp->state));
++		if (dp->state == NULL) {
++			ret = -ENOMEM;
++			goto free;
++		}
++		dp->state->size = ROUND_UP(state_size, DL_PAGE);
++		dp->state->base = (uintptr_t)z_mem_virt_reserve(dp->state->size);
++		dp->state->refs = 1;
++		if (dp->state->base == 0) {
++			llext_free_metadata(dp->state);
++			dp->state = NULL;
++			ret = -ENOMEM;
++			goto free;
++		}
++		ret = z_zvfs_mmap_placed(proc, domain, -1, 0, dp->state->size,
++					 ZVFS_PROT_READ | ZVFS_PROT_WRITE, (void *)dp->state->base);
++		if (ret != 0) {
++			goto free;
++		}
++		dp->exec.state_area = (void *)dp->state->base;
++		dp->exec.state_size = dp->state->size;
++	}
++
++	if (pending) {
++		struct dl_proc *cur = proc->dl;
++
++		if (cur == NULL) {
++			/* nothing loaded yet: an empty table carries the pending one */
++			cur = proc_alloc(proc, NULL);
++			if (cur == NULL) {
++				ret = -ENOMEM;
++				goto free;
+ 			}
++			proc->dl = cur;
++		}
++		if (cur->next != NULL) {
++			/* a pending image replaced before it was switched to */
++			proc_free(cur->next, true);
+ 		}
+-		llext_free_metadata(dp);
++		cur->next = dp;
++	} else {
++		__ASSERT(proc->dl == NULL, "a fresh child with objects");
++		proc->dl = dp;
+ 	}
++	*out = dp->exec;
++	k_mutex_unlock(&dl_lock);
++
++	return 0;
++
++free:
++	proc_free(dp, true);
++unlock:
++	k_mutex_unlock(&dl_lock);
++
++	return ret;
++}
++
++bool z_llext_dl_exec_pending(struct k_process *proc, struct z_llext_dl_exec *out)
++{
++	struct dl_proc *dp = proc->dl;
++	bool pending = false;
++
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	if ((dp != NULL) && (dp->next != NULL)) {
++		*out = dp->next->exec;
++		pending = true;
++	}
++	k_mutex_unlock(&dl_lock);
++
++	return pending;
++}
++
++void z_llext_dl_exec_switch(struct k_process *proc)
++{
++	struct dl_proc *dp = proc->dl;
++
++	if (dp == NULL) {
++		return;
++	}
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	proc->dl = dp->next;
++	dp->next = NULL;
++	proc_free(dp, true);
++	k_mutex_unlock(&dl_lock);
++}
++
++bool z_llext_dl_covers(struct k_process *proc, uintptr_t addr)
++{
++	const struct dl_proc *dp = proc->dl;
++
++	if (dp == NULL) {
++		return false;
++	}
++	for (int h = 0; h < DL_MAX; h++) {
++		const struct dl_inst *in = &dp->inst[h];
++
++		if ((in->img != NULL) && (addr >= in->span->base) &&
++		    (addr < in->span->base + in->span->size)) {
++			return true;
++		}
++	}
++
++	return (dp->state != NULL) && (addr >= dp->state->base) &&
++	       (addr < dp->state->base + dp->state->size);
+ }
+ 
+ void z_llext_dl_release(struct k_process *proc)
+@@ -786,6 +960,8 @@ int z_llext_dl_clone(struct k_process *child)
+ 	/* the same instances at the same addresses: the child's mappings are copies of the caller's */
+ 	*cdp = *dp;
+ 	cdp->proc = child;
++	/* a pending image switch is the caller's alone */
++	cdp->next = NULL;
+ #ifdef CONFIG_PROCESS_VM
+ 	cdp->domain = z_process_vm_domain(child->vm);
+ #endif
+@@ -795,6 +971,9 @@ int z_llext_dl_clone(struct k_process *child)
+ 			cdp->inst[h].span->refs++;
+ 		}
+ 	}
++	if (cdp->state != NULL) {
++		cdp->state->refs++;
++	}
+ 	child->dl = cdp;
+ 	k_mutex_unlock(&dl_lock);
+ 
+@@ -808,17 +987,16 @@ static struct dl_proc *dl_proc_get(bool create)
+ 	struct dl_proc *dp = proc->dl;
+ 
+ 	if ((dp == NULL) && create) {
+-		dp = dl_zalloc(sizeof(*dp));
+-		if (dp != NULL) {
+-			dp->proc = proc;
++		struct k_mem_domain *domain = NULL;
++
+ #ifdef CONFIG_USERSPACE
+-			/* a user thread's objects go into its domain; a kernel thread's, the kernel's view */
+-			if (k_is_in_user_syscall()) {
+-				dp->domain = k_current_get()->mem_domain_info.mem_domain;
+-			}
+-#endif
+-			proc->dl = dp;
++		/* a user thread's objects go into its domain; a kernel thread's, the kernel's view */
++		if (k_is_in_user_syscall()) {
++			domain = k_current_get()->mem_domain_info.mem_domain;
+ 		}
++#endif
++		dp = proc_alloc(proc, domain);
++		proc->dl = dp;
+ 	}
+ 
+ 	return dp;
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+--- a/tests/subsys/llext/dl/CMakeLists.txt
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -38,6 +38,15 @@ add_llext_target(libinit
+   SOURCES ${PROJECT_SOURCE_DIR}/src/libinit.c
+   TYPE    SHARED
+ )
++# An executable: a shared object exporting main(), needing libdep.
++add_llext_target(hello
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/hello
++  SOURCES ${PROJECT_SOURCE_DIR}/src/hello.c
++  TYPE    SHARED
++  NEEDED  libdep
++)
++generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/hello
++  ${ZEPHYR_BINARY_DIR}/include/generated/hello.inc)
+ foreach(lib libdep libuser libdeep libdeeper libinit)
+   generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${lib}.so
+     ${ZEPHYR_BINARY_DIR}/include/generated/${lib}.inc)
+diff --git a/tests/subsys/llext/dl/src/hello.c b/tests/subsys/llext/dl/src/hello.c
+new file mode 100644
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/hello.c
+@@ -0,0 +1,29 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <stddef.h>
++
++extern int dep_add(int a, int b);
++
++/* the image ABI: an exported environ is bound to the environment the image is entered with */
++char **environ;
++
++int main(int argc, char **argv, char **envp)
++{
++	int status = dep_add(argc, 40);
++
++	if (environ != envp) {
++		return 99;
++	}
++	if ((argc > 1) && (argv[1][0] == 'x')) {
++		status++;
++	}
++	if ((envp != NULL) && (envp[0] != NULL) && (envp[0][0] == 'E')) {
++		status += 10;
++	}
++
++	return status;
++}
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -10,6 +10,7 @@
+ #include <zephyr/fs/fs.h>
+ #include <zephyr/kernel.h>
+ #include <zephyr/llext/dl.h>
++#include <zephyr/sys/process.h>
+ #include <zephyr/sys/thread.h>
+ #include <zephyr/sys/zvfs.h>
+ #include <zephyr/sys/zvfs_fs.h>
+@@ -36,6 +37,13 @@ static const uint8_t libdeeper_so[] __aligned(8) = {
+ static const uint8_t libinit_so[] __aligned(8) = {
+ #include "libinit.inc"
+ };
++#ifdef CONFIG_SYS_PROCESS_EXEC
++static const uint8_t hello_exe[] __aligned(8) = {
++#include "hello.inc"
++};
++#define BIN   MNT "/bin"
++#define HELLO BIN "/hello"
++#endif
+ 
+ static struct fs_mount_t fs_mnt = {
+ 	.type = FS_TMPFS,
+@@ -484,6 +492,207 @@ ZTEST_USER(llext_dl, test_llext_dl_info)
+ 	zassert_ok(llext_dl_close(init));
+ }
+ 
++#ifdef CONFIG_SYS_PROCESS_EXEC
++static char *const hello_argv[] = {"hello", "x", NULL};
++static char *const hello_envp[] = {"E=1", NULL};
++
++/* two image processes at a time */
++static K_THREAD_STACK_ARRAY_DEFINE(exec_stacks, 2, 4096);
++static struct k_thread exec_threads[2];
++
++/* a paused child with staged arguments, the way a spawn makes one */
++static k_pid_t exec_child(int slot, bool user)
++{
++	struct sys_clone_args args = {
++		.flags = SYS_CLONE_PAUSED,
++		.thread = &exec_threads[slot],
++		.stack = exec_stacks[slot],
++		.stack_size = K_THREAD_STACK_SIZEOF(exec_stacks[slot]),
++		.prio = k_thread_priority_get(k_current_get()),
++		.options = user ? K_USER : 0,
++		.argv = hello_argv,
++		.envp = hello_envp,
++	};
++	k_pid_t child = NULL;
++	int ret = sys_clone(&args, &child);
++
++	zassert_ok(ret, "sys_clone failed: %d", ret);
++
++	return child;
++}
++
++static int exec_wait(k_pid_t child)
++{
++	int wstatus = -1;
++
++	zassert_ok(k_waitpid(child, NULL, &wstatus, 0, K_FOREVER));
++	zassert_true(K_WIFEXITED(wstatus), "wait status 0x%x", wstatus);
++
++	return K_WEXITSTATUS(wstatus);
++}
++
++static void exec_discard(k_pid_t child)
++{
++	k_thread_abort(child);
++	(void)k_waitpid(child, NULL, NULL, 0, K_FOREVER);
++}
++
++/* main(2, {"hello", "x"}, {"E=1"}) with libdep's dep_add: 2 + 40 + 1 + 10 */
++#define HELLO_STATUS 53
++
++#ifdef CONFIG_ZVFS_TEXT_BUSY
++/* a file open for writing is not run; a file a process runs is not opened for writing */
++static void exec_text_busy(bool user)
++{
++	k_pid_t child, other;
++	int ret;
++	int fd;
++
++	/* the child first: a child made after the open would inherit the writer and hold it */
++	child = exec_child(0, user);
++	fd = zvfs_open(HELLO, ZVFS_O_WRONLY, 0);
++	zassert_true(fd >= 0, "opening %s for writing failed: %d", HELLO, errno);
++	zassert_equal(sys_exec_load(child, HELLO), -ETXTBSY);
++	zassert_ok(zvfs_close(fd));
++	ret = sys_exec_load(child, HELLO);
++	zassert_ok(ret, "loading after the writer closed failed: %d", ret);
++
++	/* held from the load, by every process that has it, until the last is gone */
++	zassert_equal(zvfs_open(HELLO, ZVFS_O_WRONLY, 0), -1);
++	zassert_equal(errno, ETXTBSY);
++	zassert_equal(zvfs_open(HELLO, ZVFS_O_RDWR, 0), -1);
++	zassert_equal(errno, ETXTBSY);
++	zassert_equal(zvfs_truncate(HELLO, 0), -1);
++	zassert_equal(errno, ETXTBSY);
++	fd = zvfs_open(HELLO, ZVFS_O_RDONLY, 0);
++	zassert_true(fd >= 0, "a reader was refused: %d", errno);
++	zassert_ok(zvfs_close(fd));
++	/* the objects it needs are not held */
++	fd = zvfs_open(LIBDEP, ZVFS_O_WRONLY, 0);
++	zassert_true(fd >= 0, "a needed object is held: %d", errno);
++	zassert_ok(zvfs_close(fd));
++	other = exec_child(1, user);
++	zassert_ok(sys_exec_load(other, HELLO));
++	exec_discard(child);
++	zassert_equal(zvfs_open(HELLO, ZVFS_O_WRONLY, 0), -1);
++	zassert_equal(errno, ETXTBSY);
++	k_thread_start(other);
++	zassert_equal(exec_wait(other), HELLO_STATUS);
++	fd = zvfs_open(HELLO, ZVFS_O_WRONLY, 0);
++	zassert_true(fd >= 0, "held past its last process: %d", errno);
++	zassert_ok(zvfs_close(fd));
++}
++#endif /* CONFIG_ZVFS_TEXT_BUSY */
++
++/* an executable shared object becomes a child's image, its needed objects with it */
++ZTEST(llext_dl, test_sys_exec_load)
++{
++	const bool user = IS_ENABLED(CONFIG_TEST_USERSPACE);
++	size_t before = frames_free();
++	size_t one, two;
++	k_pid_t child, other;
++	int ret;
++
++	/* not an executable: an object without main(), a file that is no object */
++	child = exec_child(0, user);
++	zassert_equal(sys_exec_load(child, LIBDEP), -ENOEXEC);
++	zassert_equal(sys_exec_load(child, LIB "/text.txt"), -ENOEXEC);
++	zassert_equal(sys_exec_load(child, BIN "/nope"), -ENOENT);
++	zassert_ok(sys_exec_load(child, HELLO));
++	one = frames_free();
++	/* a second process of the same executable shares its text and libdep's */
++	other = exec_child(1, user);
++	zassert_ok(sys_exec_load(other, HELLO));
++	two = frames_free();
++	if (!k_is_user_context() && IS_ENABLED(CONFIG_FILE_SYSTEM_PAGE_LENDING)) {
++		/* the text is tmpfs's own pages for both: each image pays for its data alone */
++		zassert_equal(before - one, one - two, "the second image cost %zu of %zu bytes",
++			      one - two, before - one);
++	} else if (!k_is_user_context()) {
++		zassert_true(before - one > one - two, "the second image cost %zu of %zu bytes",
++			     one - two, before - one);
++	}
++	k_thread_start(child);
++	k_thread_start(other);
++	zassert_equal(exec_wait(child), HELLO_STATUS);
++	zassert_equal(exec_wait(other), HELLO_STATUS);
++
++	/* a loaded child discarded before it runs leaves nothing behind */
++	child = exec_child(0, user);
++	zassert_ok(sys_exec_load(child, HELLO));
++	exec_discard(child);
++	child = exec_child(0, user);
++	ret = sys_exec_load(child, HELLO);
++	zassert_ok(ret);
++	k_thread_start(child);
++	zassert_equal(exec_wait(child), HELLO_STATUS);
++#ifdef CONFIG_ZVFS_TEXT_BUSY
++	exec_text_busy(user);
++#endif
++	/* the reaped processes' objects are buried; the next open releases them */
++	zassert_true(llext_dl_open(LIBDEP, 0, &ret) >= 0);
++	zassert_ok(llext_dl_close(ret));
++	expect_frames(before, "after the image processes exited");
++}
++
++static void self_exec_entry(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	/* an image pending for the caller, then the switch; neither returns on success */
++	if (sys_exec_load(k_current_get(), HELLO) != 0) {
++		k_exit(101);
++	}
++	/* replaced before it is switched to */
++	if (sys_exec_load(k_current_get(), HELLO) != 0) {
++		k_exit(102);
++	}
++	(void)sys_exec_start(NULL, hello_argv, hello_envp);
++	k_exit(103);
++}
++
++static void no_image_entry(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++
++	k_exit(-sys_exec_start(NULL, hello_argv, hello_envp));
++}
++
++/* a process replaces its own image with an executable shared object */
++ZTEST(llext_dl, test_sys_exec_start)
++{
++	size_t before = frames_free();
++	struct sys_clone_args args = {
++		.entry = self_exec_entry,
++		.thread = &exec_threads[0],
++		.stack = exec_stacks[0],
++		.stack_size = K_THREAD_STACK_SIZEOF(exec_stacks[0]),
++		.prio = k_thread_priority_get(k_current_get()),
++	};
++	k_pid_t child = NULL;
++	int ret;
++	int h;
++
++	ret = sys_clone(&args, &child);
++	zassert_ok(ret, "sys_clone failed: %d", ret);
++	zassert_equal(exec_wait(child), HELLO_STATUS);
++
++	/* nothing pending: no image to switch to */
++	args.entry = no_image_entry;
++	ret = sys_clone(&args, &child);
++	zassert_ok(ret, "sys_clone failed: %d", ret);
++	zassert_equal(exec_wait(child), ENOENT);
++
++	zassert_true(llext_dl_open(LIBDEP, 0, &h) >= 0);
++	zassert_ok(llext_dl_close(h));
++	expect_frames(before, "after the self-exec process exited");
++}
++#endif /* CONFIG_SYS_PROCESS_EXEC */
++
+ #ifdef CONFIG_TEST_USERSPACE
+ /* the object's text is not the process's to write */
+ ZTEST_USER(llext_dl, test_llext_dl_open_fault)
+@@ -522,6 +731,10 @@ static void *suite_setup(void)
+ 	write_file(LIB "/libdeeper.so", libdeeper_so, sizeof(libdeeper_so));
+ 	write_file(LIB "/libinit.so", libinit_so, sizeof(libinit_so));
+ 	write_file(LIB "/text.txt", "not an object\n", 14);
++#ifdef CONFIG_SYS_PROCESS_EXEC
++	zassert_ok(fs_mkdir(BIN));
++	write_file(HELLO, hello_exe, sizeof(hello_exe));
++#endif
+ 
+ 	return NULL;
+ }
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -26,6 +26,29 @@ tests:
+       - CONFIG_MAX_DOMAIN_PARTITIONS=32
+       # a user thread opens a chain of objects inside one system call
+       - CONFIG_PRIVILEGED_STACK_SIZE=8192
++  # executables through the kernel linker: a child's image, a self-exec
++  llext.dl.exec:
++    extra_configs:
++      - CONFIG_SYS_PROCESS_EXEC=y
++      - CONFIG_ZVFS_TEXT_BUSY=y
++      - CONFIG_SYS_PROCESS_MAX=4
++    integration_platforms:
++      - qemu_x86_64
++  llext.dl.exec.userspace:
++    tags: userspace
++    extra_configs:
++      - CONFIG_SYS_PROCESS_EXEC=y
++      - CONFIG_ZVFS_TEXT_BUSY=y
++      - CONFIG_SYS_PROCESS_MAX=4
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_MAX_THREAD_BYTES=3
++      - CONFIG_MAX_DOMAIN_PARTITIONS=32
++      - CONFIG_PRIVILEGED_STACK_SIZE=8192
++      # image processes get C library state of their own
++      - CONFIG_SYS_PROCESS_STATE_AREA=4096
++      # every live user process holds an x86 domain; a pending exec a second
++      - platform:qemu_x86_64/atom:CONFIG_X86_MAX_ADDITIONAL_MEM_DOMAINS=8
+   # a process cloned with its address space keeps its objects
+   llext.dl.vm:
+     filter: CONFIG_ARCH_HAS_PROCESS_VM
