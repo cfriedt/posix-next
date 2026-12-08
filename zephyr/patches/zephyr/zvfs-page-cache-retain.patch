@@ -1,0 +1,562 @@
+diff --git a/doc/services/zvfs/index.rst b/doc/services/zvfs/index.rst
+index 1adee515da3..e39d702d484 100644
+--- a/doc/services/zvfs/index.rst
++++ b/doc/services/zvfs/index.rst
+@@ -48,7 +48,14 @@ Shared pages
+    and zeroes a frame through a one-page window of its own. Pages live while a
+    mapping holds them; a file that
+    is unlinked or renamed keeps its pages for the mappings that have them, and a
+-   new mapping of the name reads the new file. When no frame is left for the
++   new mapping of the name reads the new file. With
++   :kconfig:option:`CONFIG_ZVFS_PAGE_CACHE_RETAIN` a file's pages outlive its
++   last mapping, so the next mapping of the file finds them instead of reading
++   it again: they go when the file is unlinked, truncated or opened for writing,
++   when a mapping finds the file's size or modification time changed, and, the file released longest ago first,
++   whenever free frames fall short of
++   :kconfig:option:`CONFIG_ZVFS_PAGE_CACHE_RESERVE_PAGES` or the cache itself
++   needs a frame it cannot get. When no frame is left for the
+    copy a write needs, the write is a bus error (``K_SIG_BUS``) to the process.
+    Without the option every file mapping is its own copy of the file. With
+    :kconfig:option:`CONFIG_ZVFS_MMAP_PLACED` the kernel can also place a private
+diff --git a/include/zephyr/sys/internal/fdtable_priv.h b/include/zephyr/sys/internal/fdtable_priv.h
+index 30dcdc98677..422d81f3794 100644
+--- a/include/zephyr/sys/internal/fdtable_priv.h
++++ b/include/zephyr/sys/internal/fdtable_priv.h
+@@ -99,6 +99,17 @@ static inline void z_zvfs_mmap_unlinked(uint32_t dev, uint64_t ino)
+ void z_zvfs_munmap_owner(struct k_process *owner);
+ #endif /* CONFIG_ZVFS_MMAP && CONFIG_PROCESS */
+ 
++#ifdef CONFIG_ZVFS_PAGE_CACHE_RETAIN
++/* the file with this identity is being written: pages kept past their last mapping go */
++void z_zvfs_mmap_written(uint32_t dev, uint64_t ino);
++#else
++static inline void z_zvfs_mmap_written(uint32_t dev, uint64_t ino)
++{
++	ARG_UNUSED(dev);
++	ARG_UNUSED(ino);
++}
++#endif /* CONFIG_ZVFS_PAGE_CACHE_RETAIN */
++
+ #ifdef CONFIG_ZVFS_MMAP_PLACED
+ struct k_mem_domain;
+ /*
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+index 3355f5cf006..c83cef1bf6e 100644
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -223,6 +223,31 @@ config ZVFS_PAGE_CACHE
+ 	  mapping is backed from the start. Selected by the consumers that map
+ 	  files for their code, such as dynamic linking.
+ 
++config ZVFS_PAGE_CACHE_RETAIN
++	bool "Keep the pages of a file past its last mapping"
++	depends on ZVFS_PAGE_CACHE
++	help
++	  A file's pages stay in the cache when its last mapping goes, so the
++	  next mapping of the file finds them instead of reading the file
++	  again, for as long as free page frames stay above
++	  ZVFS_PAGE_CACHE_RESERVE_PAGES: below that the pages of the file
++	  released longest ago go first, and so do a file's pages when it is
++	  unlinked, truncated or opened for writing. A file whose size or
++	  modification time differs from when
++	  its pages were kept is read afresh, which is as fine as the file
++	  system's time stamps. Without this a file's pages go with its last
++	  mapping.
++
++config ZVFS_PAGE_CACHE_RESERVE_PAGES
++	int "Page frames kept free of retained pages"
++	depends on ZVFS_PAGE_CACHE
++	default 256
++	help
++	  Pages kept past their last mapping (ZVFS_PAGE_CACHE_RETAIN) are
++	  dropped, the file released longest ago first, whenever fewer page
++	  frames than this are free, and before a page frame the cache needs
++	  for a copy or a read is given up on.
++
+ config ZVFS_MMAP_PLACED
+ 	bool "Placed kernel mappings"
+ 	depends on ZVFS_PAGE_CACHE && PROCESS
+diff --git a/lib/os/zvfs/zvfs_fs.c b/lib/os/zvfs/zvfs_fs.c
+index 09761fb46ec..600905fd7c1 100644
+--- a/lib/os/zvfs/zvfs_fs.c
++++ b/lib/os/zvfs/zvfs_fs.c
+@@ -175,6 +175,9 @@ int z_impl_zvfs_open(const char *name, int flags, int mode)
+ 	if (rc < 0) {
+ 		goto out_err;
+ 	}
++	if ((flags & ZVFS_O_ACCMODE) != ZVFS_O_RDONLY) {
++		zvfs_fs_written(name);
++	}
+ 
+ 	ptr->stream = NULL;
+ 	ptr->flags = flags & (ZVFS_O_ACCMODE | ZVFS_O_APPEND | ZVFS_O_NONBLOCK);
+diff --git a/lib/os/zvfs/zvfs_fs_priv.h b/lib/os/zvfs/zvfs_fs_priv.h
+index 42f83a0443b..14e632f99e8 100644
+--- a/lib/os/zvfs/zvfs_fs_priv.h
++++ b/lib/os/zvfs/zvfs_fs_priv.h
+@@ -61,6 +61,8 @@ int zvfs_resolve_path(const char *in, char *out, size_t outsz);
+  */
+ void zvfs_statvfs_from_fs(struct zvfs_statvfs *buf, const struct fs_statvfs *vfs, bool rdonly);
+ void zvfs_fs_identity(const char *path, struct zvfs_stat *buf);
++/* the file at @a path is opened for writing or truncated */
++void zvfs_fs_written(const char *path);
+ void zvfs_statvfs_root(struct zvfs_statvfs *buf);
+ 
+ /* the mode every stat of a file system entry reports: type plus synthesized permissions */
+diff --git a/lib/os/zvfs/zvfs_mmap.c b/lib/os/zvfs/zvfs_mmap.c
+index f9118e232a7..7661ddbd3b5 100644
+--- a/lib/os/zvfs/zvfs_mmap.c
++++ b/lib/os/zvfs/zvfs_mmap.c
+@@ -199,6 +199,10 @@ struct pc_file {
+ 	int refs;
+ 	/* unlinked or renamed: no new mapping joins */
+ 	bool stale;
++	/* pages kept past their last mapping, and the file as it was when its pages were read */
++	size_t retained;
++	off_t size;
++	struct timespec mtime;
+ };
+ 
+ /* a page frame: a page of a file, or the copy a mapping took of one */
+@@ -214,6 +218,8 @@ struct pc_page {
+ };
+ 
+ static sys_dlist_t pc_files = SYS_DLIST_STATIC_INIT(&pc_files);
++/* files without a mapping whose pages are kept, the one released longest ago first */
++static sys_dlist_t pc_retained = SYS_DLIST_STATIC_INIT(&pc_retained);
+ /* one page of kernel address space, mapped onto a frame to fill or zero it; mmap_lock held */
+ static uint8_t *pc_window;
+ /* a write whose copy ran out of frames: a bus error to z_mem_bus_fault() */
+@@ -254,35 +260,102 @@ static inline bool pc_page_exclusive(const struct pc_page *pg)
+ 	return (pg != &pc_zero) && (pg->file == NULL) && (pg->refs == 1);
+ }
+ 
+-static struct k_mem_page_frame *pc_frame_alloc(void)
++static void pc_frame_free(struct k_mem_page_frame *pf)
+ {
+ 	sys_sflist_t frames;
+ 
+ 	sys_sflist_init(&frames);
+-	if (z_mem_frames_alloc(&frames, 1) != 0) {
+-		return NULL;
++	sys_sfnode_init(&pf->node, 0);
++	sys_sflist_append(&frames, &pf->node);
++	z_mem_frames_free(&frames);
++}
++
++/* whether the pages of @a f may outlive its mappings: a file known by serial number, still named */
++static inline bool pc_retains(const struct pc_file *f)
++{
++	return IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN) && (f->ino != 0) && !f->stale;
++}
++
++/* the kept pages of @a f, which has no mapping, and the file; list_lock held */
++static void pc_file_drop(struct pc_file *f)
++{
++	struct pc_page *pg;
++	struct pc_page *next;
++
++	SYS_DLIST_FOR_EACH_CONTAINER_SAFE(&f->pages, pg, next, node) {
++		sys_dlist_remove(&pg->node);
++		pc_frame_free(pg->pf);
++		k_free(pg);
+ 	}
++	sys_dlist_remove(&f->node);
++	k_free(f);
++}
+ 
+-	return CONTAINER_OF(sys_sflist_get(&frames), struct k_mem_page_frame, node);
++/* kept pages, the file released longest ago first, until @a frames are free; list_lock held */
++static size_t pc_reclaim(size_t frames)
++{
++	size_t freed = 0;
++
++	while ((freed < frames) && !sys_dlist_is_empty(&pc_retained)) {
++		struct pc_file *f = CONTAINER_OF(sys_dlist_peek_head(&pc_retained), struct pc_file,
++						 node);
++
++		freed += f->retained;
++		pc_file_drop(f);
++	}
++
++	return freed;
+ }
+ 
+-static void pc_frame_free(struct k_mem_page_frame *pf)
++/* kept pages go while free frames are short of the reserve; list_lock held */
++static void pc_retain_trim(void)
++{
++	while (!sys_dlist_is_empty(&pc_retained) &&
++	       (k_mem_free_get() < (size_t)CONFIG_ZVFS_PAGE_CACHE_RESERVE_PAGES * MMAP_PAGE)) {
++		pc_file_drop(CONTAINER_OF(sys_dlist_peek_head(&pc_retained), struct pc_file, node));
++	}
++}
++
++/* @a count frames, kept pages given up for them when there are none; list_lock held */
++static int pc_frames_alloc(sys_sflist_t *frames, size_t count)
++{
++	int ret = z_mem_frames_alloc(frames, count);
++
++	if ((ret != 0) && (pc_reclaim(count) > 0)) {
++		ret = z_mem_frames_alloc(frames, count);
++	}
++
++	return ret;
++}
++
++static struct k_mem_page_frame *pc_frame_alloc(void)
+ {
+ 	sys_sflist_t frames;
++	int ret;
+ 
+ 	sys_sflist_init(&frames);
+-	sys_sfnode_init(&pf->node, 0);
+-	sys_sflist_append(&frames, &pf->node);
+-	z_mem_frames_free(&frames);
++	K_SPINLOCK(&list_lock) {
++		ret = pc_frames_alloc(&frames, 1);
++	}
++	if (ret != 0) {
++		return NULL;
++	}
++
++	return CONTAINER_OF(sys_sflist_get(&frames), struct k_mem_page_frame, node);
+ }
+ 
+-/* one reference less; the page goes with the last. list_lock held */
++/* one reference less; the page goes with the last, or is kept for the file's next mapping. list_lock held */
+ static void pc_page_put(struct pc_page *pg)
+ {
+ 	pg->refs--;
+ 	if ((pg->refs > 0) || (pg == &pc_zero)) {
+ 		return;
+ 	}
++	if ((pg->file != NULL) && pc_retains(pg->file) && !pg->dirty) {
++		pg->file->retained++;
++		pc_retain_trim();
++		return;
++	}
+ 	if (pg->file != NULL) {
+ 		sys_dlist_remove(&pg->node);
+ 	}
+@@ -393,6 +466,24 @@ static struct pc_file *pc_file_get(const struct zvfs_mapping *m)
+ 				break;
+ 			}
+ 		}
++		if ((found == NULL) && known) {
++			SYS_DLIST_FOR_EACH_CONTAINER(&pc_retained, f, node) {
++				if ((f->dev == st.dev) && (f->ino == st.ino)) {
++					/* kept pages are the file's as long as the file is as it was */
++					if ((f->size == st.size) &&
++					    (f->mtime.tv_sec == st.mtime.tv_sec) &&
++					    (f->mtime.tv_nsec == st.mtime.tv_nsec)) {
++						sys_dlist_remove(&f->node);
++						sys_dlist_append(&pc_files, &f->node);
++						f->refs = 1;
++						found = f;
++					} else {
++						pc_file_drop(f);
++					}
++					break;
++				}
++			}
++		}
+ 	}
+ 	if (found != NULL) {
+ 		return found;
+@@ -404,6 +495,8 @@ static struct pc_file *pc_file_get(const struct zvfs_mapping *m)
+ 	}
+ 	f->dev = known ? st.dev : 0;
+ 	f->ino = known ? st.ino : 0;
++	f->size = known ? st.size : 0;
++	f->mtime = known ? st.mtime : (struct timespec){0};
+ 	f->obj = m->obj;
+ 	sys_dlist_init(&f->pages);
+ 	f->refs = 1;
+@@ -414,13 +507,23 @@ static struct pc_file *pc_file_get(const struct zvfs_mapping *m)
+ 	return f;
+ }
+ 
+-static void pc_file_put(struct pc_file *f)
++/* one mapping less of the file behind @a m; with the last, the file goes or its pages are kept */
++static void pc_file_put(struct zvfs_mapping *m)
+ {
++	struct pc_file *f = m->pc;
+ 	bool last = false;
+ 
++	m->pc = NULL;
+ 	K_SPINLOCK(&list_lock) {
+ 		f->refs--;
+-		if (f->refs == 0) {
++		if (f->refs > 0) {
++			K_SPINLOCK_BREAK;
++		}
++		if (f->retained > 0) {
++			/* found again by device and serial number, as long as the file is as it was read */
++			sys_dlist_remove(&f->node);
++			sys_dlist_append(&pc_retained, &f->node);
++		} else {
+ 			sys_dlist_remove(&f->node);
+ 			last = true;
+ 		}
+@@ -440,6 +543,10 @@ static struct pc_page *pc_page_get(const struct zvfs_mapping *m, struct pc_file
+ 	K_SPINLOCK(&list_lock) {
+ 		SYS_DLIST_FOR_EACH_CONTAINER(&f->pages, pg, node) {
+ 			if (pg->index == index) {
++				if (pg->refs == 0) {
++					/* kept past the last mapping: a mapping's again */
++					f->retained--;
++				}
+ 				pg->refs++;
+ 				found = pg;
+ 				break;
+@@ -542,8 +649,7 @@ static void pc_storage_free(struct zvfs_mapping *m)
+ 		m->mem = NULL;
+ 	}
+ 	if (m->pc != NULL) {
+-		pc_file_put(m->pc);
+-		m->pc = NULL;
++		pc_file_put(m);
+ 	}
+ }
+ 
+@@ -630,8 +736,35 @@ void z_zvfs_mmap_unlinked(uint32_t dev, uint64_t ino)
+ 				f->stale = true;
+ 			}
+ 		}
++		SYS_DLIST_FOR_EACH_CONTAINER(&pc_retained, f, node) {
++			if ((f->dev == dev) && (f->ino == ino)) {
++				/* kept for a name that is gone */
++				pc_file_drop(f);
++				break;
++			}
++		}
++	}
++}
++
++#ifdef CONFIG_ZVFS_PAGE_CACHE_RETAIN
++void z_zvfs_mmap_written(uint32_t dev, uint64_t ino)
++{
++	struct pc_file *f;
++
++	if (ino == 0) {
++		return;
++	}
++	K_SPINLOCK(&list_lock) {
++		SYS_DLIST_FOR_EACH_CONTAINER(&pc_retained, f, node) {
++			if ((f->dev == dev) && (f->ino == ino)) {
++				/* kept for a file that is being changed */
++				pc_file_drop(f);
++				break;
++			}
++		}
+ 	}
+ }
++#endif /* CONFIG_ZVFS_PAGE_CACHE_RETAIN */
+ #else
+ static inline bool mapping_cached(const struct zvfs_mapping *m)
+ {
+@@ -1054,7 +1187,7 @@ static int pc_cow(struct zvfs_mapping *m, size_t idx)
+ 		}
+ 		sys_sflist_init(&frames);
+ 		/* the page as this mapping sees it now */
+-		if ((z_mem_frames_alloc(&frames, 1) != 0) ||
++		if ((pc_frames_alloc(&frames, 1) != 0) ||
+ 		    (z_mem_frames_copy_in(&frames, m->addr + idx * MMAP_PAGE, MMAP_PAGE) != 0)) {
+ 			z_mem_frames_free(&frames);
+ 			k_free(copy);
+@@ -1602,7 +1735,7 @@ static int mapping_release(struct zvfs_mapping *m)
+ 			{
+ 				pc_pages_put(m);
+ 				if (m->pc != NULL) {
+-					pc_file_put(m->pc);
++					pc_file_put(m);
+ 				}
+ 			}
+ 		}
+diff --git a/lib/os/zvfs/zvfs_path.c b/lib/os/zvfs/zvfs_path.c
+index e8d91e0a1b8..6f46d99e81b 100644
+--- a/lib/os/zvfs/zvfs_path.c
++++ b/lib/os/zvfs/zvfs_path.c
+@@ -147,6 +147,16 @@ static void path_unlinked(const char *path)
+ 	}
+ }
+ 
++void zvfs_fs_written(const char *path)
++{
++	if (IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN)) {
++		struct zvfs_stat st;
++
++		zvfs_fs_identity(path, &st);
++		z_zvfs_mmap_written(st.dev, st.ino);
++	}
++}
++
+ int z_impl_zvfs_unlink(const char *path)
+ {
+ 	int res;
+@@ -521,6 +531,9 @@ int z_impl_zvfs_truncate(const char *path, off_t length)
+ 	res = fs_truncate(&ptr->file, length);
+ 	close_res = fs_close(&ptr->file);
+ 	zvfs_fs_desc_free(ptr);
++	if (res == 0) {
++		zvfs_fs_written(r);
++	}
+ 
+ 	if (res == 0) {
+ 		res = close_res;
+diff --git a/tests/lib/zvfs_mmap/src/main.c b/tests/lib/zvfs_mmap/src/main.c
+index e3adcad3982..63b8fc402ef 100644
+--- a/tests/lib/zvfs_mmap/src/main.c
++++ b/tests/lib/zvfs_mmap/src/main.c
+@@ -22,6 +22,7 @@
+ 
+ #define MNT   "/RAM:"
+ #define TFILE MNT "/mapped.bin"
++#define KFILE MNT "/kept.bin"
+ #define PAGE  CONFIG_ZVFS_MMAP_PAGE_SIZE
+ 
+ /* the fixture file holds this many full pages, plus half a page */
+@@ -285,7 +286,9 @@ static void mmap_shared_pages(int fd)
+ 	c = map(FILE_SPAN, RW, ZVFS_MAP_PRIVATE, fd, 0);
+ 
+ 	if (count) {
+-		/* the first mapping read the file onto frames; the others took none */
++		/* the first mapping read the file onto frames, any kept ones gone with the open for
++		 * writing above; the others took none
++		 */
+ 		zassert_true(free_before - free_one >= FILE_SPAN, "%zu bytes for the pages",
+ 			     free_before - free_one);
+ 		zassert_equal(k_mem_free_get(), free_one, "another mapping of the file took frames");
+@@ -320,11 +323,83 @@ static void mmap_shared_pages(int fd)
+ 	zassert_ok(zvfs_munmap(b, FILE_SPAN));
+ 	zassert_ok(zvfs_munmap(a, FILE_SPAN));
+ 	if (count) {
+-		zassert_equal(k_mem_free_get(), free_before, "the file's pages were not freed");
++		zassert_equal(k_mem_free_get(),
++			      IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN) ? free_one : free_before,
++			      "the file's pages were not %s",
++			      IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN) ? "kept" : "freed");
+ 	}
+ 	zassert_ok(zvfs_close(fd2));
+ 	expect_file_byte(fd, 5, file_byte(5));
+ }
++
++#ifdef CONFIG_ZVFS_PAGE_CACHE_RETAIN
++/* a file's pages outlive its last mapping, until the file changes or goes; kernel mode: frames */
++static void mmap_retained(void)
++{
++	static const uint8_t tail[6] = {0, 0, 0, 0, 0, 0x5a};
++	size_t free_before = k_mem_free_get();
++	size_t free_mapped;
++	uint8_t *p;
++	int other;
++	int fd = zvfs_open(KFILE, ZVFS_O_RDWR | ZVFS_O_CREAT | ZVFS_O_TRUNC, 0600);
++
++	zassert_true(fd >= 0, "creating %s failed: %d", KFILE, errno);
++	for (size_t i = 0; i < PAGE; i++) {
++		write_file_byte(fd, i, file_byte(i));
++	}
++	/* FAT publishes a file's size on sync: the opens for writing below see it */
++	zassert_ok(zvfs_fsync(fd));
++	p = map(PAGE, ZVFS_PROT_READ, ZVFS_MAP_PRIVATE, fd, 0);
++	expect_mapped_file(p, 0, PAGE);
++	free_mapped = k_mem_free_get();
++	zassert_true(free_before - free_mapped >= PAGE, "%zu bytes for the page",
++		     free_before - free_mapped);
++	zassert_ok(zvfs_munmap(p, PAGE));
++	zassert_equal(k_mem_free_get(), free_mapped, "the page was not kept");
++
++	/* the next mapping finds the page */
++	p = map(PAGE, ZVFS_PROT_READ, ZVFS_MAP_PRIVATE, fd, 0);
++	zassert_equal(k_mem_free_get(), free_mapped, "a mapping of a kept file took frames");
++	expect_mapped_file(p, 0, PAGE);
++	zassert_ok(zvfs_munmap(p, PAGE));
++
++	/* a kept file opened for writing is read again, its size and time stamp unchanged or not */
++	other = zvfs_open(KFILE, ZVFS_O_WRONLY, 0);
++	zassert_true(other >= 0, "opening %s for writing failed: %d", KFILE, errno);
++	zassert_equal(k_mem_free_get(), free_before, "%zd bytes kept past the open for writing",
++		      (ssize_t)free_before - (ssize_t)k_mem_free_get());
++	write_file_byte(other, 7, 0xa5);
++	zassert_ok(zvfs_close(other));
++	p = map(PAGE, ZVFS_PROT_READ, ZVFS_MAP_PRIVATE, fd, 0);
++	zassert_equal(k_mem_free_get(), free_mapped, "%zd bytes for the page read again",
++		      (ssize_t)free_before - (ssize_t)k_mem_free_get());
++	expect_mapped_file(p, 0, 7);
++	zassert_equal(p[7], 0xa5, "the rewritten file was not read again");
++	expect_mapped_file(p + 8, 8, PAGE - 8);
++	zassert_ok(zvfs_munmap(p, PAGE));
++	other = zvfs_open(KFILE, ZVFS_O_WRONLY, 0);
++	zassert_true(other >= 0, "opening %s for writing failed: %d", KFILE, errno);
++	write_file_byte(other, 7, file_byte(7));
++	zassert_ok(zvfs_close(other));
++
++	/* a file that has grown is read again: two pages now, the kept one gone */
++	zassert_equal(zvfs_lseek(fd, PAGE, ZVFS_SEEK_SET), PAGE);
++	zassert_equal(zvfs_write(fd, tail, sizeof(tail)), (ssize_t)sizeof(tail));
++	p = map(2 * PAGE, ZVFS_PROT_READ, ZVFS_MAP_PRIVATE, fd, 0);
++	zassert_equal(k_mem_free_get(), free_mapped - PAGE, "%zd bytes for the pages read again",
++		      (ssize_t)free_mapped - (ssize_t)k_mem_free_get());
++	expect_mapped_file(p, 0, PAGE);
++	zassert_equal(p[PAGE + 5], 0x5a, "the grown file was not read again");
++	zassert_ok(zvfs_munmap(p, 2 * PAGE));
++	zassert_equal(k_mem_free_get(), free_mapped - PAGE, "the pages were not kept");
++
++	/* the pages go with the name */
++	zassert_ok(zvfs_close(fd));
++	zassert_ok(zvfs_unlink(KFILE));
++	zassert_equal(k_mem_free_get(), free_before, "%zd bytes kept past the unlink",
++		      (ssize_t)free_before - (ssize_t)k_mem_free_get());
++}
++#endif /* CONFIG_ZVFS_PAGE_CACHE_RETAIN */
+ #endif /* CONFIG_ZVFS_PAGE_CACHE */
+ 
+ ZTEST_USER(zvfs_mmap, test_zvfs_mmap)
+@@ -411,6 +486,11 @@ ZTEST_USER(zvfs_mmap, test_zvfs_mmap)
+ #ifdef CONFIG_ZVFS_PAGE_CACHE
+ 	mmap_shared_pages(fd);
+ #endif
++#ifdef CONFIG_ZVFS_PAGE_CACHE_RETAIN
++	if (!k_is_user_context()) {
++		mmap_retained();
++	}
++#endif
+ #ifdef CONFIG_ZVFS_MMAP_FIXED
+ 	mmap_fixed(fd);
+ #endif
+@@ -1322,8 +1402,10 @@ ZTEST(zvfs_mmap, test_z_zvfs_mmap_placed)
+ 	z_zvfs_munmap_placed(self, span, 2 * PAGE);
+ 	zassert_equal(span[2 * PAGE + 9], 0x22, "the mapping outside the range went too");
+ 	z_zvfs_munmap_placed(self, span + 2 * PAGE, PAGE);
+-	zassert_equal(k_mem_free_get(), free_before, "%zu bytes not given back",
+-		      free_before - k_mem_free_get());
++	/* everything back but the file's two pages, when those are kept */
++	zassert_equal(k_mem_free_get(),
++		      IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN) ? free_mapped : free_before,
++		      "%zu bytes not given back", free_before - k_mem_free_get());
+ 	z_mem_virt_release(span, 3 * PAGE);
+ 	zassert_ok(zvfs_close(fd));
+ }
+diff --git a/tests/lib/zvfs_mmap/testcase.yaml b/tests/lib/zvfs_mmap/testcase.yaml
+index 049d092f8bd..925627b2527 100644
+--- a/tests/lib/zvfs_mmap/testcase.yaml
++++ b/tests/lib/zvfs_mmap/testcase.yaml
+@@ -93,6 +93,17 @@ tests:
+       - CONFIG_ZVFS_MMAP_PLACED=y
+       - CONFIG_ZVFS_MMAP_FIXED=y
+       - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
++  libraries.zvfs_mmap.page_cache.retain:
++    # a file's pages outlive its last mapping, until the file changes or goes
++    filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP
++    platform_allow:
++      - qemu_x86_64
++      - qemu_cortex_a53
++      - qemu_riscv64
++    extra_configs:
++      - CONFIG_ZVFS_PAGE_CACHE=y
++      - CONFIG_ZVFS_PAGE_CACHE_RETAIN=y
++      - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
+   libraries.zvfs_mmap.page_cache.userspace:
+     filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP and CONFIG_ARCH_HAS_SIGNAL_FAULT
+     tags: userspace
