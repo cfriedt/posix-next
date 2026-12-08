@@ -42,10 +42,21 @@ if(CONFIG_SAMPLE_TOYBOX_PROC_CONFIG)
   )
 endif()
 
+# the dynamic linker the executables name as their program interpreter, for /lib/ld.so
+if(CONFIG_SAMPLE_TOYBOX_DYNAMIC)
+  add_ldso_target(ldso OUTPUT ${PROJECT_BINARY_DIR}/llext/ld.so)
+  generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/ld.so
+    ${ZEPHYR_BINARY_DIR}/include/generated/ld_so.inc
+  )
+  set(interp INTERP ${CONFIG_TOYBOX_IMAGE_INTERP} ENTRY main)
+endif()
+
 # a command of our own beside toybox: an image that faults
 add_llext_target(fault_ext
   OUTPUT  ${PROJECT_BINARY_DIR}/llext/fault.llext
   SOURCES ${PROJECT_SOURCE_DIR}/src/fault_ext.c
+  TYPE    SHARED
+  ${interp}
 )
 generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/fault.llext
   ${ZEPHYR_BINARY_DIR}/include/generated/fault_ext.inc

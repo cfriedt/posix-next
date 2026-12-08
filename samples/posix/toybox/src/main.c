@@ -15,6 +15,7 @@
 
 #include <zephyr/fs/fs.h>
 #include <zephyr/kernel.h>
+#include <zephyr/kernel/mm.h>
 #include <zephyr/sys/zvfs_fs.h>
 
 #define TOYBOX_PATH "/bin/toybox"
@@ -34,6 +35,17 @@ static const uint8_t toybox_image[] __aligned(8) = {
 static const uint8_t fault_image[] __aligned(8) = {
 #include "fault_ext.inc"
 };
+
+#ifdef CONFIG_SAMPLE_TOYBOX_DYNAMIC
+/* the dynamic linker in user mode, the program interpreter of both */
+#define LDSO_PATH CONFIG_TOYBOX_IMAGE_INTERP
+static const uint8_t ldso_image[] __aligned(8) = {
+#include "ld_so.inc"
+};
+#else
+#define LDSO_PATH ""
+static const uint8_t ldso_image[1];
+#endif
 
 /* the commands the image provides: each is a /bin symlink to the binary */
 static const char *const toybox_commands[] = {
@@ -294,6 +306,14 @@ int main(void)
 		/* zcat /proc/config.gz prints the configuration the image was built with */
 		(void)fs_mkdir("/proc");
 		if (write_file("/proc/config.gz", config_gz, sizeof(config_gz)) < 0) {
+			return -1;
+		}
+	}
+	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_DYNAMIC)) {
+		/* the executables name it: the kernel starts them in it */
+		(void)fs_mkdir("/lib");
+		if (write_file(LDSO_PATH, ldso_image, sizeof(ldso_image)) < 0 ||
+		    chmod(LDSO_PATH, 0755) != 0) {
 			return -1;
 		}
 	}

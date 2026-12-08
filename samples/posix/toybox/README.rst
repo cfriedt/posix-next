@@ -7,13 +7,24 @@ Overview
 ********
 
 This sample runs `toybox`_, a multi-call binary providing the standard command line utilities, on
-Zephyr. Toybox is built by the toybox module as a linkable loadable extension (llext) with its
+Zephyr. Toybox is built by the toybox module as a position-independent shared object with its
 default command set, less the commands that need Linux kernel interfaces Zephyr does not have
 (``zephyr/toybox.frag`` in the toybox module lists them), installed into an ext2 file system on a
 RAM disk as ``/bin/toybox`` with a ``/bin`` symlink for every command, and then run with the
 standard POSIX process API: :c:func:`posix_spawn` and :c:func:`waitpid`. Toybox dispatches on
 the name it was invoked by, so each command is available under its own name. Every command
 runs as a user-mode process in a memory domain of its own, with C library state of its own.
+
+The image is a shared object the kernel maps from the file (:kconfig:option:`CONFIG_LLEXT_DL`):
+every process runs the same text pages and copies only the data pages it writes, and the pages
+and parsed tables of an image stay cached past the last process running it
+(:kconfig:option:`CONFIG_ZVFS_PAGE_CACHE_RETAIN`,
+:kconfig:option:`CONFIG_LLEXT_DL_RETAIN_IMAGES`), so a command run again is neither read nor
+relocated from scratch. In the default configuration the kernel linker binds the image to the
+kernel's exported symbols; with :kconfig:option:`CONFIG_SAMPLE_TOYBOX_DYNAMIC` (the ``dynamic``
+scenarios) the image names ``/lib/ld.so`` as its program interpreter and the
+:ref:`dynamic linker in user mode <ldso>`, built by the sample and installed there, maps and
+binds it in the process's own address space.
 The clock starts at the time the image was built (``SOURCE_DATE_EPOCH``, when set), so ``date``
 and the times of the files in the root file system show the build date rather than 1970.
 With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_PROC_CONFIG`, the default, the build's configuration is in
