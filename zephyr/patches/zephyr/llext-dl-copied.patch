@@ -1,0 +1,1395 @@
+diff --git a/cmake/modules/extensions.cmake b/cmake/modules/extensions.cmake
+index 2cecea91906..5a207f4efb8 100644
+--- a/cmake/modules/extensions.cmake
++++ b/cmake/modules/extensions.cmake
+@@ -7406,11 +7406,21 @@ function(add_llext_target target_name)
+     else()
+       set(llext_shared_linker_flags)
+     endif()
++    # Without an MMU the object is copied into one allocation, segment after
++    # segment: the linker's page is nothing to align to, and a 64 KiB one (lld
++    # on Arm) would make a 2 KiB object 512 KiB. A power-of-two MPU region's
++    # smallest size is the page then.
++    if(NOT CONFIG_MMU)
++      set(llext_shared_page_flags -Wl,-z,max-page-size=32 -Wl,-z,common-page-size=32)
++    else()
++      set(llext_shared_page_flags)
++    endif()
+     target_link_options(${llext_lib_target} PRIVATE
+       ${LLEXT_APPEND_FLAGS}
+       ${llext_shared_linker_flags}
+       ${llext_shared_kind} -nostdlib -nostartfiles
+       ${llext_soname_flags}
++      ${llext_shared_page_flags}
+       -Wl,-z,now -Wl,-z,relro -Wl,-z,text
+       -Wl,--hash-style=sysv -Wl,--build-id=none
+     )
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index 6de1d78ced2..c8c5f7d5520 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -194,6 +194,27 @@ and what a process leaves open goes when it is reaped. The limits are
+ a chain of objects does so inside one system call: its privileged stack must
+ hold the file system's open path for every level of the chain.
+ 
++How a process's copy of an object is backed is a choice.
++:kconfig:option:`CONFIG_LLEXT_DL_MAPPED`, the default where the architecture
++remaps pages and resolves write faults, is the mapping described above. Without
++an MMU, :kconfig:option:`CONFIG_LLEXT_DL_COPIED` reads an object's segments into
++one allocation from the llext heap laid out as the file is, so the object's
++position-independent code finds its data where the linker put it, and protects
++it as two partitions of the process's memory domain, executable up to the first
++writable segment and writable from there: nothing is shared between processes
++but the parsed file, every process pays for its own copy of the text, the range
++marked read-only after relocation stays writable, and an executable with a
++program interpreter is refused (``-ENOEXEC``). Objects for a part without an MMU
++are linked with a 32-byte page, since the copy follows the file's layout and
++has no page to align to, so a small object costs little more than its size; two
++partitions per object against
++:kconfig:option:`CONFIG_MAX_DOMAIN_PARTITIONS` and the protection unit's regions
++bound how many a process can have open, several on a RISC-V PMP with sixteen
++slots. A unit that wants power-of-two regions, a RISC-V PMP in its usual mode or
++an ARMv7-M MPU, gets the object placed in a range twice its larger part with
++its first writable segment at the middle, so each half is one region: up to
++twice the memory, two regions all the same.
++
+ With :kconfig:option:`CONFIG_LLEXT_DLFCN` the same comes in the shape of
+ ``<dlfcn.h>``, from ``<zephyr/llext/dlfcn.h>``: :c:func:`llext_dlopen` takes a
+ mode of ``LLEXT_RTLD_NOW`` or ``LLEXT_RTLD_LAZY`` (bound at open all the same)
+diff --git a/subsys/llext/CMakeLists.txt b/subsys/llext/CMakeLists.txt
+index 21908c48919..d1201d7ef85 100644
+--- a/subsys/llext/CMakeLists.txt
++++ b/subsys/llext/CMakeLists.txt
+@@ -19,6 +19,8 @@ if(CONFIG_LLEXT)
+   zephyr_library_sources_ifdef(CONFIG_FILE_SYSTEM fs_loader.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_DYNAMIC llext_dynamic.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_DL llext_dl.c)
++  zephyr_library_sources_ifdef(CONFIG_LLEXT_DL_MAPPED llext_dl_mapped.c)
++  zephyr_library_sources_ifdef(CONFIG_LLEXT_DL_COPIED llext_dl_copied.c)
+   zephyr_library_sources_ifdef(CONFIG_LLEXT_DLFCN llext_dlfcn.c)
+   # the process loader reserves kernel address space and places mappings for a process
+   zephyr_library_include_directories_ifdef(CONFIG_LLEXT_DL
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+index e4fe7f42d73..6b64533e3ec 100644
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -95,23 +95,54 @@ endif # LLEXT_DYNAMIC
+ 
+ config LLEXT_DL
+ 	bool "Load shared objects into processes"
+-	depends on LLEXT_DYNAMIC && ZVFS_FS && ZVFS_MMAP && SYS_PROCESS
+-	depends on MMU && ARCH_HAS_MEM_PAGE_REMAP && ARCH_HAS_MEM_WRITE_FAULT && !DEMAND_PAGING
+-	select ZVFS_PAGE_CACHE
+-	select ZVFS_MMAP_PLACED
++	depends on LLEXT_DYNAMIC && ZVFS_FS && SYS_PROCESS
+ 	help
+ 	  Load position-independent shared objects into processes: each open
+-	  maps the object's segments from the file through the page cache,
+-	  so every process runs the same text pages and copies only the data
+-	  pages it writes, binds the object's relocations against the
+-	  process's symbol scope, and returns a handle for symbol lookup and
+-	  release. Objects are reference counted per process and across
+-	  processes, their needed objects are loaded first, and everything a
+-	  process holds goes with it. Selected by the consumers that link
++	  gives the process its own copy of the object, backed as the choice
++	  below says, binds the object's relocations against the process's
++	  symbol scope, and returns a handle for symbol lookup and release.
++	  Objects are reference counted per process and across processes,
++	  their needed objects are loaded first, and everything a process
++	  holds goes with it. Selected by the consumers that link
+ 	  dynamically.
+ 
+ if LLEXT_DL
+ 
++choice LLEXT_DL_BACKING
++	prompt "How a process's copy of an object is backed"
++	default LLEXT_DL_MAPPED if MMU && ARCH_HAS_MEM_PAGE_REMAP && ARCH_HAS_MEM_WRITE_FAULT && !DEMAND_PAGING
++	default LLEXT_DL_COPIED
++
++config LLEXT_DL_MAPPED
++	bool "Mapped from the file through the page cache"
++	depends on MMU && ARCH_HAS_MEM_PAGE_REMAP && ARCH_HAS_MEM_WRITE_FAULT && !DEMAND_PAGING
++	select ZVFS_MMAP
++	select ZVFS_PAGE_CACHE
++	select ZVFS_MMAP_PLACED
++	help
++	  The object's segments are mapped from the file: every process runs
++	  the same text pages and copies only the data pages its relocations
++	  and its writes touch, and the read-only-after-relocation range is
++	  re-protected once bound.
++
++config LLEXT_DL_COPIED
++	bool "Copied into one protected allocation"
++	# an MMU part maps its heap without execute permission; it maps objects instead
++	depends on !MMU
++	help
++	  The object's segments are read from the file into one allocation
++	  from the llext heap laid out as the file is, so its position-
++	  independent code finds its data where the linker put it, and
++	  protected as two partitions of the process's memory domain:
++	  executable up to the first writable segment, writable from there.
++	  A unit that wants power-of-two regions gets the object placed in a
++	  range twice its larger part with that boundary at the middle.
++	  Nothing is shared between processes but the parsed file, and the
++	  read-only-after-relocation range stays writable. For parts without
++	  an MMU.
++
++endchoice
++
+ config LLEXT_DL_MAX_PER_PROCESS
+ 	int "Objects open in one process"
+ 	default 8
+@@ -139,7 +170,7 @@ config LLEXT_DL_PATH_MAX
+ 
+ config LLEXT_DL_INTERP
+ 	bool "Executables with a program interpreter"
+-	depends on SYS_PROCESS_EXEC && USERSPACE && ARCH_HAS_EXEC_JUMP
++	depends on LLEXT_DL_MAPPED && SYS_PROCESS_EXEC && USERSPACE && ARCH_HAS_EXEC_JUMP
+ 	# the auxiliary vector carries random bytes
+ 	depends on ENTROPY_HAS_DRIVER || TEST_RANDOM_GENERATOR
+ 	select ZVFS_MMAP_FIXED
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+index 185a665a9f7..001c45f0c5b 100644
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -6,10 +6,11 @@
+ 
+ /*
+  * Shared objects in processes: an image is a parsed file, shared by every
+- * process that has it open; an instance is one process's mapping of it, a
+- * span of address space with the file's pages placed in it and relocated for
+- * that process. The page cache shares the file's pages, so an instance costs
+- * the data pages its relocations and its writes touch.
++ * process that has it open; an instance is one process's copy of it,
++ * relocated for that process: a span of address space with the file's pages
++ * placed in it, which the page cache shares, so an instance costs the data
++ * pages its relocations and its writes touch, or on parts without an MMU two
++ * protected blocks read from the file (llext_dl_priv.h).
+  */
+ 
+ #include <errno.h>
+@@ -26,18 +27,17 @@
+ #include <zephyr/llext/loader.h>
+ #include <zephyr/logging/log.h>
+ #include <zephyr/sys/fdtable.h>
+-#include <zephyr/sys/internal/fdtable_priv.h>
+ #include <zephyr/sys/util.h>
+ #include <zephyr/sys/zvfs.h>
+ #include <zephyr/sys/zvfs_fs.h>
+ 
+ #include <kernel_internal.h>
+ 
++#include "llext_dl_priv.h"
+ #include "llext_priv.h"
+ 
+ LOG_MODULE_DECLARE(llext, CONFIG_LLEXT_LOG_LEVEL);
+ 
+-#define DL_PAGE   CONFIG_MMU_PAGE_SIZE
+ #define DL_MAX    CONFIG_LLEXT_DL_MAX_PER_PROCESS
+ #define DL_NEEDED CONFIG_LLEXT_DYNAMIC_MAX_NEEDED
+ 
+@@ -62,12 +62,6 @@ struct dl_image {
+ };
+ 
+ /* a reservation of address space, shared by an instance and its forked copies */
+-struct dl_span {
+-	uintptr_t base;
+-	size_t size;
+-	int refs;
+-};
+-
+ struct dl_inst {
+ 	/* NULL: a free slot */
+ 	struct dl_image *img;
+@@ -88,8 +82,8 @@ struct dl_proc {
+ 	uint8_t seq;
+ 	/* the executable loaded as the process image and what its process starts with */
+ 	struct z_llext_dl_exec exec;
+-	/* the state area's reservation, shared with forked copies like an instance's */
+-	struct dl_span *state;
++	/* the state area the executable's instance gets, while its exec load is in progress */
++	size_t exec_extra;
+ 	/* the objects of an image switch not yet made */
+ 	struct dl_proc *next;
+ };
+@@ -157,7 +151,7 @@ static bool image_reclaim(void)
+ 	return false;
+ }
+ 
+-static void *dl_zalloc(size_t size)
++void *dl_zalloc(size_t size)
+ {
+ 	void *p = llext_alloc_metadata(size);
+ 
+@@ -275,8 +269,7 @@ static void span_put(struct dl_span *span)
+ 	if (--span->refs > 0) {
+ 		return;
+ 	}
+-	z_mem_virt_release((void *)span->base, span->size);
+-	llext_free_metadata(span);
++	span_free(span);
+ }
+ 
+ static inline struct dl_inst *inst_of(struct dl_proc *dp, int h)
+@@ -333,8 +326,7 @@ static int inst_at(const struct dl_proc *dp, uintptr_t addr)
+ 	for (int h = 0; h < DL_MAX; h++) {
+ 		const struct dl_inst *in = &dp->inst[h];
+ 
+-		if ((in->img != NULL) && (in->refs != 0) && (addr >= in->span->base) &&
+-		    (addr - in->span->base < in->span->size)) {
++		if ((in->img != NULL) && (in->refs != 0) && span_covers(in->span, addr)) {
+ 			return h;
+ 		}
+ 	}
+@@ -379,7 +371,7 @@ static bool inst_sym(const struct dl_inst *in, const char *name, uintptr_t *addr
+ 	if ((sym == NULL) || !sym_defined(sym)) {
+ 		return false;
+ 	}
+-	*addr = (sym->st_shndx == SHN_ABS) ? sym->st_value : in->span->base + sym->st_value;
++	*addr = (sym->st_shndx == SHN_ABS) ? sym->st_value : span_addr(in->span, sym->st_value);
+ 
+ 	return true;
+ }
+@@ -435,78 +427,18 @@ static bool closure_sym(const struct dl_proc *dp, int h, const char *name, uintp
+ 	return false;
+ }
+ 
+-/* place [lo, hi) of the span onto the file from @a off, or onto zeros when @a fd is negative */
+-static int place(struct dl_proc *dp, struct dl_inst *in, int fd, size_t off, uintptr_t lo,
+-		 uintptr_t hi, int prot)
+-{
+-	if (hi <= lo) {
+-		return 0;
+-	}
+-
+-	return z_zvfs_mmap_placed(dp->proc, dp->domain, fd, off, hi - lo, prot,
+-				  (void *)(in->span->base + lo));
+-}
+-
+-/*
+- * The instance's span: each segment's file pages, in pieces at the page
+- * boundaries of the read-only-after-relocation range so that range can be
+- * protected on its own, zeros past the file bytes, both to the page.
+- */
+-static int inst_map(struct dl_proc *dp, struct dl_inst *in, int fd)
++/* the instance's copy of the object, with @a extra bytes of state area after it */
++static int inst_map(struct dl_proc *dp, struct dl_inst *in, int fd, size_t extra)
+ {
+-	const struct llext_dyn *dyn = &in->img->dyn;
+-	/* the linker ends the read-only-after-relocation range on a page; it starts with the segment */
+-	uintptr_t relro_lo = ROUND_DOWN(dyn->relro_vaddr, DL_PAGE);
+-	uintptr_t relro_hi = ROUND_DOWN(dyn->relro_vaddr + dyn->relro_size, DL_PAGE);
+-	uintptr_t prev_end = 0;
+-	int ret = 0;
++	int ret = span_alloc(dp->domain, &in->img->dyn, extra, &in->span);
+ 
+-	in->span = dl_zalloc(sizeof(*in->span));
+-	if (in->span == NULL) {
+-		return -ENOMEM;
++	if (ret != 0) {
++		return ret;
+ 	}
+-	in->span->size = ROUND_UP(dyn->vaddr_end, DL_PAGE);
+-	in->span->base = (uintptr_t)z_mem_virt_reserve(in->span->size);
+-	in->span->refs = 1;
+-	if (in->span->base == 0) {
+-		llext_free_metadata(in->span);
++	ret = span_place(dp->proc, dp->domain, in->span, &in->img->dyn, fd);
++	if (ret != 0) {
++		span_put(in->span);
+ 		in->span = NULL;
+-		return -ENOMEM;
+-	}
+-
+-	for (int i = 0; (ret == 0) && (i < dyn->nload); i++) {
+-		const struct llext_dyn_segment *seg = &dyn->load[i];
+-		uintptr_t start = ROUND_DOWN(seg->vaddr, DL_PAGE);
+-		uintptr_t file_end = ROUND_UP(seg->vaddr + seg->filesz, DL_PAGE);
+-		uintptr_t mem_end = ROUND_UP(seg->vaddr + seg->memsz, DL_PAGE);
+-		size_t off = ROUND_DOWN(seg->offset, DL_PAGE);
+-		int prot = ZVFS_PROT_READ | (((seg->flags & PF_W) != 0) ? ZVFS_PROT_WRITE : 0) |
+-			   (((seg->flags & PF_X) != 0) ? ZVFS_PROT_EXEC : 0);
+-		/* the pieces: the file part split at the protected range, then the zeros */
+-		uintptr_t cut[4] = {start, CLAMP(relro_lo, start, file_end),
+-				    CLAMP(relro_hi, start, file_end), file_end};
+-
+-		if (start < prev_end) {
+-			/* two segments on one page: one mapping cannot serve both */
+-			LOG_DBG("segment %d shares a page with the one before it", i);
+-			ret = -ENOEXEC;
+-			break;
+-		}
+-		prev_end = mem_end;
+-		for (int c = 0; (ret == 0) && (c < 3); c++) {
+-			ret = place(dp, in, fd, off + (cut[c] - start), cut[c], cut[c + 1], prot);
+-		}
+-		if (ret == 0) {
+-			ret = place(dp, in, -1, 0, file_end, mem_end, prot);
+-		}
+-		if ((ret == 0) && (seg->memsz > seg->filesz) &&
+-		    (((seg->vaddr + seg->filesz) % DL_PAGE) != 0)) {
+-			/* the file's bytes after the segment's are not its: zeros */
+-			uintptr_t tail = seg->vaddr + seg->filesz;
+-
+-			ret = z_zvfs_mmap_write(dp->proc, (void *)(in->span->base + tail), NULL,
+-						file_end - tail);
+-		}
+ 	}
+ 
+ 	return ret;
+@@ -514,7 +446,7 @@ static int inst_map(struct dl_proc *dp, struct dl_inst *in, int fd)
+ 
+ static void inst_unmap(struct dl_proc *dp, struct dl_inst *in)
+ {
+-	z_zvfs_munmap_placed(dp->proc, (void *)in->span->base, in->span->size);
++	span_unmap(dp->proc, in->span);
+ 	span_put(in->span);
+ 	in->span = NULL;
+ }
+@@ -523,7 +455,7 @@ static void inst_unmap(struct dl_proc *dp, struct dl_inst *in)
+ struct reloc_scratch {
+ 	struct dl_loader dl;
+ 	struct llext_dyn_reloc_iter it;
+-	struct z_zvfs_mmap_word words[LLEXT_DYN_RELOC_CHUNK];
++	struct dl_word words[LLEXT_DYN_RELOC_CHUNK];
+ };
+ 
+ /* bind every relocation of the instance against the process's scope, then its own */
+@@ -561,7 +493,7 @@ static int inst_relocate(struct dl_proc *dp, struct dl_inst *in, int h, int fd)
+ 			ret = -ENOEXEC;
+ 			break;
+ 		}
+-		dest = (const uint8_t *)(in->span->base + rel.offset);
++		dest = (const uint8_t *)span_addr(in->span, rel.offset);
+ 		if (rel.has_addend) {
+ 			addend = rel.addend;
+ 		} else if (kind == LLEXT_DYN_RELOC_JUMP_SLOT) {
+@@ -572,7 +504,7 @@ static int inst_relocate(struct dl_proc *dp, struct dl_inst *in, int h, int fd)
+ 			memcpy(&addend, dest, sizeof(addend));
+ 		}
+ 		if (kind == LLEXT_DYN_RELOC_RELATIVE) {
+-			value = in->span->base + addend;
++			value = span_addr(in->span, addend);
+ 		} else {
+ 			const elf_sym_t *sym = &dyn->syms[rel.sym];
+ 			const char *name = llext_dyn_str(dyn, sym->st_name);
+@@ -588,27 +520,22 @@ static int inst_relocate(struct dl_proc *dp, struct dl_inst *in, int h, int fd)
+ 			}
+ 			value = addr + addend;
+ 		}
+-		s->words[pending++] = (struct z_zvfs_mmap_word){
++		s->words[pending++] = (struct dl_word){
+ 			.addr = (uintptr_t)dest,
+ 			.value = value,
+ 		};
+ 		if (pending == ARRAY_SIZE(s->words)) {
+-			ret = z_zvfs_mmap_write_words(dp->proc, s->words, pending);
++			ret = span_write(dp->proc, in->span, s->words, pending);
+ 			pending = 0;
+ 		}
+ 	}
+ 	if ((ret == 0) && (pending > 0)) {
+-		ret = z_zvfs_mmap_write_words(dp->proc, s->words, pending);
++		ret = span_write(dp->proc, in->span, s->words, pending);
+ 	}
+ 	llext_free_metadata(s);
+-	if ((ret == 0) && (dyn->relro_size != 0)) {
+-		uintptr_t lo = ROUND_DOWN(dyn->relro_vaddr, DL_PAGE);
+-		uintptr_t hi = ROUND_DOWN(dyn->relro_vaddr + dyn->relro_size, DL_PAGE);
+-
+-		if (hi > lo) {
+-			ret = z_zvfs_mprotect_placed(dp->proc, (void *)(in->span->base + lo), hi - lo,
+-						     ZVFS_PROT_READ);
+-		}
++	if (ret == 0) {
++		ret = span_bound(dp->proc, in->span, dyn->relro_vaddr,
++				 dyn->relro_vaddr + dyn->relro_size);
+ 	}
+ 
+ 	return ret;
+@@ -754,7 +681,7 @@ static int dl_open(struct dl_proc *dp, const char *path, int flags, int depth, l
+ 		loaded += ret;
+ 		in->deps[in->ndeps++] = (int8_t)dep;
+ 	}
+-	ret = inst_map(dp, in, fd);
++	ret = inst_map(dp, in, fd, (depth == 1) ? dp->exec_extra : 0);
+ 	if (ret != 0) {
+ 		goto unwind;
+ 	}
+@@ -798,18 +725,11 @@ static void proc_free(struct dl_proc *dp, bool alive)
+ 			continue;
+ 		}
+ 		if (alive) {
+-			z_zvfs_munmap_placed(dp->proc, (void *)dp->inst[h].span->base,
+-					     dp->inst[h].span->size);
++			span_unmap(dp->proc, dp->inst[h].span);
+ 		}
+ 		span_put(dp->inst[h].span);
+ 		image_put(dp->inst[h].img);
+ 	}
+-	if (dp->state != NULL) {
+-		if (alive) {
+-			z_zvfs_munmap_placed(dp->proc, (void *)dp->state->base, dp->state->size);
+-		}
+-		span_put(dp->state);
+-	}
+ 	llext_free_metadata(dp);
+ }
+ 
+@@ -830,8 +750,7 @@ static void graveyard_drain(void)
+ 		if (dp == NULL) {
+ 			break;
+ 		}
+-		/* the process's mappings were orphaned at reap: they go before their spans */
+-		z_zvfs_mmap_orphans_release();
++		span_reap_release();
+ 		proc_free(dp, false);
+ 	}
+ }
+@@ -859,7 +778,7 @@ static int exec_map_raw(struct dl_proc *dp, int h, struct dl_image *img, int fd)
+ 	*in = (struct dl_inst){
+ 		.img = img,
+ 	};
+-	ret = inst_map(dp, in, fd);
++	ret = inst_map(dp, in, fd, (h == 0) ? dp->exec_extra : 0);
+ 	if (ret != 0) {
+ 		in->img = NULL;
+ 		return ret;
+@@ -925,10 +844,11 @@ static int exec_interp_load(struct dl_proc *dp, int fd, struct dl_image *img)
+ 	if (ret != 0) {
+ 		goto out;
+ 	}
+-	dp->exec.interp_entry = dp->inst[1].span->base + interp->dyn.ehdr.e_entry;
+-	dp->exec.interp_base = dp->inst[1].span->base;
+-	dp->exec.exec_entry = dp->inst[0].span->base + dyn->ehdr.e_entry;
+-	dp->exec.phdr = dp->inst[0].span->base + seg->vaddr + (dyn->ehdr.e_phoff - seg->offset);
++	dp->exec.interp_entry = span_addr(dp->inst[1].span, interp->dyn.ehdr.e_entry);
++	dp->exec.interp_base = span_addr(dp->inst[1].span, 0);
++	dp->exec.exec_entry = span_addr(dp->inst[0].span, dyn->ehdr.e_entry);
++	dp->exec.phdr = span_addr(dp->inst[0].span,
++				  seg->vaddr + (dyn->ehdr.e_phoff - seg->offset));
+ 	dp->exec.phnum = dyn->ehdr.e_phnum;
+ 	dp->exec.phent = dyn->ehdr.e_phentsize;
+ 	interp = NULL;
+@@ -952,7 +872,7 @@ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, co
+ 	struct dl_proc *dp;
+ 	struct dl_image *img = NULL;
+ 	uintptr_t sym;
+-	llext_dl_t h;
++	llext_dl_t h = 0;
+ 	int fd = -1;
+ 	int ret;
+ 
+@@ -963,6 +883,8 @@ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, co
+ 		ret = -ENOMEM;
+ 		goto unlock;
+ 	}
++	/* the executable's instance carries the state area */
++	dp->exec_extra = state_size;
+ 	fd = zvfs_open(path, ZVFS_O_RDONLY, 0);
+ 	if (fd < 0) {
+ 		ret = ((errno == ENOENT) || (errno == ENOTDIR)) ? -ENOENT : -errno;
+@@ -1004,28 +926,12 @@ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, co
+ #ifdef CONFIG_LLEXT_DL_INTERP
+ placed:
+ #endif
++	dp->exec_extra = 0;
+ 	if (state_size != 0) {
+-		dp->state = dl_zalloc(sizeof(*dp->state));
+-		if (dp->state == NULL) {
+-			ret = -ENOMEM;
+-			goto free;
+-		}
+-		dp->state->size = ROUND_UP(state_size, DL_PAGE);
+-		dp->state->base = (uintptr_t)z_mem_virt_reserve(dp->state->size);
+-		dp->state->refs = 1;
+-		if (dp->state->base == 0) {
+-			llext_free_metadata(dp->state);
+-			dp->state = NULL;
+-			ret = -ENOMEM;
+-			goto free;
+-		}
+-		ret = z_zvfs_mmap_placed(proc, domain, -1, 0, dp->state->size,
+-					 ZVFS_PROT_READ | ZVFS_PROT_WRITE, (void *)dp->state->base);
+-		if (ret != 0) {
+-			goto free;
+-		}
+-		dp->exec.state_area = (void *)dp->state->base;
+-		dp->exec.state_size = dp->state->size;
++		size_t size = 0;
++
++		dp->exec.state_area = span_extra(dp->inst[h].span, &size);
++		dp->exec.state_size = size;
+ 	}
+ 
+ 	if (pending) {
+@@ -1110,14 +1016,12 @@ bool z_llext_dl_covers(struct k_process *proc, uintptr_t addr)
+ 	for (int h = 0; h < DL_MAX; h++) {
+ 		const struct dl_inst *in = &dp->inst[h];
+ 
+-		if ((in->img != NULL) && (addr >= in->span->base) &&
+-		    (addr < in->span->base + in->span->size)) {
++		if ((in->img != NULL) && span_covers(in->span, addr)) {
+ 			return true;
+ 		}
+ 	}
+ 
+-	return (dp->state != NULL) && (addr >= dp->state->base) &&
+-	       (addr < dp->state->base + dp->state->size);
++	return false;
+ }
+ 
+ void z_llext_dl_release(struct k_process *proc)
+@@ -1169,9 +1073,6 @@ int z_llext_dl_clone(struct k_process *child)
+ 			cdp->inst[h].span->refs++;
+ 		}
+ 	}
+-	if (cdp->state != NULL) {
+-		cdp->state->refs++;
+-	}
+ 	child->dl = cdp;
+ 	k_mutex_unlock(&dl_lock);
+ 
+@@ -1188,8 +1089,12 @@ static struct dl_proc *dl_proc_get(bool create)
+ 		struct k_mem_domain *domain = NULL;
+ 
+ #ifdef CONFIG_USERSPACE
+-		/* a user thread's objects go into its domain; a kernel thread's, the kernel's view */
+-		if (k_is_in_user_syscall()) {
++		/*
++		 * A user thread's objects go into its domain; a kernel thread's into
++		 * the kernel's view, which on an MPU is its domain as well, since
++		 * nothing runs from RAM there without a region.
++		 */
++		if (k_is_in_user_syscall() || IS_ENABLED(CONFIG_MPU)) {
+ 			domain = k_current_get()->mem_domain_info.mem_domain;
+ 		}
+ #endif
+@@ -1374,21 +1279,20 @@ int z_impl_llext_dl_info(llext_dl_t handle, struct llext_dl_info *info)
+ 		ret = -EBADF;
+ 	} else {
+ 		const struct llext_dyn *dyn = &in->img->dyn;
+-		uintptr_t base = in->span->base;
++		const struct dl_span *span = in->span;
+ 
+ 		*info = (struct llext_dl_info){
+-			.base = base,
+-			.size = in->span->size,
+-			.init = (dyn->init != 0) ? base + dyn->init : 0,
+-			.fini = (dyn->fini != 0) ? base + dyn->fini : 0,
+-			.init_array = (dyn->init_count != 0) ? base + dyn->init_array : 0,
+-			.fini_array = (dyn->fini_count != 0) ? base + dyn->fini_array : 0,
++			.init = (dyn->init != 0) ? span_addr(span, dyn->init) : 0,
++			.fini = (dyn->fini != 0) ? span_addr(span, dyn->fini) : 0,
++			.init_array = (dyn->init_count != 0) ? span_addr(span, dyn->init_array) : 0,
++			.fini_array = (dyn->fini_count != 0) ? span_addr(span, dyn->fini_array) : 0,
+ 			.init_count = dyn->init_count,
+ 			.fini_count = dyn->fini_count,
+ 			.refs = in->refs,
+ 			.seq = in->seq,
+ 			.ndeps = in->ndeps,
+ 		};
++		span_info(span, info);
+ 		for (int d = 0; d < in->ndeps; d++) {
+ 			info->deps[d] = in->deps[d];
+ 		}
+diff --git a/subsys/llext/llext_dl_copied.c b/subsys/llext/llext_dl_copied.c
+new file mode 100644
+index 00000000000..3db5108e011
+--- /dev/null
++++ b/subsys/llext/llext_dl_copied.c
+@@ -0,0 +1,264 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * An instance as one allocation from the llext heap laid out as the file is,
++ * so the object's position-independent code finds its data where the linker
++ * put it; the segments read from the file, relocated in place, the state area
++ * after them; protected as two partitions of the process's domain, executable
++ * up to the first writable segment and writable from there. A unit that wants
++ * power-of-two regions gets the object placed in a range twice its larger part
++ * with that boundary at the middle. Nothing is shared between instances but the
++ * parsed image.
++ */
++
++#include <string.h>
++#include <zephyr/cache.h>
++#include <zephyr/kernel.h>
++#include <zephyr/llext/elf.h>
++#include <zephyr/llext/llext.h>
++#include <zephyr/logging/log.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/sys/zvfs.h>
++#include <zephyr/sys/zvfs_fs.h>
++
++#include <kernel_arch_interface.h>
++
++#include "llext_dl_priv.h"
++#include "llext_priv.h"
++
++LOG_MODULE_DECLARE(llext, CONFIG_LLEXT_LOG_LEVEL);
++
++/* the alignment the object's data may assume of its address zero */
++#define DL_ALIGN __BIGGEST_ALIGNMENT__
++
++int span_alloc(struct k_mem_domain *domain, const struct llext_dyn *dyn, size_t extra,
++	       struct dl_span **out)
++{
++	struct dl_span *span = dl_zalloc(sizeof(*span));
++	uintptr_t size;
++	uintptr_t align = DL_ALIGN;
++	uintptr_t split = 0;
++	uintptr_t rw;
++	size_t off = 0;
++	elf_addr ro_end = 0;
++
++	ARG_UNUSED(domain);
++	if (span == NULL) {
++		return -ENOMEM;
++	}
++	span->refs = 1;
++	/* the executable and read-only segments come first, the writable ones after them */
++	for (int i = 0; i < dyn->nload; i++) {
++		const struct llext_dyn_segment *seg = &dyn->load[i];
++
++		if ((seg->flags & PF_W) != 0) {
++			if ((split == 0) || (seg->vaddr < split)) {
++				split = seg->vaddr;
++			}
++		} else {
++			ro_end = MAX(ro_end, seg->vaddr + seg->memsz);
++		}
++	}
++	if (split == 0) {
++		split = dyn->vaddr_end;
++	}
++	/* the writable region may begin a little before the first writable segment, in its padding */
++	split = ROUND_DOWN(split, DL_ALIGN);
++	if (ro_end > split) {
++		LOG_DBG("a read-only segment ends at %zx, past the writable ones' start",
++			(size_t)ro_end);
++		llext_free_metadata(span);
++		return -ENOEXEC;
++	}
++	size = ROUND_UP(dyn->vaddr_end, sizeof(void *));
++	if (extra != 0) {
++		span->extra_offset = size;
++		span->extra = ROUND_UP(extra, sizeof(void *));
++		size += span->extra;
++	}
++	span->size = size;
++	span->split = split;
++	if (IS_ENABLED(CONFIG_MPU_REQUIRES_POWER_OF_TWO_ALIGNMENT)) {
++		/*
++		 * Each region a power of two: the object sits in a range twice the
++		 * larger of its two parts, the writable one starting at the middle.
++		 */
++		uintptr_t half = MAX(split, size - split);
++
++		size = 1;
++		while (size < 2 * half) {
++			size <<= 1;
++		}
++		align = size;
++		off = (size / 2) - split;
++		rw = size / 2;
++	} else {
++		/* the unit's granule, below the first writable segment and above the last read-only byte */
++		llext_protected_alloc(&size, &align);
++		rw = ROUND_DOWN(split, align);
++		if (rw < ro_end) {
++			LOG_DBG("the unit cannot split the object at %zx", (size_t)split);
++			llext_free_metadata(span);
++			return -ENOEXEC;
++		}
++	}
++	span->alloc = llext_aligned_alloc_instr(NULL, align, size);
++	if (span->alloc == NULL) {
++		LOG_DBG("no %zu bytes %zu-aligned", (size_t)size, (size_t)align);
++		llext_free_metadata(span);
++		return -ENOMEM;
++	}
++	span->alloc_size = size;
++	span->base = span->alloc + off;
++	memset(span->alloc, 0, size);
++#ifdef CONFIG_USERSPACE
++	span->part[DL_RX] = (struct k_mem_partition){
++		.start = (uintptr_t)span->alloc,
++		.size = rw,
++		.attr = K_MEM_PARTITION_P_RX_U_RX,
++	};
++	span->part[DL_RW] = (struct k_mem_partition){
++		.start = (uintptr_t)span->alloc + rw,
++		.size = size - rw,
++		.attr = K_MEM_PARTITION_P_RW_U_RW,
++	};
++#else
++	ARG_UNUSED(rw);
++#endif /* CONFIG_USERSPACE */
++	*out = span;
++
++	return 0;
++}
++
++#ifdef CONFIG_USERSPACE
++/* a domain programmed at context switch would not cover the caller until it is switched */
++static void domain_apply_current(struct k_mem_domain *domain)
++{
++#ifdef CONFIG_ARCH_MEM_DOMAIN_APPLY_CURRENT
++	if (k_current_get()->mem_domain_info.mem_domain == domain) {
++		arch_mem_domain_apply_current();
++	}
++#else
++	ARG_UNUSED(domain);
++#endif /* CONFIG_ARCH_MEM_DOMAIN_APPLY_CURRENT */
++}
++#endif /* CONFIG_USERSPACE */
++
++int span_place(struct k_process *proc, struct k_mem_domain *domain, struct dl_span *span,
++	       const struct llext_dyn *dyn, int fd)
++{
++	ARG_UNUSED(proc);
++
++	for (int i = 0; i < dyn->nload; i++) {
++		const struct llext_dyn_segment *seg = &dyn->load[i];
++
++		if ((zvfs_lseek(fd, (off_t)seg->offset, ZVFS_SEEK_SET) != (off_t)seg->offset) ||
++		    (zvfs_read(fd, span->base + seg->vaddr, seg->filesz) != (ssize_t)seg->filesz)) {
++			return -EIO;
++		}
++	}
++#ifdef CONFIG_USERSPACE
++	if (domain != NULL) {
++		for (enum dl_part p = 0; p < DL_PART_COUNT; p++) {
++			int ret;
++
++			if (span->part[p].size == 0) {
++				continue;
++			}
++			ret = k_mem_domain_add_partition(domain, &span->part[p]);
++			if (ret != 0) {
++				LOG_DBG("partition %d does not fit the domain: %d", p, ret);
++				span_unmap(proc, span);
++				return -ENOMEM;
++			}
++			span->domain = domain;
++		}
++		domain_apply_current(domain);
++	}
++#else
++	ARG_UNUSED(domain);
++#endif /* CONFIG_USERSPACE */
++
++	return 0;
++}
++
++uintptr_t span_addr(const struct dl_span *span, elf_addr vaddr)
++{
++	return (uintptr_t)span->base + vaddr;
++}
++
++bool span_covers(const struct dl_span *span, uintptr_t addr)
++{
++	return (addr >= (uintptr_t)span->alloc) && (addr - (uintptr_t)span->alloc < span->alloc_size);
++}
++
++int span_write(struct k_process *proc, struct dl_span *span, const struct dl_word *words, size_t n)
++{
++	ARG_UNUSED(proc);
++	ARG_UNUSED(span);
++
++	for (size_t i = 0; i < n; i++) {
++		memcpy((void *)words[i].addr, &words[i].value, sizeof(words[i].value));
++	}
++
++	return 0;
++}
++
++int span_bound(struct k_process *proc, struct dl_span *span, elf_addr relro_lo, elf_addr relro_hi)
++{
++	ARG_UNUSED(proc);
++	ARG_UNUSED(relro_lo);
++	ARG_UNUSED(relro_hi);
++
++	/* the text is written and final: what the instruction side sees */
++	sys_cache_data_flush_range(span->base, span->split);
++	sys_cache_instr_invd_range(span->base, span->split);
++
++	return 0;
++}
++
++void *span_extra(const struct dl_span *span, size_t *size)
++{
++	if (span->extra == 0) {
++		return NULL;
++	}
++	*size = span->extra;
++
++	return span->base + span->extra_offset;
++}
++
++void span_reap_release(void)
++{
++}
++
++void span_unmap(struct k_process *proc, struct dl_span *span)
++{
++	ARG_UNUSED(proc);
++#ifdef CONFIG_USERSPACE
++	if (span->domain != NULL) {
++		for (enum dl_part p = 0; p < DL_PART_COUNT; p++) {
++			if (span->part[p].size != 0) {
++				(void)k_mem_domain_remove_partition(span->domain, &span->part[p]);
++			}
++		}
++		domain_apply_current(span->domain);
++		span->domain = NULL;
++	}
++#endif /* CONFIG_USERSPACE */
++}
++
++void span_free(struct dl_span *span)
++{
++	llext_free_instr(NULL, span->alloc);
++	llext_free_metadata(span);
++}
++
++void span_info(const struct dl_span *span, struct llext_dl_info *info)
++{
++	info->base = (uintptr_t)span->base;
++	info->size = span->size - span->extra;
++}
+diff --git a/subsys/llext/llext_dl_mapped.c b/subsys/llext/llext_dl_mapped.c
+new file mode 100644
+index 00000000000..87c25718c9a
+--- /dev/null
++++ b/subsys/llext/llext_dl_mapped.c
+@@ -0,0 +1,183 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * An instance as a span of address space: the file's pages placed in it
++ * through the page cache, relocated copy-on-write, the read-only-after-
++ * relocation range re-protected once bound, the state area as zeros after it.
++ */
++
++#include <zephyr/kernel.h>
++#include <zephyr/kernel/mm.h>
++#include <zephyr/llext/elf.h>
++#include <zephyr/llext/llext.h>
++#include <zephyr/logging/log.h>
++#include <zephyr/sys/internal/fdtable_priv.h>
++#include <zephyr/sys/util.h>
++#include <zephyr/sys/zvfs.h>
++#include <kernel_internal.h>
++
++#include "llext_dl_priv.h"
++#include "llext_priv.h"
++
++LOG_MODULE_DECLARE(llext, CONFIG_LLEXT_LOG_LEVEL);
++
++#define DL_PAGE CONFIG_MMU_PAGE_SIZE
++
++BUILD_ASSERT(sizeof(struct dl_word) == sizeof(struct z_zvfs_mmap_word));
++BUILD_ASSERT(offsetof(struct dl_word, value) == offsetof(struct z_zvfs_mmap_word, value));
++
++int span_alloc(struct k_mem_domain *domain, const struct llext_dyn *dyn, size_t extra,
++	       struct dl_span **out)
++{
++	struct dl_span *span = dl_zalloc(sizeof(*span));
++
++	ARG_UNUSED(domain);
++	if (span == NULL) {
++		return -ENOMEM;
++	}
++	span->extra = ROUND_UP(extra, DL_PAGE);
++	span->size = ROUND_UP(dyn->vaddr_end, DL_PAGE) + span->extra;
++	span->base = (uintptr_t)z_mem_virt_reserve(span->size);
++	span->refs = 1;
++	if (span->base == 0) {
++		llext_free_metadata(span);
++		return -ENOMEM;
++	}
++	*out = span;
++
++	return 0;
++}
++
++/* place [lo, hi) of the span onto the file from @a off, or onto zeros when @a fd is negative */
++static int place(struct k_process *proc, struct k_mem_domain *domain, struct dl_span *span, int fd,
++		 size_t off, uintptr_t lo, uintptr_t hi, int prot)
++{
++	if (hi <= lo) {
++		return 0;
++	}
++
++	return z_zvfs_mmap_placed(proc, domain, fd, off, hi - lo, prot, (void *)(span->base + lo));
++}
++
++/*
++ * Each segment's file pages, in pieces at the page boundaries of the
++ * read-only-after-relocation range so that range can be protected on its own,
++ * zeros past the file bytes, both to the page; then the state area.
++ */
++int span_place(struct k_process *proc, struct k_mem_domain *domain, struct dl_span *span,
++	       const struct llext_dyn *dyn, int fd)
++{
++	/* the linker ends the read-only-after-relocation range on a page; it starts with the segment */
++	uintptr_t relro_lo = ROUND_DOWN(dyn->relro_vaddr, DL_PAGE);
++	uintptr_t relro_hi = ROUND_DOWN(dyn->relro_vaddr + dyn->relro_size, DL_PAGE);
++	uintptr_t prev_end = 0;
++	int ret = 0;
++
++	for (int i = 0; (ret == 0) && (i < dyn->nload); i++) {
++		const struct llext_dyn_segment *seg = &dyn->load[i];
++		uintptr_t start = ROUND_DOWN(seg->vaddr, DL_PAGE);
++		uintptr_t file_end = ROUND_UP(seg->vaddr + seg->filesz, DL_PAGE);
++		uintptr_t mem_end = ROUND_UP(seg->vaddr + seg->memsz, DL_PAGE);
++		size_t off = ROUND_DOWN(seg->offset, DL_PAGE);
++		int prot = ZVFS_PROT_READ | (((seg->flags & PF_W) != 0) ? ZVFS_PROT_WRITE : 0) |
++			   (((seg->flags & PF_X) != 0) ? ZVFS_PROT_EXEC : 0);
++		/* the pieces: the file part split at the protected range, then the zeros */
++		uintptr_t cut[4] = {start, CLAMP(relro_lo, start, file_end),
++				    CLAMP(relro_hi, start, file_end), file_end};
++
++		if (start < prev_end) {
++			/* two segments on one page: one mapping cannot serve both */
++			LOG_DBG("segment %d shares a page with the one before it", i);
++			ret = -ENOEXEC;
++			break;
++		}
++		prev_end = mem_end;
++		for (int c = 0; (ret == 0) && (c < 3); c++) {
++			ret = place(proc, domain, span, fd, off + (cut[c] - start), cut[c], cut[c + 1],
++				    prot);
++		}
++		if (ret == 0) {
++			ret = place(proc, domain, span, -1, 0, file_end, mem_end, prot);
++		}
++		if ((ret == 0) && (seg->memsz > seg->filesz) &&
++		    (((seg->vaddr + seg->filesz) % DL_PAGE) != 0)) {
++			/* the file's bytes after the segment's are not its: zeros */
++			uintptr_t tail = seg->vaddr + seg->filesz;
++
++			ret = z_zvfs_mmap_write(proc, (void *)(span->base + tail), NULL,
++						file_end - tail);
++		}
++	}
++	if ((ret == 0) && (span->extra != 0)) {
++		ret = place(proc, domain, span, -1, 0, span->size - span->extra, span->size,
++			    ZVFS_PROT_READ | ZVFS_PROT_WRITE);
++	}
++
++	return ret;
++}
++
++uintptr_t span_addr(const struct dl_span *span, elf_addr vaddr)
++{
++	return span->base + vaddr;
++}
++
++bool span_covers(const struct dl_span *span, uintptr_t addr)
++{
++	return (addr >= span->base) && (addr - span->base < span->size);
++}
++
++int span_write(struct k_process *proc, struct dl_span *span, const struct dl_word *words, size_t n)
++{
++	ARG_UNUSED(span);
++
++	return z_zvfs_mmap_write_words(proc, (const struct z_zvfs_mmap_word *)words, n);
++}
++
++int span_bound(struct k_process *proc, struct dl_span *span, elf_addr relro_lo, elf_addr relro_hi)
++{
++	uintptr_t lo = ROUND_DOWN(relro_lo, DL_PAGE);
++	uintptr_t hi = ROUND_DOWN(relro_hi, DL_PAGE);
++
++	if (hi <= lo) {
++		return 0;
++	}
++
++	return z_zvfs_mprotect_placed(proc, (void *)(span->base + lo), hi - lo, ZVFS_PROT_READ);
++}
++
++void *span_extra(const struct dl_span *span, size_t *size)
++{
++	if (span->extra == 0) {
++		return NULL;
++	}
++	*size = span->extra;
++
++	return (void *)(span->base + span->size - span->extra);
++}
++
++void span_reap_release(void)
++{
++	/* the process's mappings were orphaned at reap */
++	z_zvfs_mmap_orphans_release();
++}
++
++void span_unmap(struct k_process *proc, struct dl_span *span)
++{
++	z_zvfs_munmap_placed(proc, (void *)span->base, span->size);
++}
++
++void span_free(struct dl_span *span)
++{
++	z_mem_virt_release((void *)span->base, span->size);
++	llext_free_metadata(span);
++}
++
++void span_info(const struct dl_span *span, struct llext_dl_info *info)
++{
++	info->base = span->base;
++	info->size = span->size - span->extra;
++}
+diff --git a/subsys/llext/llext_dl_priv.h b/subsys/llext/llext_dl_priv.h
+new file mode 100644
+index 00000000000..0dc0399c58e
+--- /dev/null
++++ b/subsys/llext/llext_dl_priv.h
+@@ -0,0 +1,94 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * The backing of an instance: where a process's copy of an object lives and
++ * how it is written. Mapped (llext_dl_mapped.c): a span of address space with
++ * the file's pages placed in it through the page cache. Copied
++ * (llext_dl_copied.c): one allocation from the llext heap laid out as the
++ * file is, read from it, protected as two partitions, executable and writable.
++ */
++
++#ifndef ZEPHYR_SUBSYS_LLEXT_LLEXT_DL_PRIV_H_
++#define ZEPHYR_SUBSYS_LLEXT_LLEXT_DL_PRIV_H_
++
++#include <zephyr/kernel.h>
++#include <zephyr/llext/dl.h>
++#include <zephyr/llext/dynamic.h>
++
++#ifdef CONFIG_LLEXT_DL_MAPPED
++struct dl_span {
++	int refs;
++	/* where the object's address zero is */
++	uintptr_t base;
++	/* the object's pages, then the state area */
++	size_t size;
++	size_t extra;
++};
++#else
++enum dl_part {
++	DL_RX,
++	DL_RW,
++	DL_PART_COUNT,
++};
++
++struct dl_span {
++	int refs;
++	/* the allocation, which the partitions cover */
++	uint8_t *alloc;
++	size_t alloc_size;
++	/* the object's addresses 0..size at base, as the file lays them out */
++	uint8_t *base;
++	size_t size;
++	/* where the writable segments start: the executable partition ends, the writable one begins */
++	size_t split;
++	/* the state area after the object; 0 without one */
++	size_t extra_offset;
++	size_t extra;
++#ifdef CONFIG_USERSPACE
++	struct k_mem_partition part[DL_PART_COUNT];
++	struct k_mem_domain *domain;
++#endif
++};
++#endif /* CONFIG_LLEXT_DL_MAPPED */
++
++/* a relocated word for the process's copy of the object */
++struct dl_word {
++	uintptr_t addr;
++	uintptr_t value;
++};
++
++/* zeroed llext metadata; a kept image is dropped to make room */
++void *dl_zalloc(size_t size);
++
++/* the span for @a dyn, with @a extra bytes of state area after it; nothing placed yet */
++int span_alloc(struct k_mem_domain *domain, const struct llext_dyn *dyn, size_t extra,
++	       struct dl_span **out);
++/* the object's segments from @a fd and zeros past them, and the state area, into the span */
++int span_place(struct k_process *proc, struct k_mem_domain *domain, struct dl_span *span,
++	       const struct llext_dyn *dyn, int fd);
++/* the process address of object address @a vaddr */
++uintptr_t span_addr(const struct dl_span *span, elf_addr vaddr);
++/* @a addr lies in the span, its state area included */
++bool span_covers(const struct dl_span *span, uintptr_t addr);
++/* relocated words into the process's copy */
++int span_write(struct k_process *proc, struct dl_span *span, const struct dl_word *words,
++	       size_t n);
++/* after binding: the read-only-after-relocation range [lo, hi) and the text are final */
++int span_bound(struct k_process *proc, struct dl_span *span, elf_addr relro_lo,
++	       elf_addr relro_hi);
++/* the state area, NULL without one */
++void *span_extra(const struct dl_span *span, size_t *size);
++/* what a reaped process's spans left behind goes before the spans do */
++void span_reap_release(void);
++/* the live process loses its view of the span */
++void span_unmap(struct k_process *proc, struct dl_span *span);
++/* the last reference: the span's memory goes */
++void span_free(struct dl_span *span);
++/* the span's extent for llext_dl_info */
++void span_info(const struct dl_span *span, struct llext_dl_info *info);
++
++#endif /* ZEPHYR_SUBSYS_LLEXT_LLEXT_DL_PRIV_H_ */
+diff --git a/subsys/llext/llext_mem.c b/subsys/llext/llext_mem.c
+index a03fd0ef86e..e29ca1dcfd1 100644
+--- a/subsys/llext/llext_mem.c
++++ b/subsys/llext/llext_mem.c
+@@ -70,7 +70,7 @@ static void llext_init_mem_part(struct llext *ext, enum llext_mem mem_idx,
+  * Calculate the minimum size and alignment that can satisfy MMU/MPU
+  * requirements for a range of program-accessible memory.
+  */
+-static void llext_protected_alloc(uintptr_t *alloc, uintptr_t *align)
++void llext_protected_alloc(uintptr_t *alloc, uintptr_t *align)
+ {
+ 	if (IS_ENABLED(CONFIG_MMU)) {
+ 		/* MMU targets map memory in page-sized chunks. Round
+diff --git a/subsys/llext/llext_priv.h b/subsys/llext/llext_priv.h
+index 5e93df9f417..8f0378b7672 100644
+--- a/subsys/llext/llext_priv.h
++++ b/subsys/llext/llext_priv.h
+@@ -27,6 +27,9 @@
+ extern sys_slist_t llext_list;
+ extern struct k_mutex llext_lock;
+ 
++/* size and align a region for the memory protection unit, pages on an MMU */
++void llext_protected_alloc(uintptr_t *alloc, uintptr_t *align);
++
+ /*
+  * Memory management (llext_mem.c)
+  */
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+index 3f4bd35b3fa..d3345b3dd23 100644
+--- a/tests/subsys/llext/dl/CMakeLists.txt
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -6,6 +6,8 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+ project(llext_dl)
+ 
+ target_sources(app PRIVATE src/main.c)
++# the llext heap, for what an instance costs where there are no page frames
++target_include_directories(app PRIVATE ${ZEPHYR_BASE}/subsys/llext)
+ 
+ # The corpus: the dependency-free object and its user from the parser's suite, a
+ # chain of two more on top of them, and one with constructors and destructors.
+diff --git a/tests/subsys/llext/dl/prj.conf b/tests/subsys/llext/dl/prj.conf
+index 9aca687b0d1..8f6ca68bee1 100644
+--- a/tests/subsys/llext/dl/prj.conf
++++ b/tests/subsys/llext/dl/prj.conf
+@@ -8,6 +8,7 @@ CONFIG_LLEXT_DL_MAX_PER_PROCESS=4
+ CONFIG_LLEXT_DL_MAX_DEPTH=3
+ CONFIG_LLEXT_DL_LIBRARY_PATH="/tmp/nowhere:/tmp/lib"
+ CONFIG_LLEXT_HEAP_SIZE=64
++CONFIG_SYS_HEAP_RUNTIME_STATS=y
+ CONFIG_FILE_SYSTEM=y
+ CONFIG_FILE_SYSTEM_TMPFS=y
+ CONFIG_ZVFS=y
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+index 112f302ffdb..9d1360f8a04 100644
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -16,11 +16,19 @@
+ #include <zephyr/sys/zvfs_fs.h>
+ #include <zephyr/ztest.h>
+ #include <zephyr/ztest_error_hook.h>
++#include <zephyr/sys/sys_heap.h>
++
++#include "llext_kheap.h"
+ 
+ #define MNT    "/tmp"
+ #define LIB    MNT "/lib"
+ #define LIBDEP LIB "/libdep.so"
+-#define PAGE   CONFIG_MMU_PAGE_SIZE
++#ifdef CONFIG_MMU_PAGE_SIZE
++#define PAGE CONFIG_MMU_PAGE_SIZE
++#else
++/* without an MMU an object is one allocation from the llext heap */
++#define PAGE __BIGGEST_ALIGNMENT__
++#endif
+ 
+ static const uint8_t libdep_so[] __aligned(8) = {
+ #include "libdep.inc"
+@@ -123,17 +131,53 @@ static void expect_open_error(const char *path, int flags, int err)
+ 	zassert_equal(ret, err, "opening %s: %d, expected %d", path, ret, err);
+ }
+ 
+-/* page frames are counted in kernel mode only: the count is not a system call */
++/*
++ * What an instance costs: page frames where objects are mapped, llext heap bytes
++ * where they are copied; counted in kernel mode only, the count is not a system call.
++ */
+ static size_t frames_free(void)
+ {
+-	return k_is_user_context() ? 0 : k_mem_free_get();
++	if (k_is_user_context()) {
++		return 0;
++	}
++#ifdef CONFIG_MMU
++	return k_mem_free_get();
++#else
++	struct sys_memory_stats stats;
++
++	sys_heap_runtime_stats_get(&llext_heap.heap, &stats);
++	return stats.free_bytes;
++#endif
++}
++
++/*
++ * The process's object table is made at its first open and kept until the process goes, and
++ * the file system takes a slot per open file from pages it maps in batches and keeps: neither
++ * is what an open costs, so the table is made and four files are held open at once, more than
++ * any open below has, before the count is taken.
++ */
++static size_t frames_settled(void)
++{
++	int fds[4];
++
++	for (int i = 0; i < ARRAY_SIZE(fds); i++) {
++		fds[i] = zvfs_open(LIBDEP, ZVFS_O_RDONLY, 0);
++		zassert_true(fds[i] >= 0);
++	}
++	for (int i = 0; i < ARRAY_SIZE(fds); i++) {
++		zassert_ok(zvfs_close(fds[i]));
++	}
++	zassert_ok(llext_dl_close(dl_open(LIBDEP, 0)));
++
++	return frames_free();
+ }
+ 
+ static void expect_frames(size_t before, const char *what)
+ {
+ 	if (!k_is_user_context()) {
+-		zassert_equal(k_mem_free_get(), before, "%s: %zd bytes of frames", what,
+-			      (ssize_t)before - (ssize_t)k_mem_free_get());
++		size_t now = frames_free();
++
++		zassert_equal(now, before, "%s: %zd bytes", what, (ssize_t)before - (ssize_t)now);
+ 	}
+ }
+ 
+@@ -172,7 +216,7 @@ static void open_refused(void)
+  */
+ static void open_shared(void)
+ {
+-	size_t before = frames_free();
++	size_t before = frames_settled();
+ 	llext_dl_t dep = dl_open_loading(LIBDEP, LLEXT_DL_NOW, 1);
+ 	llext_dl_t again = dl_open_loading(LIBDEP, LLEXT_DL_LAZY, 0);
+ 	llext_dl_t user = dl_open_loading(LIB "/libuser.so", 0, 1);
+@@ -255,7 +299,7 @@ static void leaver(void *p1, void *p2, void *p3)
+ /* what a process leaves open goes with it */
+ static void open_process_exit(void)
+ {
+-	size_t before = frames_free();
++	size_t before = frames_settled();
+ 	struct sys_clone_args args = {
+ 		.entry = leaver,
+ 		.thread = &child_thread,
+@@ -449,7 +493,7 @@ ZTEST_USER(llext_dl, test_llext_dl_sym_next)
+ 
+ ZTEST_USER(llext_dl, test_llext_dl_close)
+ {
+-	size_t before = frames_free();
++	size_t before = frames_settled();
+ 	llext_dl_t dep = dl_open(LIBDEP, 0);
+ 	llext_dl_t user = dl_open(LIB "/libuser.so", 0);
+ 	int *dep_counter = dl_sym(dep, "dep_counter");
+@@ -600,7 +644,7 @@ static void exec_interp(void)
+ ZTEST(llext_dl, test_sys_exec_load)
+ {
+ 	const bool user = IS_ENABLED(CONFIG_TEST_USERSPACE);
+-	size_t before = frames_free();
++	size_t before = frames_settled();
+ 	size_t one, two;
+ 	k_pid_t child, other;
+ 	int ret;
+@@ -675,7 +719,7 @@ static void no_image_entry(void *p1, void *p2, void *p3)
+ /* a process replaces its own image with an executable shared object */
+ ZTEST(llext_dl, test_sys_exec_start)
+ {
+-	size_t before = frames_free();
++	size_t before = frames_settled();
+ 	struct sys_clone_args args = {
+ 		.entry = self_exec_entry,
+ 		.p1 = HELLO,
+@@ -727,6 +771,7 @@ ZTEST_USER(llext_dl, test_llext_dl_open_fault)
+ 	ztest_test_fail();
+ }
+ 
++#ifdef CONFIG_LLEXT_DL_MAPPED
+ /* the data bound at open stays bound: the GOT page is read-only */
+ ZTEST_USER(llext_dl, test_llext_dl_open_relro_fault)
+ {
+@@ -741,6 +786,7 @@ ZTEST_USER(llext_dl, test_llext_dl_open_relro_fault)
+ 	got[0] = 0;
+ 	ztest_test_fail();
+ }
++#endif /* CONFIG_LLEXT_DL_MAPPED */
+ #endif /* CONFIG_TEST_USERSPACE */
+ 
+ static void *suite_setup(void)
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+index 376a82e3460..b7a374439e0 100644
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -3,13 +3,20 @@ common:
+   ignore_faults: true
+   tags: llext
+   harness: ztest
+-  filter: CONFIG_ARCH_HAS_LLEXT_DYNAMIC_RELOC and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
++  # objects are mapped on the MMU parts and copied into one protected allocation on qemu_riscv32;
++  # an MMU part without page remapping (riscv64 in kernel mode) has neither backing
++  filter: CONFIG_ARCH_HAS_LLEXT_DYNAMIC_RELOC and (CONFIG_LLEXT_DL_MAPPED or CONFIG_LLEXT_DL_COPIED)
+   platform_allow:
+     - qemu_x86_64
+     - qemu_cortex_a53
+     - qemu_riscv64
++    - qemu_riscv32
+   extra_configs:
+     - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
++    # copied objects execute from the llext heap, as extension images do on this part
++    - platform:qemu_riscv32/qemu_virt_riscv32:CONFIG_PMP_DATA_EXECUTION_PREVENTION=n
++    # a copy is a power-of-two range twice the object's larger part: tens of KiB each
++    - platform:qemu_riscv32/qemu_virt_riscv32:CONFIG_LLEXT_HEAP_SIZE=512
+ tests:
+   # kernel-mode callers: objects in the kernel's view, frame accounting
+   llext.dl:
+@@ -28,6 +35,9 @@ tests:
+       - CONFIG_PRIVILEGED_STACK_SIZE=8192
+   # parsed objects kept past their last instance: found again, or read afresh when changed
+   llext.dl.retain:
++    # the heap accounting of a copied object cannot see past the kept tables
++    platform_exclude:
++      - qemu_riscv32
+     extra_configs:
+       - CONFIG_LLEXT_DL_RETAIN_IMAGES=2
+   # the dlfcn-shaped interface over the system calls: handles, constructors, errors
+@@ -70,7 +80,7 @@ tests:
+       - platform:qemu_x86_64/atom:CONFIG_X86_MAX_ADDITIONAL_MEM_DOMAINS=8
+   # executables with a program interpreter: entered in user mode on a System V stack
+   llext.dl.interp.userspace:
+-    filter: CONFIG_ARCH_HAS_EXEC_JUMP
++    filter: CONFIG_ARCH_HAS_EXEC_JUMP and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
+     tags: userspace
+     extra_configs:
+       - CONFIG_SYS_PROCESS_EXEC=y
