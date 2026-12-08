@@ -1,0 +1,235 @@
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index 5b3f82c8d06..6de1d78ced2 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -218,7 +218,10 @@ the exported ``environ``, if there is one, bound to its environment. A
+ user-mode image process gets its C library state area as one more mapping of
+ its own. The objects of the image a process replaces go with it; the file
+ pages of an executable and its objects are shared by every process running
+-them.
++them. With :kconfig:option:`CONFIG_LLEXT_DL_RETAIN_IMAGES` the parsed tables
++of that many objects outlive their last instance, so the next open of an
++unchanged file does not read and check it again; with
++:kconfig:option:`CONFIG_ZVFS_PAGE_CACHE_RETAIN` the same goes for its pages.
+ 
+ :zephyr_file:`tests/subsys/llext/dl` runs the corpus of the parser's suite and
+ three more objects through the API from kernel mode, from user mode (where it
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+index 718878d6739..e4fe7f42d73 100644
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -152,6 +152,18 @@ config LLEXT_DL_INTERP
+ 	  the executable in the process's own address space with fixed
+ 	  mappings. Without this, such an executable is refused.
+ 
++config LLEXT_DL_RETAIN_IMAGES
++	int "Parsed objects kept past their last instance"
++	default 0
++	range 0 64
++	help
++	  Most objects whose parsed tables (program headers, dynamic section,
++	  symbols, hash) are kept when their last instance goes, so the next
++	  open of the file does not read and check it again; the one released
++	  longest ago goes first when the limit is reached, when the metadata
++	  heap runs short, and when the file's size or modification time has
++	  changed. With 0 the tables go with the last instance.
++
+ config LLEXT_DL_LIBRARY_PATH
+ 	string "Directories searched for needed objects"
+ 	default "/lib:/usr/lib"
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+index 5c3cb6a56c0..e7e697436f5 100644
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -49,10 +49,13 @@ struct dl_image {
+ 	sys_dnode_t node;
+ 	uint32_t dev;
+ 	uint64_t ino;
++	/* the file as it was when parsed: kept tables are its while it stays so */
++	off_t size;
++	struct timespec mtime;
+ 	struct llext_dyn dyn;
+ 	/* DT_SONAME, else the last component of the path first opened: what a needed entry names */
+ 	char *name;
+-	/* instances, in every process */
++	/* instances, in every process; 0 while the parsed tables are kept */
+ 	int refs;
+ 	/* on the chain of the open in progress: a needed entry back to it is a cycle */
+ 	bool opening;
+@@ -94,7 +97,9 @@ struct dl_proc {
+ };
+ 
+ static K_MUTEX_DEFINE(dl_lock);
++/* images with instances, and after them those kept without, the one released longest ago first */
+ static sys_dlist_t dl_images = SYS_DLIST_STATIC_INIT(&dl_images);
++static int dl_images_kept;
+ 
+ /*
+  * Reap runs under the process and scheduler locks, where the mutex and the
+@@ -130,10 +135,37 @@ static int dl_seek(struct llext_loader *ldr, size_t pos)
+ 		.fd = _fd,                                                                         \
+ 	}
+ 
++static void image_free(struct dl_image *img)
++{
++	sys_dlist_remove(&img->node);
++	llext_dyn_free(&img->dyn);
++	llext_free_metadata(img->name);
++	llext_free_metadata(img);
++}
++
++/* the kept image released longest ago goes: whether one did */
++static bool image_reclaim(void)
++{
++	struct dl_image *img;
++
++	SYS_DLIST_FOR_EACH_CONTAINER(&dl_images, img, node) {
++		if (img->refs == 0) {
++			image_free(img);
++			dl_images_kept--;
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ static void *dl_zalloc(size_t size)
+ {
+ 	void *p = llext_alloc_metadata(size);
+ 
++	while ((p == NULL) && image_reclaim()) {
++		p = llext_alloc_metadata(size);
++	}
+ 	if (p != NULL) {
+ 		memset(p, 0, size);
+ 	}
+@@ -155,14 +187,27 @@ static struct dl_image *image_get(int fd, const char *path, bool interp_ok, int
+ 		return NULL;
+ 	}
+ 	SYS_DLIST_FOR_EACH_CONTAINER(&dl_images, img, node) {
+-		if ((img->dev == st.dev) && (img->ino == st.ino)) {
+-			if ((img->dyn.interp_len != 0) && !interp_ok) {
+-				*err = -ENOEXEC;
+-				return NULL;
++		if ((img->dev != st.dev) || (img->ino != st.ino)) {
++			continue;
++		}
++		if (img->refs == 0) {
++			/* kept: the file's tables as long as the file is as it was */
++			dl_images_kept--;
++			if ((img->size != st.size) || (img->mtime.tv_sec != st.mtime.tv_sec) ||
++			    (img->mtime.tv_nsec != st.mtime.tv_nsec)) {
++				image_free(img);
++				break;
++			}
++		}
++		if ((img->dyn.interp_len != 0) && !interp_ok) {
++			if (img->refs == 0) {
++				dl_images_kept++;
+ 			}
+-			img->refs++;
+-			return img;
++			*err = -ENOEXEC;
++			return NULL;
+ 		}
++		img->refs++;
++		return img;
+ 	}
+ 
+ 	img = dl_zalloc(sizeof(*img));
+@@ -173,6 +218,8 @@ static struct dl_image *image_get(int fd, const char *path, bool interp_ok, int
+ 		*err = -ENOMEM;
+ 		return NULL;
+ 	}
++	img->size = st.size;
++	img->mtime = st.mtime;
+ 	*dl = (struct dl_loader)DL_LOADER(fd);
+ 	ret = llext_dyn_parse(&dl->ldr, (size_t)st.size, &img->dyn);
+ 	llext_free_metadata(dl);
+@@ -209,15 +256,20 @@ static struct dl_image *image_get(int fd, const char *path, bool interp_ok, int
+ 	return img;
+ }
+ 
++/* one instance less; the image goes with the last, or its tables are kept for the next open */
+ static void image_put(struct dl_image *img)
+ {
+ 	if (--img->refs > 0) {
+ 		return;
+ 	}
+-	sys_dlist_remove(&img->node);
+-	llext_dyn_free(&img->dyn);
+-	llext_free_metadata(img->name);
+-	llext_free_metadata(img);
++	if (dl_images_kept < CONFIG_LLEXT_DL_RETAIN_IMAGES) {
++		/* behind the ones released before it */
++		sys_dlist_remove(&img->node);
++		sys_dlist_append(&dl_images, &img->node);
++		dl_images_kept++;
++		return;
++	}
++	image_free(img);
+ }
+ 
+ static void span_put(struct dl_span *span)
+@@ -1092,7 +1144,7 @@ int z_llext_dl_clone(struct k_process *child)
+ 	(void)k_mutex_lock(&dl_lock, K_FOREVER);
+ 	/* the tables of processes that exited since: a fork is a loader operation too */
+ 	graveyard_drain();
+-	cdp = llext_alloc_metadata(sizeof(*cdp));
++	cdp = dl_zalloc(sizeof(*cdp));
+ 	if (cdp == NULL) {
+ 		k_mutex_unlock(&dl_lock);
+ 		return -ENOMEM;
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+index ed9fd877316..112f302ffdb 100644
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -137,6 +137,24 @@ static void expect_frames(size_t before, const char *what)
+ 	}
+ }
+ 
++/* a file rewritten between two opens is read as it is now, not as it was parsed */
++static void open_rewritten(void)
++{
++	llext_dl_t h = dl_open(LIBDEP, 0);
++	void *addr = NULL;
++
++	zassert_ok(llext_dl_close(h));
++	write_file(LIBDEP, libinit_so, sizeof(libinit_so));
++	h = dl_open(LIBDEP, 0);
++	zassert_equal(llext_dl_sym(h, "dep_add", &addr), -ENOENT, "the old object's symbol");
++	(void)dl_sym(h, "init_marker");
++	zassert_ok(llext_dl_close(h));
++	write_file(LIBDEP, libdep_so, sizeof(libdep_so));
++	h = dl_open(LIBDEP, 0);
++	(void)dl_sym(h, "dep_add");
++	zassert_ok(llext_dl_close(h));
++}
++
+ /* arguments, files that are not objects, and the search for needed objects */
+ static void open_refused(void)
+ {
+@@ -321,6 +339,7 @@ ZTEST_USER(llext_dl, test_llext_dl_open)
+ 	open_refused();
+ 	open_shared();
+ 	open_limit();
++	open_rewritten();
+ #ifdef CONFIG_SYS_PROCESS
+ 	if (!k_is_user_context()) {
+ 		open_process_exit();
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+index 82e12179558..376a82e3460 100644
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -26,6 +26,10 @@ tests:
+       - CONFIG_MAX_DOMAIN_PARTITIONS=32
+       # a user thread opens a chain of objects inside one system call
+       - CONFIG_PRIVILEGED_STACK_SIZE=8192
++  # parsed objects kept past their last instance: found again, or read afresh when changed
++  llext.dl.retain:
++    extra_configs:
++      - CONFIG_LLEXT_DL_RETAIN_IMAGES=2
+   # the dlfcn-shaped interface over the system calls: handles, constructors, errors
+   llext.dl.dlfcn:
+     extra_configs:
