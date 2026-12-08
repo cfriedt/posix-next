@@ -223,6 +223,50 @@ static void tour(void)
 	printf("\nstarting an interactive shell\n");
 }
 
+#define MEASURE_RUNS 50
+
+/*
+ * What running a command costs: the first exec of the image reads it, the
+ * next ones find its pages; what the runs leave mapped is the difference in
+ * free frames, measured each time with the last process reaped.
+ */
+static void measure(void)
+{
+	const char *shape = IS_ENABLED(CONFIG_SAMPLE_TOYBOX_DYNAMIC)   ? "dynamic"
+			    : IS_ENABLED(CONFIG_TOYBOX_IMAGE_SHARED) ? "static"
+								     : "relocatable";
+	size_t free_before = k_mem_free_get();
+	size_t free_first = 0;
+	uint32_t us[MEASURE_RUNS];
+	uint32_t total = 0;
+	uint32_t min = UINT32_MAX;
+	uint32_t max = 0;
+
+	printf("\nmeasure: image %s, %d runs of /bin/true\n", shape, MEASURE_RUNS);
+	for (int i = 0; i < MEASURE_RUNS; i++) {
+		uint32_t start = k_cycle_get_32();
+
+		if (spawn_wait("/bin/true", (char *const[]){"true", NULL}) != 0) {
+			printf("measure: run %d failed\n", i + 1);
+			return;
+		}
+		us[i] = k_cyc_to_us_floor32(k_cycle_get_32() - start);
+		if (i == 0) {
+			free_first = k_mem_free_get();
+		} else {
+			total += us[i];
+			min = MIN(min, us[i]);
+			max = MAX(max, us[i]);
+		}
+	}
+	printf("measure: first %u us, then %u us mean (%u min, %u max)\n", us[0],
+	       total / (MEASURE_RUNS - 1), min, max);
+	printf("measure: free frames %zu KiB before, %zu KiB after the first run, %zu KiB after %d "
+	       "runs\n",
+	       free_before / 1024, free_first / 1024, k_mem_free_get() / 1024, MEASURE_RUNS);
+	printf("measure: done\n");
+}
+
 /*
  * The interactive shell leads a process group of its own, the console's foreground group:
  * Ctrl-C interrupts and Ctrl-\\ quits the command it runs.
@@ -344,6 +388,9 @@ int main(void)
 		return -1;
 	}
 
+	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_MEASURE)) {
+		measure();
+	}
 	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_TOUR)) {
 		tour();
 	}
