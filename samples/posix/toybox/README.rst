@@ -24,7 +24,11 @@ relocated from scratch. In the default configuration the kernel linker binds the
 kernel's exported symbols; with :kconfig:option:`CONFIG_SAMPLE_TOYBOX_DYNAMIC` (the ``dynamic``
 scenarios) the image names ``/lib/ld.so`` as its program interpreter and the
 :ref:`dynamic linker in user mode <ldso>`, built by the sample and installed there, maps and
-binds it in the process's own address space.
+binds it in the process's own address space. The ``measure`` scenarios run ``/bin/true`` fifty
+times before the tour and print what the first run and the warm runs cost, and the free page
+frames before and after: the kept image's pages are the difference. On ``qemu_riscv64`` and
+``qemu_cortex_a53`` under QEMU a warm run takes about a third of what the relocatable object
+(:kconfig:option:`CONFIG_TOYBOX_IMAGE_RELOCATABLE`, copied and relocated for every process) did.
 The clock starts at the time the image was built (``SOURCE_DATE_EPOCH``, when set), so ``date``
 and the times of the files in the root file system show the build date rather than 1970.
 With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_PROC_CONFIG`, the default, the build's configuration is in
