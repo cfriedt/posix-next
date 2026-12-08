@@ -1,0 +1,60 @@
+diff --git a/include/zephyr/llext/symbol.h b/include/zephyr/llext/symbol.h
+index 435c3c39a53..d4bbe3a6338 100644
+--- a/include/zephyr/llext/symbol.h
++++ b/include/zephyr/llext/symbol.h
+@@ -198,10 +198,17 @@ struct z_llext_discarded_const_symbol {
+ 		.addr = (const void *)&sym_ident,				\
+ 	}
+ #elif defined(CONFIG_LLEXT)
+-/* LLEXT application: export symbols */
++/*
++ * LLEXT application: export symbols. The entry's section is named by the
++ * exported name alone, so the linker's SORT_BY_NAME leaves the table in
++ * strcmp() order and llext_find_sym() searches it by bisection: a postfix
++ * after the name would put "atan2" before "atan".
++ */
+ #define Z_EXPORT_SYMBOL_NAMED(sym_ident, sym_name)				\
+-	static const STRUCT_SECTION_ITERABLE(llext_const_symbol,		\
+-					     __llext_sym_ ## sym_name) = {	\
++	static const Z_DECL_ALIGN(struct llext_const_symbol)			\
++		__llext_sym_ ## sym_name					\
++		__in_section(_llext_const_symbol, static, sym_name)		\
++		__used __noasan = {						\
+ 		.name = STRINGIFY(sym_name), .addr = (const void *)&sym_ident,	\
+ 	}
+ #else
+diff --git a/tests/subsys/llext/src/test_llext.c b/tests/subsys/llext/src/test_llext.c
+index be6fb739aa2..7216c5ceab1 100644
+--- a/tests/subsys/llext/src/test_llext.c
++++ b/tests/subsys/llext/src/test_llext.c
+@@ -812,6 +812,30 @@ ZTEST(llext, test_printk_exported)
+  * know it is picked up by the syscall build machinery, but the implementation
+  * for it is missing. Make sure the exported symbol for it is NULL.
+  */
++/* two exports, one the other's prefix, as atan and atan2 are */
++static int order_probe;
++static int order_probe2;
++EXPORT_SYMBOL(order_probe);
++EXPORT_SYMBOL(order_probe2);
++
++#ifndef CONFIG_LLEXT_EXPORT_BUILTINS_BY_SLID
++/* the built-in table is in name order, which llext_find_sym() bisects */
++ZTEST(llext, test_builtin_sym_order)
++{
++	const struct llext_const_symbol *prev = NULL;
++
++	STRUCT_SECTION_FOREACH(llext_const_symbol, sym) {
++		if (prev != NULL) {
++			zassert_true(strcmp(prev->name, sym->name) <= 0, "%s before %s",
++				     prev->name, sym->name);
++		}
++		prev = sym;
++	}
++	zassert_equal(llext_find_sym(NULL, "order_probe"), &order_probe);
++	zassert_equal(llext_find_sym(NULL, "order_probe2"), &order_probe2);
++}
++#endif /* CONFIG_LLEXT_EXPORT_BUILTINS_BY_SLID */
++
+ ZTEST(llext, test_ext_syscall_fail)
+ {
+ 	const void * const esf_fn = LLEXT_FIND_BUILTIN_SYM(z_impl_ext_syscall_fail);
