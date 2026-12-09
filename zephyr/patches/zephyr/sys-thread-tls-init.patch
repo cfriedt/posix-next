@@ -1,0 +1,66 @@
+diff --git a/lib/os/clone.c b/lib/os/clone.c
+index 33ccf6c1934..31596c456b0 100644
+--- a/lib/os/clone.c
++++ b/lib/os/clone.c
+@@ -17,6 +17,7 @@
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/sys/process.h>
+ #include <zephyr/sys/thread.h>
++#include <kernel_internal.h>
+ #include <ksched.h>
+ #include "sys_process_priv.h"
+ 
+@@ -80,6 +81,8 @@ static int clone_thread(const struct sys_clone_args *args, k_pid_t *child)
+ 		}
+ #endif /* CONFIG_USERSPACE */
+ 	}
++	/* the thread-local images of the process's objects, before the thread runs */
++	z_llext_dl_tls_init(tid);
+ 
+ #ifdef CONFIG_SIGNAL
+ 	if (args->sigmask != NULL) {
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+index d850bede9c2..033070316bd 100644
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -380,6 +380,18 @@ static struct k_thread tls_thread;
+ static K_SEM_DEFINE(tls_go, 0, 1);
+ static int (*tls_bump_fn)(void);
+ static int tls_seen;
++static K_THREAD_STACK_DEFINE(tls_stack2, 2048);
++static struct k_thread tls_thread2;
++static int tls_seen2;
++
++/* a thread made after the open: its creation gave it the image */
++static void tls_made_after(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++	tls_seen2 = tls_bump_fn();
++}
+ 
+ /* a thread that exists before the open: parked, then bumps its own copy of the variable */
+ static void tls_parked(void *p1, void *p2, void *p3)
+@@ -408,6 +420,21 @@ static void open_tls(void)
+ 		zassert_ok(k_thread_join(&tls_thread, K_SECONDS(5)));
+ 		zassert_equal(tls_seen, 8, "the parked thread saw %d", tls_seen);
+ 		zassert_equal(*addr(), 8, "the parked thread's bump reached this one");
++		/* made after the open, by the process's thread creation */
++		struct sys_clone_args args = {
++			.flags = SYS_CLONE_THREAD,
++			.entry = tls_made_after,
++			.thread = &tls_thread2,
++			.stack = tls_stack2,
++			.stack_size = K_THREAD_STACK_SIZEOF(tls_stack2),
++			.prio = k_thread_priority_get(k_current_get()),
++		};
++		k_pid_t made = NULL;
++
++		zassert_ok(sys_clone(&args, &made));
++		zassert_ok(k_thread_join(&tls_thread2, K_SECONDS(5)));
++		zassert_equal(tls_seen2, 8, "a thread made after the open saw %d", tls_seen2);
++		zassert_equal(*addr(), 8);
+ 	}
+ 	zassert_ok(llext_dl_close(h));
+ #if CONFIG_THREAD_LOCAL_STORAGE_SLOTS < 2
