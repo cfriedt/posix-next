@@ -1,0 +1,510 @@
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index d030642a7cc..650f5ea26dd 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -214,6 +214,17 @@ an ARMv7-M MPU, gets the object placed in a range twice its larger part with
+ its first writable segment at the middle, so each half is one region: up to
+ twice the memory, two regions all the same.
+ 
++With :kconfig:option:`CONFIG_LLEXT_DL_TLS` an object with thread-local variables
++(a ``PT_TLS`` segment) loads: it gets a run of the words
++:kconfig:option:`CONFIG_THREAD_LOCAL_STORAGE_SLOTS` reserves in every thread of
++the process, its variables bind to their offsets from the thread pointer (the
++objects are built for the initial-exec model), its image is written into the
++threads that exist at the open and into those created afterwards, and the run
++is given back when the object closes if it was the last one allotted. The
++kernel's own thread-local variables are not reachable from an object, and an
++executable with a program interpreter leaves its thread-local storage to the
++interpreter. Without the option such an object is refused (``-ENOEXEC``).
++
+ With :kconfig:option:`CONFIG_LLEXT_DLFCN` the same comes in the shape of
+ ``<dlfcn.h>``, from ``<zephyr/llext/dlfcn.h>``: :c:func:`llext_dlopen` takes a
+ mode of ``LLEXT_RTLD_NOW`` or ``LLEXT_RTLD_LAZY`` (bound at open all the same)
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+index 18b7a9a9357..0894051ab43 100644
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -454,6 +454,16 @@ static inline bool z_process_kill(struct k_process *proc)
+ }
+ #endif /* CONFIG_PROCESS */
+ 
++#ifdef CONFIG_LLEXT_DL_TLS
++/* the thread-local images of the objects of @a thread's process into its slots */
++void z_llext_dl_tls_init(struct k_thread *thread);
++#else
++static inline void z_llext_dl_tls_init(struct k_thread *thread)
++{
++	ARG_UNUSED(thread);
++}
++#endif /* CONFIG_LLEXT_DL_TLS */
++
+ #if defined(CONFIG_PROCESS_VM) || defined(CONFIG_MEM_PAGE_REMAP)
+ /* page frames with no kernel mapping, pinned until freed */
+ int z_mem_frames_alloc(sys_sflist_t *frames, size_t count);
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+index 6b64533e3ec..f0e6ffd21b0 100644
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -183,6 +183,17 @@ config LLEXT_DL_INTERP
+ 	  the executable in the process's own address space with fixed
+ 	  mappings. Without this, such an executable is refused.
+ 
++config LLEXT_DL_TLS
++	bool "Objects with thread-local variables"
++	depends on THREAD_LOCAL_STORAGE && THREAD_LOCAL_STORAGE_SLOTS != 0
++	help
++	  An object with a thread-local segment gets a run of the slots
++	  CONFIG_THREAD_LOCAL_STORAGE_SLOTS reserves in every thread of the
++	  process, its variables bound to their offsets from the thread
++	  pointer, its image written into the threads that exist when it is
++	  opened and into those created afterwards. Without this, such an
++	  object is refused.
++
+ config LLEXT_DL_RETAIN_IMAGES
+ 	int "Parsed objects kept past their last instance"
+ 	default 0
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+index e6b7b6f7d49..98873956eb0 100644
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -32,6 +32,7 @@
+ #include <zephyr/sys/zvfs_fs.h>
+ 
+ #include <kernel_internal.h>
++#include <kernel_tls.h>
+ 
+ #include "llext_dl_priv.h"
+ #include "llext_priv.h"
+@@ -73,6 +74,8 @@ struct dl_inst {
+ 	uint8_t seq;
+ 	uint8_t ndeps;
+ 	int8_t deps[DL_NEEDED];
++	/* where its thread-local allotment starts in the slots, with a thread-local segment */
++	elf_word tls_off;
+ };
+ 
+ struct dl_proc {
+@@ -84,6 +87,8 @@ struct dl_proc {
+ 	struct z_llext_dl_exec exec;
+ 	/* the state area the executable's instance gets, while its exec load is in progress */
+ 	size_t exec_extra;
++	/* thread-local slots allotted; the allotment made last is the one that can go */
++	size_t tls_used;
+ 	/* the objects of an image switch not yet made */
+ 	struct dl_proc *next;
+ };
+@@ -451,6 +456,124 @@ static void inst_unmap(struct dl_proc *dp, struct dl_inst *in)
+ 	in->span = NULL;
+ }
+ 
++#ifdef CONFIG_LLEXT_DL_TLS
++/* the instance's run of the process's thread-local slots, aligned as its segment asks */
++static int tls_allot(struct dl_proc *dp, struct dl_inst *in)
++{
++	const struct llext_dyn *dyn = &in->img->dyn;
++	size_t start = ROUND_UP(dp->tls_used, MAX(dyn->tls_align, sizeof(uintptr_t)));
++	size_t size = ROUND_UP(dyn->tls_memsz, sizeof(uintptr_t));
++
++	if (start + size > (size_t)dp->proc->tls_slots * sizeof(uintptr_t)) {
++		LOG_DBG("%s: no slots for %zu bytes of thread-local storage", in->img->name, size);
++		return -ENOMEM;
++	}
++	in->tls_off = start;
++	dp->tls_used = start + size;
++
++	return 0;
++}
++
++/* the instance's thread-local image into @a thread's allotment */
++static void inst_tls_init(const struct dl_inst *in, struct k_thread *thread)
++{
++	const struct llext_dyn *dyn = &in->img->dyn;
++	char *dst = (char *)thread->tls + arch_tls_slots_offset() + in->tls_off;
++
++	memcpy(dst, (const void *)span_addr(in->span, dyn->tls_vaddr), dyn->tls_filesz);
++	memset(dst + dyn->tls_filesz, 0, dyn->tls_memsz - dyn->tls_filesz);
++}
++
++static void inst_tls_init_cb(struct k_thread *thread, void *data)
++{
++	inst_tls_init(data, thread);
++}
++
++/* a thread-local symbol of an instance: its offset from the thread pointer */
++static bool inst_tls_sym(const struct dl_inst *in, const char *name, uintptr_t *tp_off)
++{
++	const elf_sym_t *sym = llext_dyn_sym(&in->img->dyn, name);
++
++	if ((sym == NULL) || (sym->st_shndx == SHN_UNDEF) ||
++	    (ELF_ST_TYPE(sym->st_info) != STT_TLS) || (in->img->dyn.tls_memsz == 0)) {
++		return false;
++	}
++	*tp_off = (uintptr_t)(arch_tls_slots_offset() + in->tls_off + sym->st_value);
++
++	return true;
++}
++
++/*
++ * The word for a thread-local relocation: the variable's offset from the
++ * thread pointer, the object's own by offset alone or a named one found as
++ * other symbols are, in the global instances in load order then the handle's
++ * closure; the kernel's thread-local variables are not reachable this way.
++ */
++static int tls_value(const struct dl_proc *dp, const struct dl_inst *in, int h,
++		     const struct llext_dyn_rel *rel, elf_addr addend, elf_addr *value)
++{
++	const elf_sym_t *sym = &in->img->dyn.syms[rel->sym];
++	const char *name = llext_dyn_str(&in->img->dyn, sym->st_name);
++	int8_t order[DL_MAX];
++	uintptr_t tp_off;
++	int n;
++
++	if (rel->sym == 0) {
++		*value = (elf_addr)(arch_tls_slots_offset() + in->tls_off) + addend;
++		return 0;
++	}
++	for (int i = inst_next(dp, -1); i >= 0; i = inst_next(dp, i)) {
++		if (((dp->inst[i].flags & DL_GLOBAL) != 0) && inst_tls_sym(&dp->inst[i], name, &tp_off)) {
++			*value = tp_off + addend;
++			return 0;
++		}
++	}
++	n = closure(dp, h, order);
++	for (int i = 0; i < n; i++) {
++		if (inst_tls_sym(&dp->inst[order[i]], name, &tp_off)) {
++			*value = tp_off + addend;
++			return 0;
++		}
++	}
++	LOG_DBG("%s: undefined thread-local symbol %s", in->img->name, name);
++
++	return -ENOENT;
++}
++
++/* the allotment made last is the one that can go */
++static void tls_release(struct dl_proc *dp, const struct dl_inst *in)
++{
++	if (in->tls_off + ROUND_UP(in->img->dyn.tls_memsz, sizeof(uintptr_t)) == dp->tls_used) {
++		dp->tls_used = in->tls_off;
++	}
++}
++#else
++static int tls_allot(struct dl_proc *dp, struct dl_inst *in)
++{
++	ARG_UNUSED(dp);
++	ARG_UNUSED(in);
++	return -ENOEXEC;
++}
++
++static int tls_value(const struct dl_proc *dp, const struct dl_inst *in, int h,
++		     const struct llext_dyn_rel *rel, elf_addr addend, elf_addr *value)
++{
++	ARG_UNUSED(dp);
++	ARG_UNUSED(in);
++	ARG_UNUSED(h);
++	ARG_UNUSED(rel);
++	ARG_UNUSED(addend);
++	ARG_UNUSED(value);
++	return -ENOTSUP;
++}
++
++static void tls_release(struct dl_proc *dp, const struct dl_inst *in)
++{
++	ARG_UNUSED(dp);
++	ARG_UNUSED(in);
++}
++#endif /* CONFIG_LLEXT_DL_TLS */
++
+ /* the relocation pass's working set, off the caller's stack */
+ struct reloc_scratch {
+ 	struct dl_loader dl;
+@@ -500,7 +623,12 @@ static int inst_relocate(struct dl_proc *dp, struct dl_inst *in, int h, int fd)
+ 			/* the addend is in place: the file's bytes, through the kernel's view */
+ 			memcpy(&addend, dest, sizeof(addend));
+ 		}
+-		if (kind == LLEXT_DYN_RELOC_RELATIVE) {
++		if (kind == LLEXT_DYN_RELOC_TPREL) {
++			ret = tls_value(dp, in, h, &rel, addend, &value);
++			if (ret != 0) {
++				break;
++			}
++		} else if (kind == LLEXT_DYN_RELOC_RELATIVE) {
+ 			value = span_addr(in->span, addend);
+ 		} else {
+ 			const elf_sym_t *sym = &dyn->syms[rel.sym];
+@@ -555,6 +683,7 @@ static int dl_close_handle(struct dl_proc *dp, int h)
+ 		(void)dl_close_handle(dp, in->deps[d]);
+ 	}
+ 	inst_unmap(dp, in);
++	tls_release(dp, in);
+ 	image_put(in->img);
+ 	in->img = NULL;
+ 
+@@ -682,6 +811,13 @@ static int dl_open(struct dl_proc *dp, const char *path, int flags, int depth, l
+ 	if (ret != 0) {
+ 		goto unwind;
+ 	}
++	if (img->dyn.tls_memsz != 0) {
++		ret = tls_allot(dp, in);
++		if (ret != 0) {
++			inst_unmap(dp, in);
++			goto unwind;
++		}
++	}
+ 	/* in the scope at its place in load order: its own definitions bind before the kernel's */
+ 	in->refs = 1;
+ 	in->seq = seq_next(dp);
+@@ -689,8 +825,15 @@ static int dl_open(struct dl_proc *dp, const char *path, int flags, int depth, l
+ 	if (ret != 0) {
+ 		in->refs = 0;
+ 		inst_unmap(dp, in);
++		tls_release(dp, in);
+ 		goto unwind;
+ 	}
++#ifdef CONFIG_LLEXT_DL_TLS
++	if (img->dyn.tls_memsz != 0) {
++		/* the threads that exist get the image now; those made later get it at creation */
++		z_process_thread_foreach(dp->proc, inst_tls_init_cb, in);
++	}
++#endif /* CONFIG_LLEXT_DL_TLS */
+ 	img->opening = false;
+ 	(void)zvfs_close(fd);
+ 	*out = h;
+@@ -1021,6 +1164,26 @@ bool z_llext_dl_covers(struct k_process *proc, uintptr_t addr)
+ 	return false;
+ }
+ 
++#ifdef CONFIG_LLEXT_DL_TLS
++void z_llext_dl_tls_init(struct k_thread *thread)
++{
++	struct dl_proc *dp = (thread->process != NULL) ? thread->process->dl : NULL;
++
++	if (dp == NULL) {
++		return;
++	}
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	for (int h = 0; h < DL_MAX; h++) {
++		const struct dl_inst *in = &dp->inst[h];
++
++		if ((in->img != NULL) && (in->refs != 0) && (in->img->dyn.tls_memsz != 0)) {
++			inst_tls_init(in, thread);
++		}
++	}
++	k_mutex_unlock(&dl_lock);
++}
++#endif /* CONFIG_LLEXT_DL_TLS */
++
+ void z_llext_dl_release(struct k_process *proc)
+ {
+ 	struct dl_proc *dp = proc->dl;
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+index d3345b3dd23..d93f540d905 100644
+--- a/tests/subsys/llext/dl/CMakeLists.txt
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -40,6 +40,17 @@ add_llext_target(libinit
+   SOURCES ${PROJECT_SOURCE_DIR}/src/libinit.c
+   TYPE    SHARED
+ )
++# Thread-local variables: one word's worth, and more than one slot's.
++add_llext_target(libtls
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libtls.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libtls.c
++  TYPE    SHARED
++)
++add_llext_target(libtls2
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libtls2.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libtls2.c
++  TYPE    SHARED
++)
+ # An executable: a shared object exporting main(), needing libdep.
+ add_llext_target(hello
+   OUTPUT  ${PROJECT_BINARY_DIR}/llext/hello
+@@ -82,7 +93,7 @@ endforeach()
+ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/ld.so
+   ${ZEPHYR_BINARY_DIR}/include/generated/interp.inc)
+ endif()
+-foreach(lib libdep libuser libdeep libdeeper libinit)
++foreach(lib libdep libuser libdeep libdeeper libinit libtls libtls2)
+   generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${lib}.so
+     ${ZEPHYR_BINARY_DIR}/include/generated/${lib}.inc)
+ endforeach()
+diff --git a/tests/subsys/llext/dl/src/libtls.c b/tests/subsys/llext/dl/src/libtls.c
+new file mode 100644
+index 00000000000..4d058a20bb7
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/libtls.c
+@@ -0,0 +1,18 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* a thread-local variable with an initial value, and the code that reaches it */
++__thread int tls_counter = 7;
++
++int *tls_addr(void)
++{
++	return &tls_counter;
++}
++
++int tls_bump(void)
++{
++	return ++tls_counter;
++}
+diff --git a/tests/subsys/llext/dl/src/libtls2.c b/tests/subsys/llext/dl/src/libtls2.c
+new file mode 100644
+index 00000000000..6f592be2f9b
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/libtls2.c
+@@ -0,0 +1,13 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* more thread-local storage than one slot holds */
++__thread long tls_other[4] = {1, 2, 3, 4};
++
++long tls_other_sum(void)
++{
++	return tls_other[0] + tls_other[1] + tls_other[2] + tls_other[3];
++}
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+index 9d1360f8a04..d5778d94cf1 100644
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -45,6 +45,14 @@ static const uint8_t libdeeper_so[] __aligned(8) = {
+ static const uint8_t libinit_so[] __aligned(8) = {
+ #include "libinit.inc"
+ };
++static const uint8_t libtls_so[] __aligned(8) = {
++#include "libtls.inc"
++};
++static const uint8_t libtls2_so[] __aligned(8) = {
++#include "libtls2.inc"
++};
++#define LIBTLS  LIB "/libtls.so"
++#define LIBTLS2 LIB "/libtls2.so"
+ #ifdef CONFIG_LLEXT_DLFCN
+ static const uint8_t libuseinit_so[] __aligned(8) = {
+ #include "libuseinit.inc"
+@@ -378,12 +386,74 @@ static void open_fork(void)
+ }
+ #endif /* CONFIG_PROCESS_VM */
+ 
++#ifdef CONFIG_LLEXT_DL_TLS
++static K_THREAD_STACK_DEFINE(tls_stack, 2048);
++static struct k_thread tls_thread;
++static K_SEM_DEFINE(tls_go, 0, 1);
++static int (*tls_bump_fn)(void);
++static int tls_seen;
++
++/* a thread that exists before the open: parked, then bumps its own copy of the variable */
++static void tls_parked(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++	k_sem_take(&tls_go, K_FOREVER);
++	tls_seen = tls_bump_fn();
++}
++
++/* an object's thread-local variable: a copy per thread, with its image, found by the kernel linker */
++static void open_tls(void)
++{
++	llext_dl_t h = dl_open(LIBTLS, 0);
++	int *(*addr)(void) = dl_sym(h, "tls_addr");
++	int (*bump)(void) = dl_sym(h, "tls_bump");
++
++	zassert_equal(*addr(), 7, "the image: %d", *addr());
++	zassert_equal(bump(), 8);
++	zassert_equal(*addr(), 8);
++	if (!k_is_user_context()) {
++		/* parked before the open, it was given the image at the open */
++		tls_bump_fn = bump;
++		k_sem_give(&tls_go);
++		zassert_ok(k_thread_join(&tls_thread, K_SECONDS(5)));
++		zassert_equal(tls_seen, 8, "the parked thread saw %d", tls_seen);
++		zassert_equal(*addr(), 8, "the parked thread's bump reached this one");
++	}
++	zassert_ok(llext_dl_close(h));
++#if CONFIG_THREAD_LOCAL_STORAGE_SLOTS < 2
++	/* more than the slots hold */
++	expect_open_error(LIBTLS2, 0, -ENOMEM);
++#else
++	h = dl_open(LIBTLS2, 0);
++	zassert_equal(((long (*)(void))dl_sym(h, "tls_other_sum"))(), 10);
++	zassert_ok(llext_dl_close(h));
++#endif
++	/* the allotment made last went with its object: the same slots again */
++	h = dl_open(LIBTLS, 0);
++	zassert_equal(*((int *(*)(void))dl_sym(h, "tls_addr"))(), 7, "a reopened object's image");
++	zassert_ok(llext_dl_close(h));
++}
++#endif /* CONFIG_LLEXT_DL_TLS */
++
+ ZTEST_USER(llext_dl, test_llext_dl_open)
+ {
+ 	open_refused();
+ 	open_shared();
+ 	open_limit();
+ 	open_rewritten();
++#ifdef CONFIG_LLEXT_DL_TLS
++	if (!k_is_user_context()) {
++		/* before any open of the object: its image reaches this thread at the open */
++		k_thread_create(&tls_thread, tls_stack, K_THREAD_STACK_SIZEOF(tls_stack), tls_parked,
++				NULL, NULL, NULL, k_thread_priority_get(k_current_get()), 0, K_NO_WAIT);
++	}
++	open_tls();
++#else
++	/* an object with thread-local variables needs the slots */
++	expect_open_error(LIBTLS, 0, -ENOEXEC);
++#endif
+ #ifdef CONFIG_SYS_PROCESS
+ 	if (!k_is_user_context()) {
+ 		open_process_exit();
+@@ -798,6 +868,8 @@ static void *suite_setup(void)
+ 	write_file(LIB "/libdeep.so", libdeep_so, sizeof(libdeep_so));
+ 	write_file(LIB "/libdeeper.so", libdeeper_so, sizeof(libdeeper_so));
+ 	write_file(LIB "/libinit.so", libinit_so, sizeof(libinit_so));
++	write_file(LIBTLS, libtls_so, sizeof(libtls_so));
++	write_file(LIBTLS2, libtls2_so, sizeof(libtls2_so));
+ #ifdef CONFIG_LLEXT_DLFCN
+ 	write_file(LIB "/libuseinit.so", libuseinit_so, sizeof(libuseinit_so));
+ #endif
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+index b7a374439e0..9735a24b46e 100644
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -34,6 +34,29 @@ tests:
+       # a user thread opens a chain of objects inside one system call
+       - CONFIG_PRIVILEGED_STACK_SIZE=8192
+   # parsed objects kept past their last instance: found again, or read afresh when changed
++  # objects with thread-local variables: a copy per thread from the slots
++  llext.dl.tls:
++    extra_configs:
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      - CONFIG_THREAD_LOCAL_STORAGE_SLOTS=8
++      - CONFIG_LLEXT_DL_TLS=y
++  llext.dl.tls.userspace:
++    tags: userspace
++    extra_configs:
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      - CONFIG_THREAD_LOCAL_STORAGE_SLOTS=8
++      - CONFIG_LLEXT_DL_TLS=y
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_MAX_THREAD_BYTES=3
++      - CONFIG_MAX_DOMAIN_PARTITIONS=32
++      - CONFIG_PRIVILEGED_STACK_SIZE=8192
++  # one slot: one word's worth fits, more is refused
++  llext.dl.tls.tight:
++    extra_configs:
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      - CONFIG_THREAD_LOCAL_STORAGE_SLOTS=1
++      - CONFIG_LLEXT_DL_TLS=y
+   llext.dl.retain:
+     # the heap accounting of a copied object cannot see past the kept tables
+     platform_exclude:
