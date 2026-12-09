@@ -1,0 +1,58 @@
+diff --git a/arch/x86/core/elf.c b/arch/x86/core/elf.c
+index 447507e03ed..27703478c03 100644
+--- a/arch/x86/core/elf.c
++++ b/arch/x86/core/elf.c
+@@ -147,6 +147,7 @@ int arch_elf_relocate(struct llext_loader *ldr, struct llext *ext, elf_rela_t *r
+ #define R_X86_64_GLOB_DAT  6
+ #define R_X86_64_JUMP_SLOT 7
+ #define R_X86_64_RELATIVE  8
++#define R_X86_64_TPOFF64   18
+ 
+ enum llext_dyn_reloc_kind arch_elf_dyn_reloc_kind(elf_word type)
+ {
+@@ -158,6 +159,8 @@ enum llext_dyn_reloc_kind arch_elf_dyn_reloc_kind(elf_word type)
+ 		return LLEXT_DYN_RELOC_SYMBOL;
+ 	case R_X86_64_JUMP_SLOT:
+ 		return LLEXT_DYN_RELOC_JUMP_SLOT;
++	case R_X86_64_TPOFF64:
++		return LLEXT_DYN_RELOC_TPREL;
+ 	case R_X86_64_RELATIVE:
+ 		return LLEXT_DYN_RELOC_RELATIVE;
+ 	default:
+diff --git a/arch/x86/core/tls.c b/arch/x86/core/tls.c
+index e05976b53f4..1db008398d7 100644
+--- a/arch/x86/core/tls.c
++++ b/arch/x86/core/tls.c
+@@ -7,6 +7,7 @@
+ #include <zephyr/kernel.h>
+ #include <kernel_internal.h>
+ #include <kernel_tls.h>
++#include <string.h>
+ #include <zephyr/sys/util.h>
+ 
+ size_t arch_tls_stack_setup(struct k_thread *new_thread, char *stack_ptr)
+@@ -36,9 +37,22 @@ size_t arch_tls_stack_setup(struct k_thread *new_thread, char *stack_ptr)
+ 	 */
+ 	new_thread->tls = POINTER_TO_UINT(self_ptr);
+ 
+-	/* Setup the TLS data */
++	/*
++	 * Setup the TLS data: the kernel's ends at the self pointer, where its
++	 * offsets from the thread pointer expect it; the slots for code loaded
++	 * at run time lie below it, zero.
++	 */
+ 	stack_ptr -= z_tls_data_size();
+-	z_tls_copy(stack_ptr);
++	memset(stack_ptr, 0, z_tls_data_size() - z_tls_kernel_size());
++	z_tls_copy_kernel(stack_ptr + z_tls_data_size() - z_tls_kernel_size());
+ 
+ 	return (z_tls_data_size() + sizeof(uintptr_t));
+ }
++
++#if CONFIG_THREAD_LOCAL_STORAGE_SLOTS > 0
++ptrdiff_t arch_tls_slots_offset(void)
++{
++	/* the lowest addresses of the block, which ends at the thread pointer */
++	return -(ptrdiff_t)z_tls_data_size();
++}
++#endif /* CONFIG_THREAD_LOCAL_STORAGE_SLOTS */
