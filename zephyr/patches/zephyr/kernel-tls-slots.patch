@@ -1,0 +1,280 @@
+diff --git a/include/zephyr/kernel/process.h b/include/zephyr/kernel/process.h
+--- a/include/zephyr/kernel/process.h
++++ b/include/zephyr/kernel/process.h
+@@ -252,6 +252,10 @@ struct k_process {
+ 	uint8_t state;
+ 	/** Internal K_PROCESS_FLAG_* state bits */
+ 	uint8_t flags;
++#ifdef CONFIG_THREAD_LOCAL_STORAGE
++	/** Thread-local storage words every thread of the process carries for code loaded at run time */
++	uint16_t tls_slots;
++#endif /* CONFIG_THREAD_LOCAL_STORAGE */
+ 	/** Latched wait status (K_WSTATUS_*), valid in K_PROCESS_ZOMBIE */
+ 	int wstatus;
+ 	/** Threads pending in k_waitpid() on this process's children */
+diff --git a/include/zephyr/linker/linker-defs.h b/include/zephyr/linker/linker-defs.h
+--- a/include/zephyr/linker/linker-defs.h
++++ b/include/zephyr/linker/linker-defs.h
+@@ -292,6 +292,7 @@ extern char __tbss_align[];
+ extern char __tls_start[];
+ extern char __tls_end[];
+ extern char __tls_size[];
++extern char __tls_block_end[];
+ #endif /* CONFIG_THREAD_LOCAL_STORAGE */
+ 
+ #ifdef CONFIG_LINKER_USE_BOOT_SECTION
+diff --git a/include/zephyr/linker/thread-local-storage.ld b/include/zephyr/linker/thread-local-storage.ld
+--- a/include/zephyr/linker/thread-local-storage.ld
++++ b/include/zephyr/linker/thread-local-storage.ld
+@@ -58,10 +58,18 @@
+ #if defined(CONFIG_STACK_CANARIES_TLS_PREPEND)
+ 	PROVIDE(__tls_start = __stack_chk_start);
+ 	PROVIDE(__tls_size = __tbss_end - __stack_chk_start);
++	PROVIDE(__tls_align = MAX(MAX(__tdata_align, __tbss_align), __stack_chk_align));
++	PROVIDE(__tls_block_end = __tls_start +
++		((__stack_chk_size + __tdata_size + __tbss_size + __tls_align - 1) &
++		 ~(__tls_align - 1)));
+ #else
+ 	PROVIDE(__tls_start = __tdata_start);
+ 	PROVIDE(__tls_size = __tbss_end - __tdata_start);
++	PROVIDE(__tls_align = MAX(__tdata_align, __tbss_align));
++	PROVIDE(__tls_block_end = __tls_start +
++		((__tdata_size + __tbss_size + __tls_align - 1) & ~(__tls_align - 1)));
+ #endif /* CONFIG_STACK_CANARIES_TLS_PREPEND */
+ 	PROVIDE(__tls_end = __tbss_end);
++	/* the sections one after another, rounded up to the alignment of the whole */
+ 
+ #endif /* CONFIG_THREAD_LOCAL_STORAGE */
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -1420,6 +1420,17 @@ config THREAD_LOCAL_STORAGE
+ 	help
+ 	  This option enables thread local storage (TLS) support in kernel.
+ 
++config THREAD_LOCAL_STORAGE_SLOTS
++	int "Thread-local storage slots for code loaded at run time"
++	depends on THREAD_LOCAL_STORAGE
++	default 0
++	help
++	  Words of sizeof(uintptr_t) reserved in every thread's thread-local
++	  storage block beyond the kernel's own variables, for code loaded at
++	  run time that brings thread-local variables of its own. A process
++	  starts with this many and every thread created into it carries
++	  them. 0 reserves nothing.
++
+ config KERNEL_WHOLE_ARCHIVE
+ 	bool
+ 	help
+diff --git a/kernel/include/kernel_tls.h b/kernel/include/kernel_tls.h
+--- a/kernel/include/kernel_tls.h
++++ b/kernel/include/kernel_tls.h
+@@ -14,8 +14,11 @@
+ #ifndef ZEPHYR_KERNEL_INCLUDE_KERNEL_TLS_H_
+ #define ZEPHYR_KERNEL_INCLUDE_KERNEL_TLS_H_
+ 
++#include <zephyr/kernel.h>
+ #include <zephyr/linker/linker-defs.h>
+ 
++#ifdef CONFIG_THREAD_LOCAL_STORAGE
++
+ /**
+  * @brief Return the total size of TLS data/bss areas
+  *
+@@ -26,42 +29,75 @@
+  *
+  * @return Total size of TLS data/bss areas
+  */
++/*
++ * the kernel's own thread-local data: .tdata, .tbss and the stack canary when it is prepended,
++ * rounded up to the TLS segment's alignment as the code reading it was linked (the linker rounds
++ * the sections one by one, so their sum can fall short; where the block ends at the thread
++ * pointer, a block placed by the shorter size has every variable off by the difference)
++ */
++static inline FUNC_NO_STACK_PROTECTOR size_t z_tls_kernel_size(void)
++{
++	return (size_t)(__tls_block_end - __tls_start);
++}
++
++/*
++ * The words a thread carries for code loaded at run time: the count of the
++ * process the thread is created into, the configured count before there is one.
++ */
++static inline FUNC_NO_STACK_PROTECTOR size_t z_tls_slots_size(void)
++{
++	size_t slots = CONFIG_THREAD_LOCAL_STORAGE_SLOTS;
++
++#ifdef CONFIG_PROCESS
++	if (!k_is_pre_kernel() && (_current != NULL) && (_current->process != NULL)) {
++		slots = _current->process->tls_slots;
++	}
++#endif /* CONFIG_PROCESS */
++
++	return slots * sizeof(uintptr_t);
++}
++
++/* where the slots begin in a block laid out kernel data first, aligned for anything a word holds */
++static inline FUNC_NO_STACK_PROTECTOR size_t z_tls_slots_start(void)
++{
++	return ROUND_UP(z_tls_kernel_size(), 2 * sizeof(uintptr_t));
++}
++
+ static inline FUNC_NO_STACK_PROTECTOR size_t z_tls_data_size(void)
+ {
+-	size_t size = (size_t)(__tdata_end - __tdata_start) + (size_t)(__tbss_end - __tbss_start);
++	size_t slots = z_tls_slots_size();
+ 
+-#if defined(CONFIG_STACK_CANARIES_TLS_PREPEND)
+-	size += (size_t)(__stack_chk_end - __stack_chk_start);
+-#endif
+-	return size;
++	return (slots != 0) ? z_tls_slots_start() + slots : z_tls_kernel_size();
+ }
+ 
+-/**
+- * @brief Copy the TLS data/bss areas into destination
+- *
+- * This copies the TLS data into destination and clear the area
+- * of TLS bss size after the data section.
+- *
+- * @param dest Pointer to destination
+- */
+-static inline FUNC_NO_STACK_PROTECTOR void z_tls_copy(char *dest)
++/* the kernel's thread-local data image at @a dest */
++static inline FUNC_NO_STACK_PROTECTOR void z_tls_copy_kernel(char *dest)
+ {
+ #if defined(CONFIG_STACK_CANARIES_TLS_PREPEND)
+-	/* Copy .stack_chk.guard and .tdata separately since the linker may insert
+-	 * padding between sections.
+-	 */
+ 	memcpy(dest, __stack_chk_start, (size_t)(__stack_chk_end - __stack_chk_start));
+ 	dest += (size_t)(__stack_chk_end - __stack_chk_start);
+-
+-	memcpy(dest, __tdata_start, (size_t)(__tdata_end - __tdata_start));
+-	dest += (size_t)(__tdata_end - __tdata_start);
+-#else
+-	/* Copy initialized data (tdata) */
++#endif
+ 	memcpy(dest, __tdata_start, (size_t)(__tdata_end - __tdata_start));
+ 	dest += (size_t)(__tdata_end - __tdata_start);
+-#endif
+-	/* Clear BSS data (tbss) */
+ 	memset(dest, 0, (size_t)(__tbss_end - __tbss_start));
+ }
+ 
++/* a whole block at @a dest: the kernel's data first, then the slots, zero */
++static inline FUNC_NO_STACK_PROTECTOR void z_tls_copy(char *dest)
++{
++	size_t slots = z_tls_slots_size();
++
++	z_tls_copy_kernel(dest);
++	if (slots != 0) {
++		memset(dest + z_tls_slots_start(), 0, slots);
++	}
++}
++
++#if CONFIG_THREAD_LOCAL_STORAGE_SLOTS > 0
++/* where the slots begin, relative to the thread pointer, in the current process's threads */
++ptrdiff_t arch_tls_slots_offset(void);
++#endif
++
++#endif /* CONFIG_THREAD_LOCAL_STORAGE */
++
+ #endif /* ZEPHYR_KERNEL_INCLUDE_KERNEL_TLS_H_ */
+diff --git a/kernel/process.c b/kernel/process.c
+--- a/kernel/process.c
++++ b/kernel/process.c
+@@ -71,11 +71,16 @@ static struct k_session z_session_reserved[RESERVED_NUM];
+ 	}
+ 
+ /* the fields every reserved process shares; parent/children/siblings differ */
++#ifdef CONFIG_THREAD_LOCAL_STORAGE
++#define RESERVED_TLS_SLOTS , .tls_slots = CONFIG_THREAD_LOCAL_STORAGE_SLOTS
++#else
++#define RESERVED_TLS_SLOTS
++#endif
+ #define RESERVED_PROCESS(i, proc)                                                                  \
+ 	.leader = (k_tid_t)&(proc), .threads = SYS_DLIST_STATIC_INIT(&(proc).threads),             \
+ 	.pgrp = &z_pgrp_reserved[i],                                                               \
+ 	.pgrp_node = {.next = &z_pgrp_reserved[i].members, .prev = &z_pgrp_reserved[i].members},   \
+-	.state = K_PROCESS_ACTIVE, .waitq = Z_WAIT_Q_INIT(&(proc).waitq)
++	.state = K_PROCESS_ACTIVE, .waitq = Z_WAIT_Q_INIT(&(proc).waitq) RESERVED_TLS_SLOTS
+ 
+ static struct k_session z_session_reserved[RESERVED_NUM] = {
+ 	RESERVED_SESSION(RESERVED_IDLE, z_proc_idle),
+@@ -249,6 +254,10 @@ void z_kernel_process_init_one(struct k_process *proc, struct k_process *parent)
+ 	sys_dlist_init(&proc->threads);
+ 	z_waitq_init(&proc->waitq);
+ 	proc->state = K_PROCESS_ACTIVE;
++#ifdef CONFIG_THREAD_LOCAL_STORAGE
++	/* the slots are the parent's, as every thread of the process carries them */
++	proc->tls_slots = (parent != NULL) ? parent->tls_slots : CONFIG_THREAD_LOCAL_STORAGE_SLOTS;
++#endif /* CONFIG_THREAD_LOCAL_STORAGE */
+ #ifdef CONFIG_USERSPACE
+ 	proc->perm_index = z_process_perm_index_alloc();
+ #endif /* CONFIG_USERSPACE */
+diff --git a/kernel/thread.c b/kernel/thread.c
+--- a/kernel/thread.c
++++ b/kernel/thread.c
+@@ -22,6 +22,7 @@
+ #include <timeout_q.h>
+ #include <zephyr/internal/syscall_handler.h>
+ #include <kernel_internal.h>
++#include <kernel_tls.h>
+ #include <kswap.h>
+ #include <zephyr/init.h>
+ #include <zephyr/tracing/tracing.h>
+@@ -536,6 +537,30 @@ static void thread_tls_current_set(struct k_thread *thread)
+ 	ARG_UNUSED(thread);
+ #endif /* CONFIG_CURRENT_THREAD_USE_TLS */
+ }
++
++#ifdef CONFIG_USERSPACE
++/*
++ * The block made over at the top of the user stack: the kernel's data is
++ * copied afresh, the slots for code loaded at run time carry across, from
++ * the old block, which the new one may overlay.
++ */
++static void thread_tls_remake(void)
++{
++#if CONFIG_THREAD_LOCAL_STORAGE_SLOTS > 0
++	uintptr_t slots[CONFIG_THREAD_LOCAL_STORAGE_SLOTS];
++	size_t size = z_tls_slots_size();
++
++	__ASSERT(size <= sizeof(slots), "more slots than configured");
++	memcpy(slots, (const char *)_current->tls + arch_tls_slots_offset(), size);
++#endif /* CONFIG_THREAD_LOCAL_STORAGE_SLOTS */
++	arch_tls_stack_setup(_current,
++			     (char *)(_current->stack_info.start + _current->stack_info.size));
++#if CONFIG_THREAD_LOCAL_STORAGE_SLOTS > 0
++	memcpy((char *)_current->tls + arch_tls_slots_offset(), slots, size);
++#endif /* CONFIG_THREAD_LOCAL_STORAGE_SLOTS */
++	thread_tls_current_set(_current);
++}
++#endif /* CONFIG_USERSPACE */
+ #endif /* CONFIG_THREAD_LOCAL_STORAGE */
+ 
+ /*
+@@ -1306,10 +1331,7 @@ FUNC_NORETURN void k_thread_user_mode_enter(k_thread_entry_t entry,
+ 	       sizeof(struct _thread_userspace_local_data));
+ #endif /* CONFIG_THREAD_USERSPACE_LOCAL_DATA */
+ #ifdef CONFIG_THREAD_LOCAL_STORAGE
+-	arch_tls_stack_setup(_current,
+-			     (char *)(_current->stack_info.start +
+-				      _current->stack_info.size));
+-	thread_tls_current_set(_current);
++	thread_tls_remake();
+ #endif /* CONFIG_THREAD_LOCAL_STORAGE */
+ 	arch_user_mode_enter(entry, p1, p2, p3);
+ #else
+@@ -1332,9 +1354,7 @@ FUNC_NORETURN void z_thread_user_mode_restart(k_thread_entry_t entry, void *p1,
+ 	memset(_current->userspace_local_data, 0, sizeof(struct _thread_userspace_local_data));
+ #endif /* CONFIG_THREAD_USERSPACE_LOCAL_DATA */
+ #ifdef CONFIG_THREAD_LOCAL_STORAGE
+-	arch_tls_stack_setup(_current,
+-			     (char *)(_current->stack_info.start + _current->stack_info.size));
+-	thread_tls_current_set(_current);
++	thread_tls_remake();
+ #endif /* CONFIG_THREAD_LOCAL_STORAGE */
+ 	arch_user_mode_restart(entry, p1, p2, p3);
+ }
