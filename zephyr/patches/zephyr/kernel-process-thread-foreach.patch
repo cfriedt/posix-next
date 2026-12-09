@@ -1,0 +1,38 @@
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+index d2a2ae41de2..18b7a9a9357 100644
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -336,6 +336,10 @@ struct z_llext_dl_exec {
+ 	uint16_t phent;
+ };
+ 
++/* @a fn on every live thread of @a proc, under the process lock: brief, and no blocking */
++void z_process_thread_foreach(struct k_process *proc, void (*fn)(struct k_thread *thread, void *data),
++			      void *data);
++
+ #ifdef CONFIG_LLEXT_DL
+ /* the shared objects of a process being reaped: buried, unmapped before the next open */
+ void z_llext_dl_release(struct k_process *proc);
+diff --git a/kernel/process.c b/kernel/process.c
+index 83c1f319a36..6c6c1230888 100644
+--- a/kernel/process.c
++++ b/kernel/process.c
+@@ -247,6 +247,18 @@ static struct k_process *process_ctx_resolve_locked(k_pid_t pid)
+ 	return NULL;
+ }
+ 
++void z_process_thread_foreach(struct k_process *proc, void (*fn)(struct k_thread *thread, void *data),
++			      void *data)
++{
++	K_SPINLOCK(&process_lock) {
++		struct k_thread *t;
++
++		SYS_DLIST_FOR_EACH_CONTAINER(&proc->threads, t, process_node) {
++			fn(t, data);
++		}
++	}
++}
++
+ /* the caller holds process_lock (or is the single-threaded boot path) */
+ void z_kernel_process_init_one(struct k_process *proc, struct k_process *parent)
+ {
