@@ -1,0 +1,153 @@
+diff --git a/include/zephyr/llext/dynamic.h b/include/zephyr/llext/dynamic.h
+index c1b1e6a2acd..f815d4aeccd 100644
+--- a/include/zephyr/llext/dynamic.h
++++ b/include/zephyr/llext/dynamic.h
+@@ -35,6 +35,8 @@ enum llext_dyn_reloc_kind {
+ 	LLEXT_DYN_RELOC_SYMBOL,
+ 	/** The address of the symbol, in a procedure linkage table slot */
+ 	LLEXT_DYN_RELOC_JUMP_SLOT,
++	/** The symbol's offset from the thread pointer plus the addend: a thread-local variable */
++	LLEXT_DYN_RELOC_TPREL,
+ 	/** Not a relocation of a position-independent object bound at load time */
+ 	LLEXT_DYN_RELOC_UNSUPPORTED,
+ };
+@@ -94,6 +96,11 @@ struct llext_dyn {
+ 	/** PT_INTERP string: file offset and length including the terminating NUL; 0 when none */
+ 	elf_word interp_offset;
+ 	elf_word interp_len;
++	/** The thread-local segment (PT_TLS): where its image is, its size in a thread, its alignment; memsz 0 without */
++	elf_addr tls_vaddr;
++	elf_word tls_filesz;
++	elf_word tls_memsz;
++	elf_word tls_align;
+ 	/** Dynamic symbols, with their count */
+ 	elf_sym_t *syms;
+ 	elf_word nsyms;
+@@ -133,7 +140,7 @@ struct llext_dyn {
+  * dynamic relocation once. The object must be ET_DYN of this machine and
+  * class, position-independent (no DT_TEXTREL), with page-congruent,
+  * ascending, non-overlapping PT_LOAD segments, none both writable and
+- * executable, no PT_TLS and no executable PT_GNU_STACK; relocations must
++ * executable, one PT_TLS at most and no executable PT_GNU_STACK; relocations must
+  * write into a file-backed writable segment, name a symbol in range and be
+  * of a kind the architecture classifies.
+  *
+diff --git a/subsys/llext/llext_dynamic.c b/subsys/llext/llext_dynamic.c
+index 143c03b6b9a..1634d877b31 100644
+--- a/subsys/llext/llext_dynamic.c
++++ b/subsys/llext/llext_dynamic.c
+@@ -379,7 +379,17 @@ static int dyn_parse_phdrs(struct llext_loader *ldr, size_t file_size, struct ll
+ 			}
+ 			break;
+ 		case PT_TLS:
+-			return -ENOEXEC;
++			/* one, its image inside a loaded segment, sized and aligned as a block */
++			if ((dyn->tls_memsz != 0) || (ph.p_memsz == 0) ||
++			    (ph.p_filesz > ph.p_memsz) || (ph.p_align == 0) ||
++			    ((ph.p_align & (ph.p_align - 1)) != 0)) {
++				return -ENOEXEC;
++			}
++			dyn->tls_vaddr = ph.p_vaddr;
++			dyn->tls_filesz = ph.p_filesz;
++			dyn->tls_memsz = ph.p_memsz;
++			dyn->tls_align = ph.p_align;
++			break;
+ 		default:
+ 			break;
+ 		}
+@@ -817,6 +827,12 @@ static int dyn_parse_relocs(struct llext_loader *ldr, struct llext_dyn *dyn,
+ 				return -ENOEXEC;
+ 			}
+ 			break;
++		case LLEXT_DYN_RELOC_TPREL:
++			/* a thread-local variable of this object, named or by its offset alone */
++			if ((rel.sym >= dyn->nsyms) || (dyn->tls_memsz == 0)) {
++				return -ENOEXEC;
++			}
++			break;
+ 		default:
+ 			return -ENOEXEC;
+ 		}
+diff --git a/tests/subsys/llext/dynamic/CMakeLists.txt b/tests/subsys/llext/dynamic/CMakeLists.txt
+index f07eaa752a6..6193579f4ec 100644
+--- a/tests/subsys/llext/dynamic/CMakeLists.txt
++++ b/tests/subsys/llext/dynamic/CMakeLists.txt
+@@ -26,6 +26,14 @@ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libdep.so
+   ${ZEPHYR_BINARY_DIR}/include/generated/libdep.inc)
+ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libuser.so
+   ${ZEPHYR_BINARY_DIR}/include/generated/libuser.inc)
++# A thread-local variable: a PT_TLS segment.
++add_llext_target(libtls
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libtls.so
++  SOURCES ${PROJECT_SOURCE_DIR}/src/libtls.c
++  TYPE    SHARED
++)
++generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/libtls.so
++  ${ZEPHYR_BINARY_DIR}/include/generated/libtls.inc)
+ 
+ # Malformed variants of libuser.so, one per thing the parser must refuse.
+ set(bad_elf_inc ${ZEPHYR_BINARY_DIR}/include/generated/bad_elf.inc)
+diff --git a/tests/subsys/llext/dynamic/src/libtls.c b/tests/subsys/llext/dynamic/src/libtls.c
+new file mode 100644
+index 00000000000..c6724522f15
+--- /dev/null
++++ b/tests/subsys/llext/dynamic/src/libtls.c
+@@ -0,0 +1,13 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* a thread-local variable the parser sees as a PT_TLS segment; nothing here refers to it */
++__thread int tls_counter = 7;
++
++int tls_plain(int a)
++{
++	return a + 1;
++}
+diff --git a/tests/subsys/llext/dynamic/src/main.c b/tests/subsys/llext/dynamic/src/main.c
+index de2228db02b..85f3f8654e1 100644
+--- a/tests/subsys/llext/dynamic/src/main.c
++++ b/tests/subsys/llext/dynamic/src/main.c
+@@ -29,6 +29,10 @@ static const uint8_t libuser_so[] __aligned(8) = {
+ #include "libuser.inc"
+ };
+ 
++static const uint8_t libtls_so[] __aligned(8) = {
++#include "libtls.inc"
++};
++
+ #include "bad_elf.inc"
+ 
+ struct bad_elf {
+@@ -85,6 +89,7 @@ static void parse_corpus_shape(void)
+ /* what the parser reads off a well-formed object */
+ static void parse_good(void)
+ {
++	const elf_sym_t *sym;
+ 	struct llext_dyn dyn;
+ 	bool text = false;
+ 	bool data = false;
+@@ -125,6 +130,21 @@ static void parse_good(void)
+ 	zassert_str_equal(llext_dyn_str(&dyn, dyn.needed[0]), "libdep.so");
+ 	zassert_str_equal(llext_dyn_str(&dyn, dyn.soname), "libuser.so");
+ 	zassert_true(dyn.jmprel_count > 0, "no PLT relocations");
++	zassert_equal(dyn.tls_memsz, 0, "a thread-local segment where there is none");
++	llext_dyn_free(&dyn);
++
++	/* a thread-local segment: its image in a loaded segment, its size and alignment as a block */
++	parse_ok(libtls_so, sizeof(libtls_so), &dyn);
++	zassert_equal(dyn.tls_memsz, sizeof(int));
++	zassert_equal(dyn.tls_filesz, sizeof(int));
++	zassert_true((dyn.tls_align >= sizeof(int)) && ((dyn.tls_align & (dyn.tls_align - 1)) == 0),
++		     "alignment %u", (unsigned int)dyn.tls_align);
++	zassert_not_null(llext_dyn_segment(&dyn, dyn.tls_vaddr, dyn.tls_filesz));
++	sym = llext_dyn_sym(&dyn, "tls_counter");
++	zassert_not_null(sym);
++	/* a thread-local symbol's value is its offset in the segment */
++	zassert_equal(ELF_ST_TYPE(sym->st_info), STT_TLS);
++	zassert_true(sym->st_value < dyn.tls_memsz);
+ 	llext_dyn_free(&dyn);
+ }
+ 
