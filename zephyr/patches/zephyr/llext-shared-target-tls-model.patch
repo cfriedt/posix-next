@@ -1,0 +1,44 @@
+diff --git a/cmake/modules/extensions.cmake b/cmake/modules/extensions.cmake
+--- a/cmake/modules/extensions.cmake
++++ b/cmake/modules/extensions.cmake
+@@ -7171,7 +7171,7 @@ to compile and link an llext.
+    ``TYPE`` selects the ELF type of this target, overriding the build-wide
+    :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_OBJECT` / :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_RELOCATABLE`
+    / :kconfig:option:`CONFIG_LLEXT_TYPE_ELF_SHAREDLIB` choice. ``TYPE SHARED`` produces a
+-   position-independent shared object (``-fPIC``, ``-shared``, ``-z now``, ``-z relro``, ``-z text``,
++   position-independent shared object (``-fPIC``, ``-ftls-model=initial-exec``, ``-shared``, ``-z now``, ``-z relro``, ``-z text``,
+    SysV hash table) whose text carries no relocations, as a dynamic linker expects; ``SONAME`` sets
+    its ``DT_SONAME`` (default: the output file name), ``INTERP`` names its program interpreter
+    (``PT_INTERP``, for an executable a dynamic linker in user mode starts), ``ENTRY`` its entry
+@@ -7264,6 +7264,7 @@ function(add_llext_target target_name)
+   # Compile the source file using current Zephyr settings but a different
+   # set of flags to obtain the desired llext object type.
+   set(llext_lib_target ${target_name}_llext_lib)
++  set(llext_tls_model)
+   if(llext_type STREQUAL "OBJECT")
+ 
+     # Create an object library to compile the source file
+@@ -7357,6 +7358,15 @@ function(add_llext_target target_name)
+     )
+     set(llext_lib_output $<TARGET_FILE:${llext_lib_target}>)
+     target_compile_options(${llext_lib_target} PRIVATE -fPIC)
++    # initial-exec: thread-local variables through a GOT slot holding a
++    # thread-pointer-relative offset, which the loaders bind at load time;
++    # after the kernel's flags, whose local-exec would otherwise win
++    set(llext_tls_model -ftls-model=initial-exec)
++    if(CONFIG_ARM AND "${COMPILER}" STREQUAL "clang")
++      # a position-independent call goes through the PLT; clang's long call
++      # would load the callee's absolute address instead
++      list(APPEND llext_tls_model -mno-long-calls)
++    endif()
+ 
+     # The bare-metal GNU linkers of the SDK are uneven here: the x86_64
+     # driver drops -shared (so it is passed to the linker directly), the
+@@ -7427,6 +7437,7 @@ function(add_llext_target target_name)
+   target_compile_options(${llext_lib_target} PRIVATE
+     ${zephyr_filtered_flags}
+     ${LLEXT_APPEND_FLAGS}
++    ${llext_tls_model}
+   )
+   target_include_directories(${llext_lib_target} PRIVATE
+     $<TARGET_PROPERTY:zephyr_interface,INTERFACE_INCLUDE_DIRECTORIES>
