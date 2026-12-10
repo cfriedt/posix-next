@@ -550,6 +550,10 @@ script's path and the script's own arguments after ``argv[0]``, as Linux builds 
 line is read up to 128 bytes. An interpreter that is itself a script is not followed. A file
 that is neither an image nor a script fails with ``ENOEXEC``, which a shell takes as its cue to
 run the file as a script itself; a script whose interpreter is missing fails with ``ENOENT``.
+A file some descriptor has open for writing is not run (``ETXTBSY``), and an image's file is
+neither opened for writing nor truncated while a process runs it
+(:kconfig:option:`CONFIG_ZVFS_TEXT_BUSY`), as on Linux; the shared objects a process has open
+are not held.
 
 Either way :c:func:`execve` replaces the image in place: it aborts every
 other member thread with ``k_process_prune()`` and continues on the calling
