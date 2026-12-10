@@ -1,0 +1,54 @@
+diff --git a/arch/arm/core/elf.c b/arch/arm/core/elf.c
+index d3607a182c2..8783714b9be 100644
+--- a/arch/arm/core/elf.c
++++ b/arch/arm/core/elf.c
+@@ -43,6 +43,7 @@ LOG_MODULE_REGISTER(elf, CONFIG_LLEXT_LOG_LEVEL);
+ #define R_ARM_THM_MOVW_PREL_NC 49
+ #define R_ARM_THM_MOVT_PREL    50
+ 
++#define R_ARM_TLS_TPOFF32    19
+ #define R_ARM_TLS_LE32       108
+ 
+ #define OPCODE2ARMMEM(x) ((uint32_t)(x))
+@@ -588,6 +589,8 @@ enum llext_dyn_reloc_kind arch_elf_dyn_reloc_kind(elf_word type)
+ 		return LLEXT_DYN_RELOC_SYMBOL;
+ 	case R_ARM_JUMP_SLOT:
+ 		return LLEXT_DYN_RELOC_JUMP_SLOT;
++	case R_ARM_TLS_TPOFF32:
++		return LLEXT_DYN_RELOC_TPREL;
+ 	case R_ARM_RELATIVE:
+ 		return LLEXT_DYN_RELOC_RELATIVE;
+ 	default:
+diff --git a/arch/arm/core/tls.c b/arch/arm/core/tls.c
+index 04572a5a43f..c4af8218384 100644
+--- a/arch/arm/core/tls.c
++++ b/arch/arm/core/tls.c
+@@ -58,3 +58,11 @@ size_t arch_tls_stack_setup(struct k_thread *new_thread, char *stack_ptr)
+ 
+ 	return (z_tls_data_size() + toolchain_tls_size);
+ }
++
++#if CONFIG_THREAD_LOCAL_STORAGE_SLOTS > 0
++ptrdiff_t arch_tls_slots_offset(void)
++{
++	/* the toolchain's two-word control block at the thread pointer, then the kernel's data */
++	return (ptrdiff_t)(2 * sizeof(uintptr_t) + z_tls_slots_start());
++}
++#endif /* CONFIG_THREAD_LOCAL_STORAGE_SLOTS */
+diff --git a/subsys/llext/llext_export.c b/subsys/llext/llext_export.c
+index 4e4e3943ee2..28a4999794c 100644
+--- a/subsys/llext/llext_export.c
++++ b/subsys/llext/llext_export.c
+@@ -57,6 +57,12 @@ EXPORT_GROUP_SYMBOL(LIBC, __aeabi_memclr4);
+ EXPORT_GROUP_SYMBOL(LIBC, __aeabi_memclr8);
+ #endif /* CONFIG_ARM && !CONFIG_CPU_AARCH32_CORTEX_R */
+ 
++#if defined(CONFIG_ARM) && defined(CONFIG_THREAD_LOCAL_STORAGE)
++/* Arm code reads its thread pointer through this EABI function, not a register */
++extern void __aeabi_read_tp(void);
++EXPORT_SYMBOL(__aeabi_read_tp);
++#endif /* CONFIG_ARM && CONFIG_THREAD_LOCAL_STORAGE */
++
+ /* These symbols are used if CCAC is given the flag -Os */
+ #ifdef __CCAC__
+ extern void __ac_mc_va(void);
