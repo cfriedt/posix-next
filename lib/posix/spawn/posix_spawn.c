@@ -158,6 +158,8 @@ int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *
 				return ENAMETOOLONG;
 			case -EACCES:
 				return EACCES;
+			case -ETXTBSY:
+				return ETXTBSY;
 			default:
 				return ENOENT;
 			}
