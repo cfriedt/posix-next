@@ -1,0 +1,583 @@
+diff --git a/doc/services/zvfs/index.rst b/doc/services/zvfs/index.rst
+--- a/doc/services/zvfs/index.rst
++++ b/doc/services/zvfs/index.rst
+@@ -67,6 +67,14 @@ Shared pages
+    mapping with no access, replacing that part of it; the reservation's range is
+    released when the last mapping placed in it is unmapped.
+ 
++Running executables
++   With :kconfig:option:`CONFIG_ZVFS_TEXT_BUSY` a regular file is held from its
++   load as a process's image (``sys_exec_load()``) until that process, and every
++   process forked from it, has exited or replaced the image: opening it for
++   writing or truncating it fails with ``ETXTBSY``, and so does loading a file
++   that a descriptor has open for writing, as on Linux. The objects a process
++   loads into itself are not held.
++
+ Modified pages
+    With :kconfig:option:`CONFIG_ZVFS_MMAP_DIRTY_TRACK`, on an MMU that offers
+    write faults to the kernel, the pages of a shared writable file mapping
+diff --git a/include/zephyr/kernel/process.h b/include/zephyr/kernel/process.h
+--- a/include/zephyr/kernel/process.h
++++ b/include/zephyr/kernel/process.h
+@@ -299,6 +299,14 @@ struct k_process {
+ 	void *state_area;
+ 	/** Size of the private per-process state area */
+ 	size_t state_area_size;
++#ifdef CONFIG_ZVFS_TEXT_BUSY
++	/** Identity of the file behind the image, held against writers (system layer) */
++	uint64_t text_ino;
++	/** Identity of the file behind the pending image (system layer) */
++	uint64_t text_next_ino;
++	uint32_t text_dev;
++	uint32_t text_next_dev;
++#endif /* CONFIG_ZVFS_TEXT_BUSY */
+ #endif /* CONFIG_SYS_PROCESS_EXEC */
+ 	/** @endcond */
+ };
+diff --git a/include/zephyr/sys/internal/fdtable_priv.h b/include/zephyr/sys/internal/fdtable_priv.h
+--- a/include/zephyr/sys/internal/fdtable_priv.h
++++ b/include/zephyr/sys/internal/fdtable_priv.h
+@@ -116,6 +116,53 @@ static inline void z_zvfs_mmap_written(uint32_t dev, uint64_t ino)
+ }
+ #endif /* CONFIG_ZVFS_PAGE_CACHE_RETAIN */
+ 
++#ifdef CONFIG_ZVFS_TEXT_BUSY
++/* a descriptor opens the file for writing; -ETXTBSY while a process has it as its image */
++int z_zvfs_text_write_get(uint32_t dev, uint64_t ino);
++void z_zvfs_text_write_put(uint32_t dev, uint64_t ino);
++/*
++ * A process takes the file at @a path as its image, its identity returned;
++ * -ETXTBSY while a descriptor has it open for writing. One more process
++ * shares a held image through z_zvfs_text_exec_share(); each puts it back.
++ */
++int z_zvfs_text_exec_get(const char *path, uint32_t *dev, uint64_t *ino);
++void z_zvfs_text_exec_share(uint32_t dev, uint64_t ino);
++void z_zvfs_text_exec_put(uint32_t dev, uint64_t ino);
++#else
++static inline int z_zvfs_text_write_get(uint32_t dev, uint64_t ino)
++{
++	ARG_UNUSED(dev);
++	ARG_UNUSED(ino);
++	return 0;
++}
++
++static inline void z_zvfs_text_write_put(uint32_t dev, uint64_t ino)
++{
++	ARG_UNUSED(dev);
++	ARG_UNUSED(ino);
++}
++
++static inline int z_zvfs_text_exec_get(const char *path, uint32_t *dev, uint64_t *ino)
++{
++	ARG_UNUSED(path);
++	*dev = 0;
++	*ino = 0;
++	return 0;
++}
++
++static inline void z_zvfs_text_exec_share(uint32_t dev, uint64_t ino)
++{
++	ARG_UNUSED(dev);
++	ARG_UNUSED(ino);
++}
++
++static inline void z_zvfs_text_exec_put(uint32_t dev, uint64_t ino)
++{
++	ARG_UNUSED(dev);
++	ARG_UNUSED(ino);
++}
++#endif /* CONFIG_ZVFS_TEXT_BUSY */
++
+ #ifdef CONFIG_ZVFS_MMAP_PLACED
+ struct k_mem_domain;
+ /*
+diff --git a/lib/os/process.c b/lib/os/process.c
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -817,6 +817,84 @@ SYS_INIT(process_sys_init, PRE_KERNEL_1, 1);
+  * (per-domain page tables mapping fresh frames at the caller's addresses),
+  * there is nothing to duplicate onto.
+  */
++#ifdef CONFIG_ZVFS_TEXT_BUSY
++static inline void exec_text_put(uint32_t *dev, uint64_t *ino)
++{
++	if (*ino != 0) {
++		z_zvfs_text_exec_put(*dev, *ino);
++		*dev = 0;
++		*ino = 0;
++	}
++}
++
++/* the loaded file is the child's image, or the caller's pending one in place of any before */
++static inline __maybe_unused void exec_text_set(struct k_process *proc, bool pending,
++						 uint32_t dev, uint64_t ino)
++{
++	if (pending) {
++		exec_text_put(&proc->text_next_dev, &proc->text_next_ino);
++		proc->text_next_dev = dev;
++		proc->text_next_ino = ino;
++	} else {
++		proc->text_dev = dev;
++		proc->text_ino = ino;
++	}
++}
++
++/* the pending image is the process's */
++static inline __maybe_unused void exec_text_switch(struct k_process *proc)
++{
++	exec_text_put(&proc->text_dev, &proc->text_ino);
++	proc->text_dev = proc->text_next_dev;
++	proc->text_ino = proc->text_next_ino;
++	proc->text_next_dev = 0;
++	proc->text_next_ino = 0;
++}
++
++static inline __maybe_unused void exec_text_drop(struct k_process *proc)
++{
++	exec_text_put(&proc->text_dev, &proc->text_ino);
++	exec_text_put(&proc->text_next_dev, &proc->text_next_ino);
++}
++
++/* a forked child runs its parent's image */
++static inline __maybe_unused void exec_text_inherit(struct k_process *child,
++						     const struct k_process *parent)
++{
++	if (parent->text_ino != 0) {
++		child->text_dev = parent->text_dev;
++		child->text_ino = parent->text_ino;
++		z_zvfs_text_exec_share(child->text_dev, child->text_ino);
++	}
++}
++#else
++static inline __maybe_unused void exec_text_set(struct k_process *proc, bool pending,
++						 uint32_t dev, uint64_t ino)
++{
++	ARG_UNUSED(proc);
++	ARG_UNUSED(pending);
++	ARG_UNUSED(dev);
++	ARG_UNUSED(ino);
++}
++
++static inline __maybe_unused void exec_text_switch(struct k_process *proc)
++{
++	ARG_UNUSED(proc);
++}
++
++static inline __maybe_unused void exec_text_drop(struct k_process *proc)
++{
++	ARG_UNUSED(proc);
++}
++
++static inline __maybe_unused void exec_text_inherit(struct k_process *child,
++						     const struct k_process *parent)
++{
++	ARG_UNUSED(child);
++	ARG_UNUSED(parent);
++}
++#endif /* CONFIG_ZVFS_TEXT_BUSY */
++
+ #ifdef CONFIG_PROCESS_VM
+ #include <zephyr/kernel/mm.h>
+ #include <mmu.h>
+@@ -1247,6 +1325,7 @@ int z_sys_clone_vm_copy(const struct sys_clone_args *args, k_pid_t *child)
+ 		(void)z_process_record_free(proc);
+ 		return ret;
+ 	}
++	exec_text_inherit(proc, parent);
+ 
+ #ifdef CONFIG_SIGNAL
+ 	/* the fork model: the child inherits every parent disposition */
+@@ -1805,6 +1884,7 @@ void z_process_image_drop(struct k_process *proc)
+ 	proc->image_next = NULL;
+ 	proc->state_area = NULL;
+ 	proc->state_area_size = 0;
++	exec_text_drop(proc);
+ 	image_bury(ext);
+ 	image_bury(next);
+ }
+@@ -1885,39 +1965,20 @@ static struct k_mem_domain *process_next_domain(struct k_process *proc,
+ }
+ #endif /* CONFIG_USERSPACE */
+ 
+-int z_impl_sys_exec_load(k_pid_t child, const char *path)
++/* the load into @a proc: for its paused child @a child, or pending for the caller (@a blk NULL) */
++static int exec_load(k_tid_t child, struct k_process *proc, struct clone_argblock *blk,
++		     const char *path)
+ {
+ 	static atomic_t exec_instance;
+ 	struct llext_fs_loader fldr = LLEXT_FS_LOADER(path);
+ 	struct llext_load_param param = LLEXT_LOAD_PARAM_DEFAULT;
+ 	struct llext *ext = NULL;
+-	struct k_process *proc = child->process;
+-	struct clone_argblock *blk;
+ 	char name[LLEXT_MAX_NAME_LEN + 1];
+ 	char suffix[8];
+ 	const char *base;
+ 	const void *main_sym;
+ 	int ret;
+ 
+-	if (child == _current) {
+-		/* the caller's own next image, pending until sys_exec_start() */
+-		if (proc == NULL) {
+-			return -ESRCH;
+-		}
+-		blk = NULL;
+-	} else {
+-		/* a paused, argument-staged child of the caller that has no entry yet */
+-		if ((proc == NULL) || (proc->leader != child) ||
+-		    (proc->parent != _current->process) || (proc->args == NULL) ||
+-		    (proc->image != NULL) || !z_is_thread_prevented_from_running(child)) {
+-			return -ESRCH;
+-		}
+-		blk = proc->args;
+-		if ((blk->start.entry != NULL) || (blk->start.main != NULL)) {
+-			return -ESRCH;
+-		}
+-	}
+-
+ 	/*
+ 	 * Each load is a private instance named by the path's last component
+ 	 * plus an instance number: llext shares loaded extensions by name,
+@@ -2008,6 +2069,54 @@ int z_impl_sys_exec_load(k_pid_t child, const char *path)
+ 	return 0;
+ }
+ 
++int z_impl_sys_exec_load(k_pid_t child, const char *path)
++{
++	struct k_process *proc = child->process;
++	struct clone_argblock *blk;
++	uint32_t dev;
++	uint64_t ino;
++	int ret;
++
++	if (child == _current) {
++		/* the caller's own next image, pending until sys_exec_start() */
++		if (proc == NULL) {
++			return -ESRCH;
++		}
++		blk = NULL;
++	} else {
++		/* a paused, argument-staged child of the caller that has no entry yet */
++		if ((proc == NULL) || (proc->leader != child) ||
++		    (proc->parent != _current->process) || (proc->args == NULL) ||
++		    (proc->image != NULL) || !z_is_thread_prevented_from_running(child)) {
++			return -ESRCH;
++		}
++		blk = proc->args;
++		if ((blk->start.entry != NULL) || (blk->start.main != NULL)) {
++			return -ESRCH;
++		}
++	}
++
++	/* the file is a process's image from here on: no descriptor opens it for writing */
++	ret = z_zvfs_text_exec_get(path, &dev, &ino);
++	if ((ret == -ETXTBSY) || (ret == -ENOMEM)) {
++		return ret;
++	}
++	if (ret < 0) {
++		/* a path that does not resolve: the load says why */
++		ino = 0;
++	}
++	ret = exec_load(child, proc, blk, path);
++	if (ret < 0) {
++		if (ino != 0) {
++			z_zvfs_text_exec_put(dev, ino);
++		}
++		return ret;
++	}
++	exec_text_set(proc, blk == NULL, dev, ino);
++
++	return 0;
++}
++
+ #ifdef CONFIG_USERSPACE
+ static inline int z_vrfy_sys_exec_load(k_pid_t child, const char *path)
+ {
+@@ -2137,6 +2246,7 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 
+ 		proc->image = proc->image_next;
+ 		proc->image_next = NULL;
++		exec_text_switch(proc);
+ 		process_state_from_image(proc, proc->image);
+ #ifdef CONFIG_USERSPACE
+ 		if (proc->domain_next != NULL) {
+diff --git a/lib/os/zvfs/CMakeLists.txt b/lib/os/zvfs/CMakeLists.txt
+--- a/lib/os/zvfs/CMakeLists.txt
++++ b/lib/os/zvfs/CMakeLists.txt
+@@ -32,3 +32,4 @@ zephyr_library_include_directories(
+   ${ZEPHYR_BASE}/kernel/include
+   ${ARCH_DIR}/${ARCH}/include
+ )
++zephyr_library_sources_ifdef(CONFIG_ZVFS_TEXT_BUSY zvfs_text_busy.c)
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -132,6 +132,18 @@ config ZVFS_UNLINK_ON_CLOSE_MAX
+ 	  Maximum open file descriptions concurrently marked for removal on
+ 	  their final close.
+ 
++config ZVFS_TEXT_BUSY
++	bool "Refuse to write a running executable, or to run a file open for writing"
++	depends on ZVFS_FS && SYS_PROCESS_EXEC
++	help
++	  A regular file is held from its load as a process's image
++	  (sys_exec_load()) until that process, and every process forked from
++	  it, has exited or replaced the image: opening it for writing or
++	  truncating it fails with ETXTBSY, and so does loading a file that a
++	  descriptor has open for writing, as on Linux. The objects a process
++	  loads into itself are not held. Selected by the consumers that give
++	  their programs those semantics.
++
+ config ZVFS_OPEN_ADD_SIZE_FS
+ 	int
+ 	depends on ZVFS_FS
+diff --git a/lib/os/zvfs/zvfs_fs.c b/lib/os/zvfs/zvfs_fs.c
+--- a/lib/os/zvfs/zvfs_fs.c
++++ b/lib/os/zvfs/zvfs_fs.c
+@@ -28,6 +28,7 @@
+ #include <zephyr/sys/fdtable.h>
+ #include <zephyr/sys/zvfs_fs.h>
+ 
++#include <zephyr/sys/internal/fdtable_priv.h>
+ #include "zvfs_fs_priv.h"
+ 
+ static struct zvfs_fs_desc desc_array[CONFIG_ZVFS_FS_DESC_MAX];
+@@ -86,6 +87,17 @@ static int posix_mode_to_zephyr(int mf)
+ 	return mode;
+ }
+ 
++/* a descriptor open for writing, no longer: the file can be run again */
++static void fs_text_put(const char *path, int flags)
++{
++	if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY) && ((flags & ZVFS_O_ACCMODE) != ZVFS_O_RDONLY)) {
++		struct zvfs_stat st;
++
++		zvfs_fs_identity(path, &st);
++		z_zvfs_text_write_put(st.dev, st.ino);
++	}
++}
++
+ int z_impl_zvfs_open(const char *name, int flags, int mode)
+ {
+ 	int rc, fd;
+@@ -171,8 +183,19 @@ int z_impl_zvfs_open(const char *name, int flags, int mode)
+ 		}
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY) && ((flags & ZVFS_O_ACCMODE) != ZVFS_O_RDONLY)) {
++		struct zvfs_stat st;
++
++		/* not while a process runs the file */
++		zvfs_fs_identity(name, &st);
++		rc = z_zvfs_text_write_get(st.dev, st.ino);
++		if (rc < 0) {
++			goto out_err;
++		}
++	}
+ 	rc = fs_open(&ptr->file, name, zmode);
+ 	if (rc < 0) {
++		fs_text_put(name, flags);
+ 		goto out_err;
+ 	}
+ 	if ((flags & ZVFS_O_ACCMODE) != ZVFS_O_RDONLY) {
+@@ -352,6 +375,7 @@ static int fs_close_vmeth(void *obj)
+ 	int rc;
+ 
+ 	rc = fs_close(&ptr->file);
++	fs_text_put(ptr->path, ptr->flags);
+ 	zvfs_record_lock_drop_obj(ptr);
+ 	zvfs_fs_desc_free(ptr);
+ 
+diff --git a/lib/os/zvfs/zvfs_path.c b/lib/os/zvfs/zvfs_path.c
+--- a/lib/os/zvfs/zvfs_path.c
++++ b/lib/os/zvfs/zvfs_path.c
+@@ -499,6 +499,7 @@ int z_impl_zvfs_truncate(const char *path, off_t length)
+ 	int res;
+ 	int close_res;
+ 	struct zvfs_fs_desc *ptr;
++	struct zvfs_stat st;
+ 
+ 	if (length < 0) {
+ 		errno = EINVAL;
+@@ -513,9 +514,20 @@ int z_impl_zvfs_truncate(const char *path, off_t length)
+ 		return -1;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY)) {
++		/* not while a process runs the file */
++		zvfs_fs_identity(r, &st);
++		res = z_zvfs_text_write_get(st.dev, st.ino);
++		if (res < 0) {
++			return zvfs_err(res);
++		}
++	}
+ 	/* struct fs_file_t is too large for the privileged stack */
+ 	ptr = zvfs_fs_desc_alloc(false);
+ 	if (ptr == NULL) {
++		if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY)) {
++			z_zvfs_text_write_put(st.dev, st.ino);
++		}
+ 		errno = EMFILE;
+ 		return -1;
+ 	}
+@@ -525,6 +537,9 @@ int z_impl_zvfs_truncate(const char *path, off_t length)
+ 	res = fs_open(&ptr->file, r, FS_O_WRITE);
+ 	if (res < 0) {
+ 		zvfs_fs_desc_free(ptr);
++		if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY)) {
++			z_zvfs_text_write_put(st.dev, st.ino);
++		}
+ 		return zvfs_err(res);
+ 	}
+ 
+@@ -534,6 +549,9 @@ int z_impl_zvfs_truncate(const char *path, off_t length)
+ 	if (res == 0) {
+ 		zvfs_fs_written(r);
+ 	}
++	if (IS_ENABLED(CONFIG_ZVFS_TEXT_BUSY)) {
++		z_zvfs_text_write_put(st.dev, st.ino);
++	}
+ 
+ 	if (res == 0) {
+ 		res = close_res;
+diff --git a/lib/os/zvfs/zvfs_text_busy.c b/lib/os/zvfs/zvfs_text_busy.c
+new file mode 100644
+--- /dev/null
++++ b/lib/os/zvfs/zvfs_text_busy.c
+@@ -0,0 +1,136 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include <errno.h>
++#include <stdint.h>
++#include <zephyr/kernel.h>
++#include <zephyr/spinlock.h>
++#include <zephyr/sys/dlist.h>
++#include <zephyr/sys/internal/fdtable_priv.h>
++#include <zephyr/sys/zvfs.h>
++
++#include "zvfs_fs_priv.h"
++
++/* a file some descriptor has open for writing, or that is a process's image */
++struct text {
++	sys_dnode_t node;
++	uint32_t dev;
++	uint64_t ino;
++	/* descriptors open for writing when positive, processes running it when negative */
++	int count;
++};
++
++static sys_dlist_t texts = SYS_DLIST_STATIC_INIT(&texts);
++static struct k_spinlock lock;
++
++static struct text *text_find(uint32_t dev, uint64_t ino)
++{
++	struct text *t;
++
++	SYS_DLIST_FOR_EACH_CONTAINER(&texts, t, node) {
++		if ((t->dev == dev) && (t->ino == ino)) {
++			return t;
++		}
++	}
++
++	return NULL;
++}
++
++/* one more writer (@a exec false) or one more process (@a exec true), unless the other kind has it */
++static int text_get(uint32_t dev, uint64_t ino, bool exec)
++{
++	struct text *fresh = k_calloc(1, sizeof(*fresh));
++	struct text *t;
++	int ret = 0;
++
++	if (fresh == NULL) {
++		return -ENOMEM;
++	}
++	K_SPINLOCK(&lock) {
++		t = text_find(dev, ino);
++		if (t == NULL) {
++			t = fresh;
++			fresh = NULL;
++			t->dev = dev;
++			t->ino = ino;
++			sys_dlist_append(&texts, &t->node);
++		} else if (exec ? (t->count > 0) : (t->count < 0)) {
++			ret = -ETXTBSY;
++			K_SPINLOCK_BREAK;
++		}
++		t->count += exec ? -1 : 1;
++	}
++	k_free(fresh);
++
++	return ret;
++}
++
++static void text_put(uint32_t dev, uint64_t ino, bool exec)
++{
++	struct text *t;
++	struct text *gone = NULL;
++
++	K_SPINLOCK(&lock) {
++		t = text_find(dev, ino);
++		__ASSERT(t != NULL, "text %u:%llx not held", dev, (unsigned long long)ino);
++		if (t != NULL) {
++			t->count -= exec ? -1 : 1;
++			if (t->count == 0) {
++				sys_dlist_remove(&t->node);
++				gone = t;
++			}
++		}
++	}
++	k_free(gone);
++}
++
++int z_zvfs_text_write_get(uint32_t dev, uint64_t ino)
++{
++	return text_get(dev, ino, false);
++}
++
++void z_zvfs_text_write_put(uint32_t dev, uint64_t ino)
++{
++	text_put(dev, ino, false);
++}
++
++int z_zvfs_text_exec_get(const char *path, uint32_t *dev, uint64_t *ino)
++{
++	char r[CONFIG_ZVFS_PATH_MAX];
++	struct zvfs_stat st;
++	int ret;
++
++	ret = zvfs_resolve_path(path, r, sizeof(r));
++	if (ret < 0) {
++		return ret;
++	}
++	zvfs_fs_identity(r, &st);
++	ret = text_get(st.dev, st.ino, true);
++	if (ret == 0) {
++		*dev = st.dev;
++		*ino = st.ino;
++	}
++
++	return ret;
++}
++
++void z_zvfs_text_exec_put(uint32_t dev, uint64_t ino)
++{
++	text_put(dev, ino, true);
++}
++
++void z_zvfs_text_exec_share(uint32_t dev, uint64_t ino)
++{
++	struct text *t;
++
++	K_SPINLOCK(&lock) {
++		t = text_find(dev, ino);
++		__ASSERT(t != NULL, "text %u:%llx not held", dev, (unsigned long long)ino);
++		if (t != NULL) {
++			t->count--;
++		}
++	}
++}
