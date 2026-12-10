@@ -2156,7 +2156,9 @@ Interpreted executables
    ``MAP_FIXED`` mappings, and the kernel linker holds its instances only as mappings, in no
    scope. The linker exports the four POSIX names and the four native ones itself, so a program's
    references bind to it, and the kernel's exports come after the process's objects in every
-   lookup, as they do under the kernel linker.
+   lookup, as they do under the kernel linker. Thread-local storage is the linker's too: it allots
+   the slots, writes an object's image into the threads that exist and leaves the kernel the image
+   a new thread starts with, so a :c:func:`pthread_create` under it needs nothing more.
 
 Memory
    The page cache keeps every page resident, so it excludes demand paging; the memory locking
