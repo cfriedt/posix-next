@@ -1,0 +1,554 @@
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index 650f5ea26dd..3c11d3f26bc 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -238,7 +238,11 @@ destructors of the objects its reference was the last on, the newest object's
+ first, before they go; :c:func:`llext_dlerror` returns the text of the last
+ failure, once, per thread (:kconfig:option:`CONFIG_LLEXT_DLFCN_ERROR_MAX`
+ bytes), kept through calls that succeed. A process started through a program
+-interpreter binds these names to the interpreter, which exports them itself.
++interpreter binds these names to the interpreter, which exports them itself,
++and the interpreter does for thread-local storage what the kernel linker does:
++it allots the slots, writes an object's image into the threads that exist
++through ``sys_process_threads()`` and leaves the kernel the image a new thread
++starts with (``llext_dl_tls_image()``), the executable's own segment first.
+ 
+ An executable is a shared object that exports ``main()``: ``sys_exec_load()``
+ recognizes an ``ET_DYN`` file and loads it the same way, as the image of the
+diff --git a/lib/ldso/arch/arm64.h b/lib/ldso/arch/arm64.h
+index b5edb161dec..27bf0940400 100644
+--- a/lib/ldso/arch/arm64.h
++++ b/lib/ldso/arch/arm64.h
+@@ -12,6 +12,7 @@
+ #define LDSO_R_GLOB_DAT  1025 /* R_AARCH64_GLOB_DAT: S + A */
+ #define LDSO_R_JUMP_SLOT 1026 /* R_AARCH64_JUMP_SLOT: S + A */
+ #define LDSO_R_RELATIVE  1027 /* R_AARCH64_RELATIVE: B + A */
++#define LDSO_R_TPREL     1030 /* R_AARCH64_TLS_TPREL64: the thread-pointer offset of S + A */
+ 
+ #define LDSO_ENTRY_ASM                                                                             \
+ 	".text\n"                                                                                  \
+diff --git a/lib/ldso/arch/riscv.h b/lib/ldso/arch/riscv.h
+index 54a9bf5b4b1..99ff48f7214 100644
+--- a/lib/ldso/arch/riscv.h
++++ b/lib/ldso/arch/riscv.h
+@@ -16,6 +16,11 @@
+ #define LDSO_R_GLOB_DAT  LDSO_R_SYMBOL /* no separate GOT relocation type */
+ #define LDSO_R_JUMP_SLOT 5 /* R_RISCV_JUMP_SLOT: S */
+ #define LDSO_R_RELATIVE  3 /* R_RISCV_RELATIVE: B + A */
++#ifdef CONFIG_64BIT
++#define LDSO_R_TPREL     11 /* R_RISCV_TLS_TPREL64: the thread-pointer offset of S + A */
++#else
++#define LDSO_R_TPREL     10 /* R_RISCV_TLS_TPREL32 */
++#endif
+ 
+ #define LDSO_ENTRY_ASM                                                                             \
+ 	".text\n"                                                                                  \
+diff --git a/lib/ldso/arch/x86.h b/lib/ldso/arch/x86.h
+index ee1272d5dff..a176bfd2468 100644
+--- a/lib/ldso/arch/x86.h
++++ b/lib/ldso/arch/x86.h
+@@ -13,12 +13,14 @@
+ #define LDSO_R_GLOB_DAT  6 /* R_X86_64_GLOB_DAT: S */
+ #define LDSO_R_JUMP_SLOT 7 /* R_X86_64_JUMP_SLOT: S */
+ #define LDSO_R_RELATIVE  8 /* R_X86_64_RELATIVE: B + A */
++#define LDSO_R_TPREL     18 /* R_X86_64_TPOFF64: the thread-pointer offset of S + A */
+ #else
+ #define LDSO_R_NONE      0 /* R_386_NONE */
+ #define LDSO_R_SYMBOL    1 /* R_386_32 */
+ #define LDSO_R_GLOB_DAT  6 /* R_386_GLOB_DAT */
+ #define LDSO_R_JUMP_SLOT 7 /* R_386_JMP_SLOT */
+ #define LDSO_R_RELATIVE  8 /* R_386_RELATIVE */
++#define LDSO_R_TPREL     14 /* R_386_TLS_TPOFF */
+ #endif /* CONFIG_X86_64 */
+ 
+ /* the entry: the initial stack pointer to the bootstrap, as its argument */
+diff --git a/lib/ldso/ldso.c b/lib/ldso/ldso.c
+index f1e2322a5c6..691b40bd6dc 100644
+--- a/lib/ldso/ldso.c
++++ b/lib/ldso/ldso.c
+@@ -366,6 +366,126 @@ static bool closure_lookup(struct dso *root, const char *name, uintptr_t *addr)
+ 	return false;
+ }
+ 
++
++/*
++ * Thread-local storage: every thread of the process carries LDSO_TLS_WORDS
++ * words of slots at tls_offset from its thread pointer. An object with a
++ * PT_TLS segment is allotted a run of them, last in first out; its image is
++ * written into every thread that exists when it is bound, and the kernel
++ * writes tls_image, the slots as a new thread starts, into the threads made
++ * afterwards.
++ */
++static ptrdiff_t tls_offset;
++static size_t tls_words;
++static size_t tls_used;
++static uintptr_t tls_image[MAX(LDSO_TLS_WORDS, 1)];
++
++static int tls_allot(struct dso *d)
++{
++	size_t start, size;
++
++	if (d->tls_memsz == 0) {
++		return 0;
++	}
++	start = ROUND_UP(tls_used, d->tls_align);
++	size = ROUND_UP(d->tls_memsz, sizeof(uintptr_t));
++	if (start + size > tls_words * sizeof(uintptr_t)) {
++		error_set3(d->name, "no slots for its thread-local storage", NULL);
++		return -1;
++	}
++	d->tls_off = start;
++	d->flags |= DSO_TLS;
++	tls_used = start + size;
++
++	return 0;
++}
++
++/* the object's image into one thread's slots, @a slots */
++static void tls_write(const struct dso *d, char *slots)
++{
++	memcpy(slots + d->tls_off, (const void *)(d->base + d->tls_vaddr), d->tls_filesz);
++	memset(slots + d->tls_off + d->tls_filesz, 0, d->tls_memsz - d->tls_filesz);
++}
++
++/* the images of the objects bound since the last call, into every thread and the kernel's copy */
++static int tls_install_all(void)
++{
++	uintptr_t tps[LDSO_MAX_THREADS];
++	int n = -1;
++
++	for (struct dso *d = head; d != NULL; d = d->next) {
++		if (((d->flags & DSO_TLS) == 0) || ((d->flags & DSO_TLS_DONE) != 0)) {
++			continue;
++		}
++		if (n < 0) {
++			n = sys_process_threads(tps, ARRAY_SIZE(tps));
++			if ((n < 0) || (n > (int)ARRAY_SIZE(tps))) {
++				error_set3(d->name, "too many threads for its thread-local storage", NULL);
++				return -1;
++			}
++		}
++		tls_write(d, (char *)tls_image);
++		for (int i = 0; i < n; i++) {
++			tls_write(d, (char *)tps[i] + tls_offset);
++		}
++		d->flags |= DSO_TLS_DONE;
++	}
++	if ((n >= 0) && (sys_tls_image(tls_image, tls_words) != 0)) {
++		error_set3("ld.so", "cannot register the thread-local image", NULL);
++		return -1;
++	}
++
++	return 0;
++}
++
++/* the run goes back when it is the one allotted last; else it stays with nobody */
++static void tls_release(struct dso *d)
++{
++	size_t size = ROUND_UP(d->tls_memsz, sizeof(uintptr_t));
++
++	if ((d->flags & DSO_TLS) == 0) {
++		return;
++	}
++	d->flags &= ~(DSO_TLS | DSO_TLS_DONE);
++	if (d->tls_off + size == tls_used) {
++		tls_used = d->tls_off;
++		memset((char *)tls_image + d->tls_off, 0, size);
++		(void)sys_tls_image(tls_image, tls_words);
++	}
++}
++
++/* a thread-local symbol: the defining object and the symbol, global scope first, then the closure */
++static bool tls_lookup(struct dso *root, const char *name, const struct dso **def,
++		       const elf_sym_t **sym)
++{
++	struct dso *order[LDSO_MAX_DSO];
++	size_t n;
++
++	for (struct dso *d = head; d != NULL; d = d->next) {
++		if ((d->flags & DSO_GLOBAL) != 0) {
++			const elf_sym_t *s = dso_sym(d, name);
++
++			if ((s != NULL) && (ELF_ST_TYPE(s->st_info) == STT_TLS)) {
++				*def = d;
++				*sym = s;
++				return true;
++			}
++		}
++	}
++	n = closure(root, order, LDSO_MAX_DSO);
++	for (size_t i = 0; i < n; i++) {
++		const elf_sym_t *s = dso_sym(order[i], name);
++
++		if ((s != NULL) && (ELF_ST_TYPE(s->st_info) == STT_TLS)) {
++			*def = order[i];
++			*sym = s;
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ /* bind one object's relocations: the global scope first, then its own closure */
+ static int dso_relocate(struct dso *d)
+ {
+@@ -396,6 +516,25 @@ static int dso_relocate(struct dso *d)
+ 					value = 0;
+ 				}
+ 				value += (uintptr_t)r[i].r_addend;
++			} else if (type == LDSO_R_TPREL) {
++				const elf_sym_t *sym = &d->syms[ELF_R_SYM(r[i].r_info)];
++				const struct dso *def = d;
++
++				if ((ELF_R_SYM(r[i].r_info) != 0) && !sym_defined(sym)) {
++					const char *name = d->strs + sym->st_name;
++
++					if (!tls_lookup(d, name, &def, &sym)) {
++						error_set3(d->name, "undefined thread-local symbol:", name);
++						return -1;
++					}
++				}
++				if ((def->flags & DSO_TLS) == 0) {
++					error_set3(d->name, "thread-local reference without storage", NULL);
++					return -1;
++				}
++				value = (uintptr_t)(tls_offset + (ptrdiff_t)def->tls_off) +
++					((ELF_R_SYM(r[i].r_info) != 0) ? sym->st_value : 0) +
++					(uintptr_t)r[i].r_addend;
+ 			} else {
+ 				error_set3(d->name, "unsupported relocation type", NULL);
+ 				return -1;
+@@ -456,6 +595,11 @@ static int dso_map(struct dso *d, int fd, const elf_ehdr_t *ehdr, const elf_phdr
+ 			relro_hi = ROUND_DOWN(ph[i].p_vaddr + ph[i].p_memsz, LDSO_PAGE);
+ 			d->relro_addr = ph[i].p_vaddr;
+ 			d->relro_size = ph[i].p_memsz;
++		} else if (ph[i].p_type == PT_TLS) {
++			d->tls_vaddr = ph[i].p_vaddr;
++			d->tls_filesz = ph[i].p_filesz;
++			d->tls_memsz = ph[i].p_memsz;
++			d->tls_align = MAX(ph[i].p_align, sizeof(uintptr_t));
+ 		} else if ((ph[i].p_type == PT_GNU_STACK) && ((ph[i].p_flags & PF_X) != 0)) {
+ 			error_set3(d->name, "executable stack", NULL);
+ 			return -1;
+@@ -617,11 +761,16 @@ static struct dso *load_path(const char *path, unsigned int flags, int depth, bo
+ 		}
+ 		d->deps[d->ndeps++] = dep;
+ 	}
++	/* after its needed objects, so its run is the one that can go first */
++	if (tls_allot(d) != 0) {
++		goto unmap;
++	}
+ 	dso_link(d);
+ 
+ 	return d;
+ 
+ unmap:
++	tls_release(d);
+ 	for (size_t i = 0; i < d->ndeps; i++) {
+ 		d->deps[i]->refs--;
+ 	}
+@@ -748,6 +897,7 @@ static void dso_release(struct dso *d)
+ 		run_fini(d);
+ 	}
+ 	dso_unlink(d);
++	tls_release(d);
+ 	for (size_t i = 0; i < d->ndeps; i++) {
+ 		dso_release(d->deps[i]);
+ 	}
+@@ -794,7 +944,7 @@ EXPORT void *dlopen(const char *file, int mode)
+ 		d->refs++;
+ 	} else {
+ 		d = load_needed(file, flags, 1);
+-		if ((d != NULL) && (relocate_all() != 0)) {
++		if ((d != NULL) && ((relocate_all() != 0) || (tls_install_all() != 0))) {
+ 			dso_release(d);
+ 			d = NULL;
+ 		}
+@@ -956,6 +1106,11 @@ static int exec_self(uintptr_t phdr, size_t phnum, size_t phent)
+ 		} else if (ph[i].p_type == PT_GNU_RELRO) {
+ 			d->relro_addr = ph[i].p_vaddr;
+ 			d->relro_size = ph[i].p_memsz;
++		} else if (ph[i].p_type == PT_TLS) {
++			d->tls_vaddr = ph[i].p_vaddr;
++			d->tls_filesz = ph[i].p_filesz;
++			d->tls_memsz = ph[i].p_memsz;
++			d->tls_align = MAX(ph[i].p_align, sizeof(uintptr_t));
+ 		}
+ 	}
+ 	if ((d->dynamic == NULL) || (dso_parse_dynamic(d) != 0)) {
+@@ -963,6 +1118,10 @@ static int exec_self(uintptr_t phdr, size_t phnum, size_t phent)
+ 		return -1;
+ 	}
+ 	d->flags = DSO_EXEC | DSO_GLOBAL;
++	/* the executable's run comes first and never goes */
++	if (tls_allot(d) != 0) {
++		return -1;
++	}
+ 	exec_dso = d;
+ 	/* the executable comes first in the global scope: its needed objects follow it */
+ 	dso_link(d);
+@@ -1018,7 +1177,11 @@ FUNC_NORETURN void __dls2(uintptr_t *sp, uintptr_t base)
+ 	}
+ 
+ 	ldso_self(base);
+-	if ((exec_self(phdr, phnum, phent) != 0) || (relocate_all() != 0)) {
++	if ((LDSO_TLS_WORDS > 0) && (sys_tls_layout(&tls_offset, &tls_words) != 0)) {
++		tls_words = 0;
++	}
++	if ((exec_self(phdr, phnum, phent) != 0) || (relocate_all() != 0) ||
++	    (tls_install_all() != 0)) {
+ 		error_print();
+ 		sys_exit(127);
+ 	}
+diff --git a/lib/ldso/ldso.h b/lib/ldso/ldso.h
+index 0b764a4ff67..fa44b380089 100644
+--- a/lib/ldso/ldso.h
++++ b/lib/ldso/ldso.h
+@@ -23,6 +23,12 @@
+ #define LDSO_MAX_NEEDED CONFIG_LLEXT_DYNAMIC_MAX_NEEDED
+ #define LDSO_MAX_PHDR 16
+ #define LDSO_NAME_MAX 32
++#define LDSO_MAX_THREADS 32
++#if defined(CONFIG_THREAD_LOCAL_STORAGE_SLOTS) && (CONFIG_THREAD_LOCAL_STORAGE_SLOTS > 0)
++#define LDSO_TLS_WORDS CONFIG_THREAD_LOCAL_STORAGE_SLOTS
++#else
++#define LDSO_TLS_WORDS 0
++#endif
+ #define LDSO_PATH_MAX CONFIG_LLEXT_DL_PATH_MAX
+ 
+ /* dlopen() modes, as <zephyr/llext/dlfcn.h> and POSIX spell them */
+@@ -40,6 +46,8 @@
+ #define DSO_RELOCATED BIT(3)
+ #define DSO_INIT_DONE BIT(4)
+ #define DSO_MAPPED    BIT(5) /* owns a reservation to unmap */
++#define DSO_TLS       BIT(6) /* holds a run of the thread-local slots */
++#define DSO_TLS_DONE  BIT(7) /* its thread-local image is in every thread */
+ 
+ struct dso {
+ 	struct dso *next;
+@@ -59,6 +67,12 @@ struct dso {
+ 	size_t jmprel_count;
+ 	uintptr_t relro_addr;
+ 	size_t relro_size;
++	/* the thread-local segment, if any, and the run of the slots allotted to it */
++	uintptr_t tls_vaddr;
++	size_t tls_filesz;
++	size_t tls_memsz;
++	size_t tls_align;
++	size_t tls_off;
+ 	void (*init)(void);
+ 	void (*fini)(void);
+ 	void (**init_array)(void);
+diff --git a/lib/ldso/sys.h b/lib/ldso/sys.h
+index 47f0927f868..d209fc83dc9 100644
+--- a/lib/ldso/sys.h
++++ b/lib/ldso/sys.h
+@@ -69,6 +69,22 @@ static inline int sys_munmap(void *addr, size_t len)
+ 	return (int)arch_syscall_invoke2((uintptr_t)addr, len, K_SYSCALL_ZVFS_MUNMAP);
+ }
+ 
++static inline int sys_process_threads(uintptr_t *tls, size_t max)
++{
++	return (int)arch_syscall_invoke2((uintptr_t)tls, max, K_SYSCALL_SYS_PROCESS_THREADS);
++}
++
++static inline int sys_tls_layout(ptrdiff_t *offset, size_t *words)
++{
++	return (int)arch_syscall_invoke2((uintptr_t)offset, (uintptr_t)words,
++					 K_SYSCALL_LLEXT_DL_TLS_LAYOUT);
++}
++
++static inline int sys_tls_image(const uintptr_t *image, size_t words)
++{
++	return (int)arch_syscall_invoke2((uintptr_t)image, words, K_SYSCALL_LLEXT_DL_TLS_IMAGE);
++}
++
+ /* a symbol the kernel exports, through the kernel linker's global scope */
+ static inline int sys_kernel_sym(const char *name, void **addr)
+ {
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+index da24b02160a..3bf8ef90383 100644
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -27,6 +27,7 @@
+ #include <zephyr/llext/loader.h>
+ #include <zephyr/logging/log.h>
+ #include <zephyr/sys/fdtable.h>
++#include <zephyr/sys/math_extras.h>
+ #include <zephyr/sys/util.h>
+ #include <zephyr/sys/zvfs.h>
+ #include <zephyr/sys/zvfs_fs.h>
+diff --git a/tests/lib/ldso/CMakeLists.txt b/tests/lib/ldso/CMakeLists.txt
+index d127cb25483..82f2c4c24c7 100644
+--- a/tests/lib/ldso/CMakeLists.txt
++++ b/tests/lib/ldso/CMakeLists.txt
+@@ -22,6 +22,11 @@ add_llext_target(libuser
+   TYPE    SHARED
+   NEEDED  libdep
+ )
++add_llext_target(libtls
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/libtls.so
++  SOURCES ${ZEPHYR_BASE}/tests/subsys/llext/dl/src/libtls.c
++  TYPE    SHARED
++)
+ add_llext_target(hello
+   OUTPUT  ${PROJECT_BINARY_DIR}/llext/hello
+   SOURCES ${ZEPHYR_BASE}/tests/subsys/llext/dl/src/hello.c
+@@ -37,7 +42,7 @@ add_llext_target(dlapp
+   INTERP  /tmp/lib/ld.so
+   ENTRY   main
+ )
+-foreach(obj ld.so libdep.so libuser.so hello dlapp)
++foreach(obj ld.so libdep.so libuser.so libtls.so hello dlapp)
+   string(REPLACE "." "_" inc ${obj})
+   generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${obj}
+     ${ZEPHYR_BINARY_DIR}/include/generated/${inc}.inc)
+diff --git a/tests/lib/ldso/src/dlapp.c b/tests/lib/ldso/src/dlapp.c
+index 58bd48d5a0c..ef5fad631a0 100644
+--- a/tests/lib/ldso/src/dlapp.c
++++ b/tests/lib/ldso/src/dlapp.c
+@@ -11,6 +11,10 @@
+  */
+ 
+ #include <stddef.h>
++#include <stdint.h>
++#include <zephyr/kernel.h>
++#include <zephyr/syscall.h>
++#include <zephyr/sys/thread.h>
+ 
+ #define RTLD_NOW     2
+ #define RTLD_GLOBAL  0x100
+@@ -152,6 +156,69 @@ static int check_close(void)
+ 	return bits;
+ }
+ 
++static int (*tls_bump_fn)(void);
++static int *(*tls_addr_fn)(void);
++static int tls_thread_seen;
++
++static void tls_thread(void *p1, void *p2, void *p3)
++{
++	(void)p1;
++	(void)p2;
++	(void)p3;
++	tls_thread_seen = *tls_addr_fn() * 100 + tls_bump_fn();
++}
++
++/* a thread of the process, through the system calls alone: 64-bit targets, one word a timeout */
++static int tls_thread_run(void)
++{
++	struct sys_clone_args args = {
++		.flags = SYS_CLONE_THREAD,
++		.entry = tls_thread,
++		.stack_size = 4096,
++		.prio = 10,
++		.options = K_USER,
++	};
++	struct k_thread *child = NULL;
++
++	if (arch_syscall_invoke2((uintptr_t)&args, (uintptr_t)&child, K_SYSCALL_SYS_CLONE) != 0) {
++		return -1;
++	}
++	return (int)arch_syscall_invoke2((uintptr_t)child, (uintptr_t)(intptr_t)K_TICKS_FOREVER,
++					 K_SYSCALL_K_THREAD_JOIN);
++}
++
++static int check_tls(void)
++{
++	int bits = 0;
++	void *h = dlopen("libtls.so", RTLD_NOW);
++
++	if (h == NULL) {
++		/* refused with an error: a status of its own, as eight bits allow */
++		return (dlerror() != NULL) ? 0xfe : 0;
++	}
++	tls_addr_fn = dlsym(h, "tls_addr");
++	tls_bump_fn = dlsym(h, "tls_bump");
++	if ((tls_addr_fn == NULL) || (tls_bump_fn == NULL)) {
++		return 0;
++	}
++	/* the image, and this thread's own copy */
++	bits |= (*tls_addr_fn() == 7) ? 1 : 0;
++	bits |= (tls_bump_fn() == 8) ? 2 : 0;
++	/* a thread made after the open starts on the image and bumps its own */
++	bits |= (tls_thread_run() == 0) ? 4 : 0;
++	bits |= (tls_thread_seen / 100 == 7) ? 8 : 0;
++	bits |= (tls_thread_seen % 100 == 8) ? 16 : 0;
++	bits |= (*tls_addr_fn() == 8) ? 32 : 0;
++	bits |= (dlclose(h) == 0) ? 64 : 0;
++	/* the run went with the object: a fresh image in the same slots */
++	h = dlopen("libtls.so", RTLD_NOW);
++	tls_addr_fn = (h != NULL) ? dlsym(h, "tls_addr") : NULL;
++	bits |= ((tls_addr_fn != NULL) && (*tls_addr_fn() == 7)) ? 128 : 0;
++	(void)dlclose(h);
++
++	return bits;
++}
++
+ static int check_error(void)
+ {
+ 	int bits = 0;
+@@ -199,6 +266,9 @@ int main(int argc, char **argv, char **envp)
+ 	if (str_eq(argv[1], "error")) {
+ 		return check_error();
+ 	}
++	if (str_eq(argv[1], "tls")) {
++		return check_tls();
++	}
+ 
+ 	return 0;
+ }
+diff --git a/tests/lib/ldso/src/main.c b/tests/lib/ldso/src/main.c
+index 73ee2ef044f..078c9cbe697 100644
+--- a/tests/lib/ldso/src/main.c
++++ b/tests/lib/ldso/src/main.c
+@@ -28,6 +28,9 @@ static const uint8_t libdep_so[] __aligned(8) = {
+ static const uint8_t libuser_so[] __aligned(8) = {
+ #include "libuser_so.inc"
+ };
++static const uint8_t libtls_so[] __aligned(8) = {
++#include "libtls_so.inc"
++};
+ static const uint8_t hello_exe[] __aligned(8) = {
+ #include "hello.inc"
+ };
+@@ -113,6 +116,13 @@ ZTEST(ldso, test_dlopen)
+ 	int bits = run_dlapp("open");
+ 
+ 	zassert_equal(bits, 0x7f, "dlopen checks: %#x of 0x7f", bits);
++	/* an object with thread-local storage: its image in the opening thread and in one made after */
++	bits = run_dlapp("tls");
++	if (IS_ENABLED(CONFIG_LLEXT_DL_TLS)) {
++		zassert_equal(bits, 0xff, "thread-local storage checks: %#x of 0xff", bits);
++	} else {
++		zassert_equal(bits, 0xfe, "an object with thread-local storage opened: %#x", bits);
++	}
+ }
+ 
+ ZTEST(ldso, test_dlsym)
+@@ -146,6 +156,7 @@ static void *suite_setup(void)
+ 	write_file(LIB "/ld.so", ld_so, sizeof(ld_so));
+ 	write_file(LIB "/libdep.so", libdep_so, sizeof(libdep_so));
+ 	write_file(LIB "/libuser.so", libuser_so, sizeof(libuser_so));
++	write_file(LIB "/libtls.so", libtls_so, sizeof(libtls_so));
+ 	write_file(LIB "/text.txt", "not an object\n", 14);
+ 	write_file(BIN "/hello", hello_exe, sizeof(hello_exe));
+ 	write_file(BIN "/dlapp", dlapp_exe, sizeof(dlapp_exe));
+diff --git a/tests/lib/ldso/testcase.yaml b/tests/lib/ldso/testcase.yaml
+index d630dbee3ab..c83aff0ef1e 100644
+--- a/tests/lib/ldso/testcase.yaml
++++ b/tests/lib/ldso/testcase.yaml
+@@ -15,3 +15,12 @@ tests:
+   lib.ldso:
+     integration_platforms:
+       - qemu_x86_64
++  lib.ldso.tls:
++    extra_configs:
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      - CONFIG_THREAD_LOCAL_STORAGE_SLOTS=8
++      - CONFIG_LLEXT_DL_TLS=y
++      # dlapp makes a thread from the pools, through sys_clone()
++      - CONFIG_SYS_THREAD=y
++      - CONFIG_SYS_THREAD_THREAD_MAX=2
++      - CONFIG_SYS_THREAD_STACK_MAX=2
