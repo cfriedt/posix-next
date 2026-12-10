@@ -1,0 +1,211 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 5fc6ac9804e..15ee9501251 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -43,6 +43,7 @@ config ARM
+ 	select ARCH_HAS_THREAD_LOCAL_STORAGE if CPU_AARCH32_CORTEX_R || CPU_CORTEX_M || CPU_AARCH32_CORTEX_A
+ 	select BARRIER_OPERATIONS_ARCH
+ 	select ARCH_HAS_IRQ_OFFLOAD_NESTED if CPU_AARCH32_CORTEX_A || CPU_AARCH32_CORTEX_R
++	select ARCH_HAS_LLEXT_DYNAMIC_RELOC if CPU_CORTEX_M
+ 	select ARCH_HAS_SEMIHOST
+ 	select ARCH_HAS_ISR_TABLES_LOCAL_DECLARATION
+ 	select ARCH_SUPPORTS_ROM_OFFSET
+diff --git a/arch/arm/core/elf.c b/arch/arm/core/elf.c
+index 7d39494fe6b..d3607a182c2 100644
+--- a/arch/arm/core/elf.c
++++ b/arch/arm/core/elf.c
+@@ -575,3 +575,22 @@ int arch_elf_relocate(struct llext_loader *ldr, struct llext *ext, elf_rela_t *r
+ 
+ 	return ret;
+ }
++
++#ifdef CONFIG_LLEXT_DYNAMIC
++enum llext_dyn_reloc_kind arch_elf_dyn_reloc_kind(elf_word type)
++{
++	switch (type) {
++	case R_ARM_NONE:
++		return LLEXT_DYN_RELOC_NONE;
++	case R_ARM_ABS32:
++	case R_ARM_GLOB_DAT:
++		return LLEXT_DYN_RELOC_SYMBOL;
++	case R_ARM_JUMP_SLOT:
++		return LLEXT_DYN_RELOC_JUMP_SLOT;
++	case R_ARM_RELATIVE:
++		return LLEXT_DYN_RELOC_RELATIVE;
++	default:
++		return LLEXT_DYN_RELOC_UNSUPPORTED;
++	}
++}
++#endif /* CONFIG_LLEXT_DYNAMIC */
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+index 9735a24b46e..573ef3cebf6 100644
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -11,8 +11,12 @@ common:
+     - qemu_cortex_a53
+     - qemu_riscv64
+     - qemu_riscv32
++    - mps3/corstone300/an547
+   extra_configs:
+     - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
++    # an MPU runs nothing from RAM without a region: the objects of a supervisor
++    # thread join its domain, which exists with user mode
++    - platform:mps3/corstone300/an547:CONFIG_USERSPACE=y
+     # copied objects execute from the llext heap, as extension images do on this part
+     - platform:qemu_riscv32/qemu_virt_riscv32:CONFIG_PMP_DATA_EXECUTION_PREVENTION=n
+     # a copy is a power-of-two range twice the object's larger part: tens of KiB each
+diff --git a/tests/subsys/llext/dynamic/gen_bad_elf.py b/tests/subsys/llext/dynamic/gen_bad_elf.py
+index 109327a51fd..fd2f24a07a9 100755
+--- a/tests/subsys/llext/dynamic/gen_bad_elf.py
++++ b/tests/subsys/llext/dynamic/gen_bad_elf.py
+@@ -48,8 +48,12 @@ class Elf:
+             self.dynsym = dict(elf.get_section_by_name(".dynsym").header)
+             self.dynstr = dict(elf.get_section_by_name(".dynstr").header)
+             self.hash = dict(elf.get_section_by_name(".hash").header)
+-            self.rela_dyn = dict(elf.get_section_by_name(".rela.dyn").header)
+-            self.rela_plt = dict(elf.get_section_by_name(".rela.plt").header)
++            # REL on Arm, RELA elsewhere: the entries' first two words lie the same
++            self.rel = elf.get_section_by_name(".rela.dyn") is None
++            self.rela_dyn = dict(elf.get_section_by_name(".rel.dyn" if self.rel else ".rela.dyn").header)
++            # no PLT when every call goes through the GOT, as lld links Thumb
++            plt = elf.get_section_by_name(".rel.plt" if self.rel else ".rela.plt")
++            self.rela_plt = dict(plt.header) if plt is not None else None
+             self.text = dict(elf.get_section_by_name(".text").header)
+ 
+     def end(self):
+@@ -210,13 +214,15 @@ def rela_mutations(e):
+     yield "rela_into_text", "-ENOEXEC", lambda: set_r_offset(e.rela_dyn, text_vaddr)
+     yield "rela_offset_oob", "-ENOEXEC", lambda: set_r_offset(e.rela_dyn, 0x7FFFF000)
+     yield "rela_type_bad", "-ENOEXEC", lambda: set_r_info(e.rela_dyn, 0, 0x7FFF)
+-    yield "plt_sym_oob", "-ENOEXEC", lambda: set_r_info(e.rela_plt, nsyms, r_type(e.rela_plt))
+-    yield "plt_sym_zero", "-ENOEXEC", lambda: set_r_info(e.rela_plt, 0, r_type(e.rela_plt))
+-    yield "rela_odd_size", "-ENOEXEC", lambda: e.set_dyn_val(
+-        "DT_RELASZ", e.get_dyn_val("DT_RELASZ") - 1)
+-    yield "rela_oob", "-ENOEXEC", lambda: e.set_dyn_val("DT_RELA", 0x7FFFF000)
+-    yield "jmprel_oob", "-ENOEXEC", lambda: e.set_dyn_val("DT_JMPREL", 0x7FFFF000)
+-    yield "pltrel_bad", "-ENOEXEC", lambda: e.set_dyn_val("DT_PLTREL", 99)
++    if e.rela_plt is not None:
++        yield "plt_sym_oob", "-ENOEXEC", lambda: set_r_info(e.rela_plt, nsyms, r_type(e.rela_plt))
++        yield "plt_sym_zero", "-ENOEXEC", lambda: set_r_info(e.rela_plt, 0, r_type(e.rela_plt))
++    relsz, rel = ("DT_RELSZ", "DT_REL") if e.rel else ("DT_RELASZ", "DT_RELA")
++    yield "rela_odd_size", "-ENOEXEC", lambda: e.set_dyn_val(relsz, e.get_dyn_val(relsz) - 1)
++    yield "rela_oob", "-ENOEXEC", lambda: e.set_dyn_val(rel, 0x7FFFF000)
++    if e.rela_plt is not None:
++        yield "jmprel_oob", "-ENOEXEC", lambda: e.set_dyn_val("DT_JMPREL", 0x7FFFF000)
++        yield "pltrel_bad", "-ENOEXEC", lambda: e.set_dyn_val("DT_PLTREL", 99)
+ 
+ 
+ def emit(out, name, data):
+diff --git a/tests/subsys/llext/dynamic/src/main.c b/tests/subsys/llext/dynamic/src/main.c
+index 85f3f8654e1..58147661855 100644
+--- a/tests/subsys/llext/dynamic/src/main.c
++++ b/tests/subsys/llext/dynamic/src/main.c
+@@ -70,7 +70,12 @@ static void parse_ok(const uint8_t *data, size_t len, struct llext_dyn *dyn)
+ 	zassert_ok(ret, "parse failed: %d", ret);
+ }
+ 
+-#define PAGE (IS_ENABLED(CONFIG_MMU) ? CONFIG_MMU_PAGE_SIZE : sizeof(void *))
++#ifdef CONFIG_MMU_PAGE_SIZE
++#define PAGE CONFIG_MMU_PAGE_SIZE
++#else
++/* without an MMU the parser aligns segments to the word */
++#define PAGE sizeof(void *)
++#endif
+ 
+ /* the corpus is two shared objects of this build's class and machine */
+ static void parse_corpus_shape(void)
+@@ -129,7 +134,8 @@ static void parse_good(void)
+ 	zassert_equal(dyn.nneeded, 1);
+ 	zassert_str_equal(llext_dyn_str(&dyn, dyn.needed[0]), "libdep.so");
+ 	zassert_str_equal(llext_dyn_str(&dyn, dyn.soname), "libuser.so");
+-	zassert_true(dyn.jmprel_count > 0, "no PLT relocations");
++	/* lld binds a Thumb call through the GOT, with no PLT */
++	zassert_true((dyn.jmprel_count > 0) || IS_ENABLED(CONFIG_ARM), "no PLT relocations");
+ 	zassert_equal(dyn.tls_memsz, 0, "a thread-local segment where there is none");
+ 	llext_dyn_free(&dyn);
+ 
+@@ -295,12 +301,14 @@ ZTEST(llext_dynamic, test_llext_dyn_file_offset)
+ 	elf_word off;
+ 
+ 	parse_ok(libdep_so, sizeof(libdep_so), &dyn);
+-	for (unsigned int i = 0; i < dyn.nload; i++) {
++	/* the first writable segment: the dynamic section and the GOT, bytes in the file */
++	for (unsigned int i = 0; (i < dyn.nload) && (rw == NULL); i++) {
+ 		if ((dyn.load[i].flags & PF_W) != 0) {
+ 			rw = &dyn.load[i];
+ 		}
+ 	}
+ 	zassert_not_null(rw);
++	zassert_true(rw->filesz >= 16, "a writable segment of %zu file bytes", (size_t)rw->filesz);
+ 	zassert_ok(llext_dyn_file_offset(&dyn, rw->vaddr, rw->filesz, &off));
+ 	zassert_equal(off, rw->offset);
+ 	zassert_ok(llext_dyn_file_offset(&dyn, rw->vaddr + 8, 8, &off));
+@@ -337,7 +345,9 @@ ZTEST(llext_dynamic, test_llext_dyn_reloc)
+ 		zassert_not_null(seg);
+ 		zassert_true((seg->flags & PF_W) != 0, "relocation %u into a read-only segment",
+ 			     (unsigned int)i);
+-		zassert_equal(rel.has_addend, IS_ENABLED(CONFIG_64BIT) || !IS_ENABLED(CONFIG_X86));
++		/* REL, the addend in place: 32-bit x86 and Arm */
++		zassert_equal(rel.has_addend, IS_ENABLED(CONFIG_64BIT) ||
++					      !(IS_ENABLED(CONFIG_X86) || IS_ENABLED(CONFIG_ARM)));
+ 		if (kind == LLEXT_DYN_RELOC_RELATIVE) {
+ 			zassert_equal(rel.sym, 0);
+ 		} else {
+@@ -347,7 +357,9 @@ ZTEST(llext_dynamic, test_llext_dyn_reloc)
+ 			sym = &dyn.syms[rel.sym];
+ 			if (strcmp(llext_dyn_str(&dyn, sym->st_name), "dep_add") == 0) {
+ 				zassert_equal(sym->st_shndx, SHN_UNDEF, "dep_add is an import");
+-				dep_add_slot = dep_add_slot || (kind == LLEXT_DYN_RELOC_JUMP_SLOT);
++				/* through the PLT, or the GOT where the linker made no PLT */
++				dep_add_slot = dep_add_slot || (kind == LLEXT_DYN_RELOC_JUMP_SLOT) ||
++					       (kind == LLEXT_DYN_RELOC_SYMBOL);
+ 			}
+ 		}
+ 		/* the PLT relocations come after the others */
+@@ -356,8 +368,8 @@ ZTEST(llext_dynamic, test_llext_dyn_reloc)
+ 		}
+ 	}
+ 	zassert_true(kinds[LLEXT_DYN_RELOC_RELATIVE] > 0, "no relative relocation");
+-	zassert_true(kinds[LLEXT_DYN_RELOC_JUMP_SLOT] > 0, "no jump slot");
+-	zassert_true(dep_add_slot, "the call to dep_add has no jump slot");
++	zassert_true((kinds[LLEXT_DYN_RELOC_JUMP_SLOT] > 0) || (dyn.jmprel_count == 0), "no jump slot");
++	zassert_true(dep_add_slot, "the call to dep_add is not bound");
+ 	zassert_equal(llext_dyn_reloc(&bl.loader, &dyn, dyn.rela_count + dyn.jmprel_count, &rel),
+ 		      -EINVAL);
+ 	llext_dyn_free(&dyn);
+@@ -372,6 +384,8 @@ ZTEST(llext_dynamic, test_arch_elf_dyn_reloc_kind)
+ #elif defined(CONFIG_RISCV)
+ 	const elf_word none = 0, relative = 3, glob_dat = IS_ENABLED(CONFIG_64BIT) ? 2 : 1;
+ 	const elf_word abs = glob_dat, jump_slot = 5;
++#elif defined(CONFIG_ARM)
++	const elf_word none = 0, relative = 23, glob_dat = 21, abs = 2, jump_slot = 22;
+ #else
+ #error "no expectations for this architecture"
+ #endif
+diff --git a/tests/subsys/llext/dynamic/testcase.yaml b/tests/subsys/llext/dynamic/testcase.yaml
+index 5d3a16d088b..c9c5b7b86c9 100644
+--- a/tests/subsys/llext/dynamic/testcase.yaml
++++ b/tests/subsys/llext/dynamic/testcase.yaml
+@@ -8,5 +8,6 @@ tests:
+       - qemu_x86_64
+       - qemu_cortex_a53
+       - qemu_riscv64
++      - mps3/corstone300/an547
+     integration_platforms:
+       - qemu_riscv64
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index c93522e8d02..18c15821197 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -213,7 +213,10 @@ bound how many a process can have open, several on a RISC-V PMP with sixteen
+ slots. A unit that wants power-of-two regions, a RISC-V PMP in its usual mode or
+ an ARMv7-M MPU, gets the object placed in a range twice its larger part with
+ its first writable segment at the middle, so each half is one region: up to
+-twice the memory, two regions all the same.
++twice the memory, two regions all the same. Cortex-M runs the backing with the
++objects the SDK's lld links, Thumb PLT entries included; a supervisor thread's
++objects join its domain there, since an MPU runs nothing from RAM without a
++region, so the kernel linker wants :kconfig:option:`CONFIG_USERSPACE` on it.
+ 
+ With :kconfig:option:`CONFIG_LLEXT_DL_TLS` an object with thread-local variables
+ (a ``PT_TLS`` segment) loads: it gets a run of the words
