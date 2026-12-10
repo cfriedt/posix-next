@@ -277,6 +277,23 @@ static void execve_load_errors(void)
 	zassert_is_null(llext_by_name("noexec.llext"), "refused image left loaded");
 }
 
+/* a file open for writing is not run */
+static void execve_text_busy(void)
+{
+	int status = -1;
+	int fd = open(EXEC_IMAGE, O_WRONLY);
+	pid_t pid;
+
+	zassert_true(fd >= 0, "open %s for writing failed: %d", EXEC_IMAGE, errno);
+	pid = exec_spawn(exec_argv);
+	zassert_equal(waitpid(pid, &status, 0), pid);
+	zassert_true(WIFEXITED(status));
+	zassert_equal(WEXITSTATUS(status), 128 + (ETXTBSY & 0x7f), "exec of a file open for writing: %d",
+		      WEXITSTATUS(status) - 128);
+	zassert_ok(close(fd));
+	zassert_is_null(llext_by_name("hello.llext"), "refused image left loaded");
+}
+
 /* combined argument strings past the exec budget fail after the load */
 static void execve_args_too_big(void)
 {
@@ -419,6 +436,7 @@ ZTEST(posix_exec, test_execve)
 	execve_exit_reaps_image();
 	execve_chain_unloads_prior();
 	execve_load_errors();
+	execve_text_busy();
 	execve_script();
 	execve_args_too_big();
 	execve_zombie_images();
