@@ -13,7 +13,7 @@ target_compile_options(app PRIVATE -U_XOPEN_SOURCE -D_XOPEN_SOURCE=700 -D_GNU_SO
 # The corpus: an object with data, code, a constructor and a destructor; one that
 # needs it; one that defines a name of its for RTLD_NEXT to look past.
 set(corpus ${CMAKE_CURRENT_SOURCE_DIR}/src)
-set(objects libdltest libdluser libdlnext)
+set(objects libdltest libdluser libdlnext libdltls)
 if(CONFIG_NATIVE_LIBC)
   # the host's dlopen() loads host shared objects: built with the host compiler, for
   # the word size of the simulator
@@ -57,6 +57,11 @@ else()
   add_llext_target(libdlnext
     OUTPUT  ${PROJECT_BINARY_DIR}/llext/libdlnext.so
     SOURCES ${corpus}/libdlnext.c
+    TYPE    SHARED
+  )
+  add_llext_target(libdltls
+    OUTPUT  ${PROJECT_BINARY_DIR}/llext/libdltls.so
+    SOURCES ${corpus}/libdltls.c
     TYPE    SHARED
   )
   foreach(obj ${objects})

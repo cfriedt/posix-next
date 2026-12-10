@@ -2177,6 +2177,15 @@ Without an MMU
    slots; a unit that wants power-of-two regions gets the object placed with its first writable
    segment at the middle of a range twice its larger part. The POSIX layer is the same.
 
+Thread-local storage
+   An object's ``__thread`` variables get a run of the words
+   :kconfig:option:`CONFIG_THREAD_LOCAL_STORAGE_SLOTS` reserves in every thread of the process,
+   behind :kconfig:option:`CONFIG_LLEXT_DL_TLS`: the objects are built for the initial-exec model,
+   so each reference is an offset from the thread pointer bound at open; the image reaches the
+   threads that exist at the open and the ones :c:func:`pthread_create` makes afterwards; the run is
+   given back at the last close when it was the last allotted, as glibc reclaims static TLS.
+   Under the user-mode dynamic linker such objects are refused for now.
+
 Not provided
-   Lazy binding: ``RTLD_LAZY`` is accepted and binds at open. Objects with thread-local storage
-   are refused at open. ``dladdr()`` and ``dlinfo()`` are not POSIX and are not provided.
+   Lazy binding: ``RTLD_LAZY`` is accepted and binds at open. ``dladdr()`` and ``dlinfo()`` are
+   not POSIX and are not provided.
