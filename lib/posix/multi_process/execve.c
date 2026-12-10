@@ -110,6 +110,9 @@ int execve(const char *path, char *const argv[], char *const envp[])
 			case -EACCES:
 				errno = EACCES;
 				break;
+			case -ETXTBSY:
+				errno = ETXTBSY;
+				break;
 			default:
 				errno = ENOENT;
 				break;
