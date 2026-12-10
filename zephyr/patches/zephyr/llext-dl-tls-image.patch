@@ -1,0 +1,189 @@
+diff --git a/include/zephyr/llext/dl.h b/include/zephyr/llext/dl.h
+index ad73001f2f9..7ab2af6f5cd 100644
+--- a/include/zephyr/llext/dl.h
++++ b/include/zephyr/llext/dl.h
+@@ -161,6 +161,40 @@ __syscall int llext_dl_close(llext_dl_t handle);
+  */
+ __syscall int llext_dl_info(llext_dl_t handle, struct llext_dl_info *info);
+ 
++/**
++ * @brief Where the thread-local storage slots lie, and how many there are
++ *
++ * For a linker running in user mode in the calling process: the offset of the
++ * slots from the thread pointer, the same in every thread, and the number of
++ * words every thread of the process carries.
++ *
++ * @param offset Receives the offset of the slots from the thread pointer
++ * @param words Receives the number of slots
++ *
++ * @retval 0 on success
++ * @retval -ENOTSUP without thread-local storage slots
++ */
++__syscall int llext_dl_tls_layout(ptrdiff_t *offset, size_t *words);
++
++/**
++ * @brief The slot image the calling process's new threads start with
++ *
++ * A linker running in user mode hands the kernel the initial contents of the
++ * slots it has allotted, @a words of them from the first. A thread the process
++ * creates afterwards starts with that image in its slots, as it starts with
++ * the images of the objects the kernel linker holds; each call replaces the
++ * image.
++ *
++ * @param image The initial contents of the first @a words slots
++ * @param words How many slots @a image fills; the rest start zero
++ *
++ * @retval 0 on success
++ * @retval -EINVAL @a words exceeds the process's slots
++ * @retval -ENOMEM no memory for the image
++ * @retval -ENOTSUP without thread-local storage slots
++ */
++__syscall int llext_dl_tls_image(const uintptr_t *image, size_t words);
++
+ /** @} */
+ 
+ #ifdef __cplusplus
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+index 5b681f2ae6a..50151007a9c 100644
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -91,6 +91,8 @@ struct dl_proc {
+ 	size_t exec_extra;
+ 	/* thread-local slots allotted; the allotment made last is the one that can go */
+ 	size_t tls_used;
++	/* the slot image a thread made from now on starts with, a user-mode linker's */
++	uintptr_t *tls_image;
+ 	/* the objects of an image switch not yet made */
+ 	struct dl_proc *next;
+ };
+@@ -875,6 +877,9 @@ static void proc_free(struct dl_proc *dp, bool alive)
+ 		span_put(dp->inst[h].span);
+ 		image_put(dp->inst[h].img);
+ 	}
++	if (dp->tls_image != NULL) {
++		llext_free_metadata(dp->tls_image);
++	}
+ 	llext_free_metadata(dp);
+ }
+ 
+@@ -1183,6 +1188,10 @@ void z_llext_dl_tls_init(struct k_thread *thread)
+ 			inst_tls_init(in, thread);
+ 		}
+ 	}
++	if (dp->tls_image != NULL) {
++		memcpy((char *)thread->tls + arch_tls_slots_offset(), dp->tls_image,
++		       (size_t)dp->proc->tls_slots * sizeof(uintptr_t));
++	}
+ 	k_mutex_unlock(&dl_lock);
+ }
+ #endif /* CONFIG_LLEXT_DL_TLS */
+@@ -1221,6 +1230,21 @@ int z_llext_dl_clone(struct k_process *child)
+ 	cdp->proc = child;
+ 	/* a pending image switch is the caller's alone */
+ 	cdp->next = NULL;
++#ifdef CONFIG_LLEXT_DL_TLS
++	if (dp->tls_image != NULL) {
++		/* the caller's slots: the child's count is set when its process is initialized */
++		size_t size = (size_t)dp->proc->tls_slots * sizeof(uintptr_t);
++
++		/* the child's threads start on the same image, from a buffer of its own */
++		cdp->tls_image = dl_zalloc(size);
++		if (cdp->tls_image == NULL) {
++			llext_free_metadata(cdp);
++			k_mutex_unlock(&dl_lock);
++			return -ENOMEM;
++		}
++		memcpy(cdp->tls_image, dp->tls_image, size);
++	}
++#endif /* CONFIG_LLEXT_DL_TLS */
+ #ifdef CONFIG_PROCESS_VM
+ 	cdp->domain = z_process_vm_domain(child->vm);
+ #endif
+@@ -1475,3 +1499,87 @@ static inline int z_vrfy_llext_dl_info(llext_dl_t handle, struct llext_dl_info *
+ }
+ #include <zephyr/syscalls/llext_dl_info_mrsh.c>
+ #endif /* CONFIG_USERSPACE */
++
++int z_impl_llext_dl_tls_layout(ptrdiff_t *offset, size_t *words)
++{
++#ifdef CONFIG_LLEXT_DL_TLS
++	struct k_process *proc = k_current_get()->process;
++
++	if (proc == NULL) {
++		return -ESRCH;
++	}
++	*offset = arch_tls_slots_offset();
++	*words = proc->tls_slots;
++
++	return 0;
++#else
++	ARG_UNUSED(offset);
++	ARG_UNUSED(words);
++	return -ENOTSUP;
++#endif /* CONFIG_LLEXT_DL_TLS */
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_llext_dl_tls_layout(ptrdiff_t *offset, size_t *words)
++{
++	K_OOPS(K_SYSCALL_MEMORY_WRITE(offset, sizeof(*offset)));
++	K_OOPS(K_SYSCALL_MEMORY_WRITE(words, sizeof(*words)));
++	return z_impl_llext_dl_tls_layout(offset, words);
++}
++#include <zephyr/syscalls/llext_dl_tls_layout_mrsh.c>
++#endif /* CONFIG_USERSPACE */
++
++int z_impl_llext_dl_tls_image(const uintptr_t *image, size_t words)
++{
++#ifdef CONFIG_LLEXT_DL_TLS
++	struct k_process *proc = k_current_get()->process;
++	size_t size;
++	struct dl_proc *dp;
++	int ret = 0;
++
++	if (proc == NULL) {
++		return -ESRCH;
++	}
++	if (words > proc->tls_slots) {
++		return -EINVAL;
++	}
++	size = (size_t)proc->tls_slots * sizeof(uintptr_t);
++	(void)k_mutex_lock(&dl_lock, K_FOREVER);
++	dp = dl_proc_get(true);
++	if (dp == NULL) {
++		ret = -ENOMEM;
++	} else {
++		if (dp->tls_image == NULL) {
++			dp->tls_image = dl_zalloc(size);
++		}
++		if (dp->tls_image == NULL) {
++			ret = -ENOMEM;
++		} else {
++			memcpy(dp->tls_image, image, words * sizeof(uintptr_t));
++			memset((char *)dp->tls_image + words * sizeof(uintptr_t), 0,
++			       size - words * sizeof(uintptr_t));
++		}
++	}
++	k_mutex_unlock(&dl_lock);
++
++	return ret;
++#else
++	ARG_UNUSED(image);
++	ARG_UNUSED(words);
++	return -ENOTSUP;
++#endif /* CONFIG_LLEXT_DL_TLS */
++}
++
++#ifdef CONFIG_USERSPACE
++static inline int z_vrfy_llext_dl_tls_image(const uintptr_t *image, size_t words)
++{
++	size_t bytes;
++
++	if (size_mul_overflow(words, sizeof(uintptr_t), &bytes)) {
++		return -EINVAL;
++	}
++	K_OOPS(K_SYSCALL_MEMORY_READ(image, bytes));
++	return z_impl_llext_dl_tls_image(image, words);
++}
++#include <zephyr/syscalls/llext_dl_tls_image_mrsh.c>
++#endif /* CONFIG_USERSPACE */
