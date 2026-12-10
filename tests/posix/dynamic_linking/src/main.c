@@ -5,6 +5,7 @@
  */
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,6 +33,9 @@ static const uint8_t libdluser_so[] __aligned(8) = {
 static const uint8_t libdlnext_so[] __aligned(8) = {
 #include "libdlnext.inc"
 };
+static const uint8_t libdltls_so[] __aligned(8) = {
+#include "libdltls.inc"
+};
 
 static struct fs_mount_t fs_mnt = {
 	.type = FS_TMPFS,
@@ -40,6 +44,7 @@ static struct fs_mount_t fs_mnt = {
 #endif
 
 #define LIBDLTEST LIBDIR "/libdltest.so"
+#define LIBDLTLS  LIBDIR "/libdltls.so"
 #define LIBDLUSER LIBDIR "/libdluser.so"
 #define LIBDLNEXT LIBDIR "/libdlnext.so"
 
@@ -167,6 +172,41 @@ static void dlopen_search(void)
 }
 #endif
 
+/* shared between the user-mode test and the thread it makes: a thread's stack is its own */
+static ZTEST_BMEM int (*dl_tls_bump_fn)(void);
+static ZTEST_BMEM int dl_tls_seen;
+
+static void *dlopen_tls_thread(void *arg)
+{
+	ARG_UNUSED(arg);
+	/* its own copy, with the image */
+	dl_tls_seen = dl_tls_bump_fn();
+
+	return NULL;
+}
+
+/* an object's thread-local variable: the image in every thread, a copy per thread */
+static void dlopen_tls(void)
+{
+	void *tls = open_ok(LIBDLTLS, RTLD_NOW);
+	int *(*addr)(void) = dlsym(tls, "dl_tls_addr");
+	pthread_t thread;
+	int ret;
+
+	dl_tls_bump_fn = dlsym(tls, "dl_tls_bump");
+	zassert_not_null(addr);
+	zassert_not_null(dl_tls_bump_fn);
+	zassert_equal(*addr(), 7, "the image: %d", *addr());
+	zassert_equal(dl_tls_bump_fn(), 8);
+	dl_tls_seen = 0;
+	ret = pthread_create(&thread, NULL, dlopen_tls_thread, NULL);
+	zassert_ok(ret, "pthread_create: %d", ret);
+	zassert_ok(pthread_join(thread, NULL));
+	zassert_equal(dl_tls_seen, 8, "the new thread saw %d", dl_tls_seen);
+	zassert_equal(*addr(), 8, "the new thread's bump reached this one");
+	zassert_ok(dlclose(tls));
+}
+
 ZTEST_USER(posix_dynamic_linking, test_dlopen)
 {
 	dlopen_self();
@@ -175,6 +215,7 @@ ZTEST_USER(posix_dynamic_linking, test_dlopen)
 	dlopen_needed();
 	dlopen_scope();
 	dlopen_init();
+	dlopen_tls();
 	IF_NOT_NATIVE_LIBC(dlopen_search();)
 }
 
@@ -343,6 +384,7 @@ static void *suite_setup(void)
 	write_file(LIBDLTEST, libdltest_so, sizeof(libdltest_so));
 	write_file(LIBDLUSER, libdluser_so, sizeof(libdluser_so));
 	write_file(LIBDLNEXT, libdlnext_so, sizeof(libdlnext_so));
+	write_file(LIBDLTLS, libdltls_so, sizeof(libdltls_so));
 	write_file(LIBDIR "/text.txt", "not an object\n", 14);
 	/* the same object under another name, off the kernel's search path */
 	zassert_ok(fs_mkdir(ENVDIR));
