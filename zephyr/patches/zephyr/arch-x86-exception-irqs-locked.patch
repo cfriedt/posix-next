@@ -1,0 +1,53 @@
+diff --git a/arch/x86/core/intel64/locore.S b/arch/x86/core/intel64/locore.S
+index 0d0bbcaafee..0bd8ea8b2c0 100644
+--- a/arch/x86/core/intel64/locore.S
++++ b/arch/x86/core/intel64/locore.S
+@@ -617,8 +617,8 @@ __sh_stk_done:
+ 
+ /*
+  * When we arrive at 'except' from one of the EXCEPT(X) stubs,
+- * we're on the exception stack with irqs unlocked (or the trampoline stack
+- * with irqs locked if KPTI is enabled) and it contains:
++ * we're on the exception stack (or the trampoline stack if KPTI is enabled)
++ * with irqs locked, and it contains:
+  *
+  *   SS
+  *   RSP
+@@ -670,9 +670,6 @@ except: /*
+ 	pushq 8(%r11)	/* Vector */
+ 	pushq (%r11)	/* Stashed R11 */
+ 	movq $0, (%r11) /* Cover our tracks */
+-
+-	/* We're done, it's safe to re-enable interrupts. */
+-	sti
+ #endif /* CONFIG_X86_KPTI */
+ #endif /* CONFIG_USERSPACE */
+ 
+@@ -1117,21 +1114,17 @@ IRQ(248); IRQ(249); IRQ(250); IRQ(251); IRQ(252); IRQ(253); IRQ(254); IRQ(255)
+  * IDT.
+  */
+ 
+-/* Descriptor type. Traps don't implicitly disable interrupts. User variants
+- * can be invoked by software running in user mode (ring 3).
++/* Descriptor type. User variants can be invoked by software running in
++ * user mode (ring 3).
+  *
+- * For KPTI everything lands on the trampoline stack and we must get off of
+- * it before re-enabling interrupts; use interrupt gates for everything.
++ * Exceptions use interrupt gates too: an exception runs on a stack of its
++ * CPU, which a thread switched out in the middle of one would leave to the
++ * next exception taken there.
+  */
+ #define INTR		0x8e
+ #define USER_INTR	0xee
+-#ifdef CONFIG_X86_KPTI
+ #define TRAP		INTR
+-#define USER_TRAP	UINTR
+-#else
+-#define TRAP		0x8f
+-#define USER_TRAP	0xef
+-#endif
++#define USER_TRAP	USER_INTR
+ 
+ #define IDT(nr, type, ist) \
+ 	.word vector_ ## nr, X86_KERNEL_CS; \
