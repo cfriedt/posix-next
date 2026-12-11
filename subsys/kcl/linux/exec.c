@@ -21,6 +21,7 @@
 
 #include "kcl_linux.h"
 #include <kernel_internal.h>
+#include <mmu.h>
 
 LOG_MODULE_REGISTER(kcl_linux, CONFIG_KCL_LINUX_LOG_LEVEL);
 
@@ -77,7 +78,7 @@ static struct k_spinlock graveyard_lock;
 static void image_range_release(struct zkcl_linux_image *img)
 {
 	z_zvfs_mmap_orphans_release();
-	if (img->mem != NULL) {
+	if ((img->mem != NULL) && !img->region) {
 		z_mem_virt_release(img->mem, img->size);
 	}
 }
@@ -203,7 +204,7 @@ static int place(struct k_process *proc, struct k_mem_domain *domain, int fd, si
  */
 static int image_place(struct k_process *proc, struct k_mem_domain *domain, const char *path,
 		       const struct elf_phdr *ph, size_t nload, uintptr_t lo, uintptr_t hi,
-		       struct zkcl_linux_process *p)
+		       bool fixed, struct zkcl_linux_process *p)
 {
 	const bool last_rw = (ph[nload - 1].p_flags & PF_W) != 0U;
 	uintptr_t end;
@@ -211,10 +212,25 @@ static int image_place(struct k_process *proc, struct k_mem_domain *domain, cons
 	int fd;
 
 	p->image->size = (hi - lo) + ROUND_UP(CONFIG_KCL_LINUX_BRK_SIZE, PAGE);
+#ifdef CONFIG_MEM_USER_REGION
+	{
+		uintptr_t at;
+
+		/* the process's own addresses: at the link address when fixed */
+		ret = sys_process_user_reserve(proc, fixed ? lo : 0, p->image->size, fixed, &at);
+		if (ret != 0) {
+			return ret;
+		}
+		p->image->mem = (void *)at;
+		p->image->region = true;
+	}
+#else
+	ARG_UNUSED(fixed);
 	p->image->mem = z_mem_virt_reserve(p->image->size);
 	if (p->image->mem == NULL) {
 		return -ENOMEM;
 	}
+#endif /* CONFIG_MEM_USER_REGION */
 	p->base = (uintptr_t)p->image->mem - lo;
 	end = (uintptr_t)p->image->mem + p->image->size;
 	fd = zvfs_open(path, ZVFS_O_RDONLY, 0);
@@ -248,15 +264,49 @@ static int image_place(struct k_process *proc, struct k_mem_domain *domain, cons
 	return ret;
 }
 
-/* the placed image's mappings, out of the process */
+/* the placed image's mappings, and its range in the user region, out of the process */
 static void image_unplace(struct k_process *proc, struct zkcl_linux_image *img)
 {
 	if ((img != NULL) && (img->mem != NULL)) {
 		z_zvfs_munmap_placed(proc, img->mem, img->size);
+#ifdef CONFIG_MEM_USER_REGION
+		if (img->region) {
+			(void)sys_process_user_release(proc, (uintptr_t)img->mem, img->size);
+		}
+#endif /* CONFIG_MEM_USER_REGION */
 	}
 }
 
-/* load a static, position-independent executable into a fresh state */
+#ifdef CONFIG_KCL_LINUX_EXEC_FIXED
+/* where the toolchain links a fixed-address executable's text by default */
+#if defined(CONFIG_RISCV)
+#define LINKED_TEXT 0x10000
+#else
+#define LINKED_TEXT 0x400000
+#endif
+BUILD_ASSERT((LINKED_TEXT >= CONFIG_MEM_USER_REGION_BASE) &&
+	     (LINKED_TEXT + PAGE <= CONFIG_MEM_USER_REGION_BASE + CONFIG_MEM_USER_REGION_SIZE),
+	     "fixed-address executables are linked outside the user region: on a board whose "
+	     "RAM begins at 0, move the kernel up (KERNEL_VM_OFFSET, SRAM_OFFSET) and set "
+	     "MEM_USER_REGION_BASE/SIZE below it");
+
+/* a fixed image, its break area included, lies in the region */
+static bool fixed_fits(uintptr_t lo, uintptr_t hi)
+{
+	size_t size = (hi - lo) + ROUND_UP(CONFIG_KCL_LINUX_BRK_SIZE, PAGE);
+
+	return k_mem_user_region_contains(lo, size);
+}
+#else
+static inline bool fixed_fits(uintptr_t lo, uintptr_t hi)
+{
+	ARG_UNUSED(lo);
+	ARG_UNUSED(hi);
+	return false;
+}
+#endif /* CONFIG_KCL_LINUX_EXEC_FIXED */
+
+/* load a static executable into a fresh state: position independent, or fixed in the user region */
 static int image_load(struct k_process *proc, const char *path, struct k_mem_domain *domain,
 		      struct zkcl_linux_process **out)
 {
@@ -267,9 +317,11 @@ static int image_load(struct k_process *proc, const char *path, struct k_mem_dom
 	elf_ehdr_t ehdr;
 	uintptr_t lo = UINTPTR_MAX;
 	uintptr_t hi = 0;
+	uintptr_t phdr = 0;
 	size_t nload = 0;
 	size_t nparts;
 	size_t added = 0;
+	bool fixed;
 	int ret;
 
 	graveyard_drain();
@@ -293,8 +345,9 @@ static int image_load(struct k_process *proc, const char *path, struct k_mem_dom
 			path, ehdr.e_ident[EI_CLASS], ehdr.e_machine, ehdr.e_phnum, ehdr.e_phentsize);
 		goto out;
 	}
-	if (ehdr.e_type != ET_DYN) {
-		/* a fixed-address executable needs an address space of its own */
+	fixed = ehdr.e_type == ET_EXEC;
+	if ((ehdr.e_type != ET_DYN) && !(IS_ENABLED(CONFIG_KCL_LINUX_EXEC_FIXED) && fixed)) {
+		/* a fixed-address executable needs addresses of the process's own */
 		LOG_ERR("%s: not position independent", path);
 		goto out;
 	}
@@ -325,6 +378,11 @@ static int image_load(struct k_process *proc, const char *path, struct k_mem_dom
 		ph[nload++] = ph[i];
 		lo = MIN(lo, ROUND_DOWN(ph[i].p_vaddr, PAGE));
 		hi = MAX(hi, ROUND_UP(ph[i].p_vaddr + ph[i].p_memsz, PAGE));
+		/* the program headers, where the segment holding them puts them */
+		if ((ehdr.e_phoff >= ph[i].p_offset) &&
+		    (ehdr.e_phoff < ph[i].p_offset + ph[i].p_filesz)) {
+			phdr = ph[i].p_vaddr + (ehdr.e_phoff - ph[i].p_offset);
+		}
 	}
 	if (nload == 0) {
 		LOG_ERR("%s: nothing to load", path);
@@ -355,12 +413,19 @@ static int image_load(struct k_process *proc, const char *path, struct k_mem_dom
 		ret = -ENOEXEC;
 		goto out;
 	}
-	ret = image_place(proc, domain, path, ph, nload, lo, hi, p);
+	if (fixed && !fixed_fits(lo, hi)) {
+		/* at its link address, which must be in the user region */
+		LOG_ERR("%s: fixed at %lx..%lx, not placeable there", path, (unsigned long)lo,
+			(unsigned long)hi);
+		ret = -ENOEXEC;
+		goto out;
+	}
+	ret = image_place(proc, domain, path, ph, nload, lo, hi, fixed, p);
 	if (ret < 0) {
 		goto out;
 	}
 	p->entry = p->base + ehdr.e_entry;
-	p->phdr = p->base + ehdr.e_phoff;
+	p->phdr = p->base + phdr;
 	p->phnum = ehdr.e_phnum;
 	p->phentsize = ehdr.e_phentsize;
 	p->brk_start = p->base + hi;
@@ -496,6 +561,26 @@ static inline void text_drop(uint32_t dev, uint64_t ino)
  * reaped process's, and the leader restarts on the new image. Descriptors,
  * their socket state included, stay, minus the close-on-exec ones.
  */
+/* the running image's memory out of the process's domain; a second call finds it gone */
+static void old_image_drop(struct k_process *proc, struct k_mem_domain *domain,
+			   struct zkcl_linux_process *old)
+{
+	for (size_t i = 0; i < old->nparts; i++) {
+		(void)k_mem_domain_remove_partition(domain, &old->parts[i]);
+	}
+	old->nparts = 0;
+	image_unplace(proc, old->image);
+	/* a fork child's share of the image is its own */
+	image_unref(old->image);
+	old->image = NULL;
+	for (size_t i = 0; i < ARRAY_SIZE(old->maps); i++) {
+		if (old->maps[i].part.size != 0U) {
+			(void)k_mem_domain_remove_partition(domain, &old->maps[i].part);
+			old->maps[i].part.size = 0U;
+		}
+	}
+}
+
 int zkcl_linux_exec_self(const char *path)
 {
 	struct k_process *proc = _current->process;
@@ -516,20 +601,29 @@ int zkcl_linux_exec_self(const char *path)
 		return ret;
 	}
 	ret = image_load(proc, path, domain, &p);
+#ifdef CONFIG_KCL_LINUX_EXEC_FIXED
+	if (ret == -EEXIST) {
+		/*
+		 * the new image wants addresses the running one holds: the old image goes
+		 * first, and from here a failure ends the process, as Linux ends one whose
+		 * exec() fails past the point of no return
+		 */
+		old_image_drop(proc, domain, old);
+		ret = image_load(proc, path, domain, &p);
+		if (ret != 0) {
+			text_drop(dev, ino);
+			LOG_ERR("%s: %d after the old image was dropped", path, ret);
+			k_exit(128 + K_SIG_SEGV);
+			CODE_UNREACHABLE;
+		}
+	}
+#endif /* CONFIG_KCL_LINUX_EXEC_FIXED */
 	if (ret != 0) {
 		text_drop(dev, ino);
 		return ret;
 	}
 	text_switch(proc, dev, ino);
-	for (size_t i = 0; i < old->nparts; i++) {
-		(void)k_mem_domain_remove_partition(domain, &old->parts[i]);
-	}
-	image_unplace(proc, old->image);
-	for (size_t i = 0; i < ARRAY_SIZE(old->maps); i++) {
-		if (old->maps[i].part.size != 0U) {
-			(void)k_mem_domain_remove_partition(domain, &old->maps[i].part);
-		}
-	}
+	old_image_drop(proc, domain, old);
 	memcpy(p->socks, old->socks, sizeof(p->socks));
 	p->termios = old->termios;
 	z_kcl_process_drop(proc);
