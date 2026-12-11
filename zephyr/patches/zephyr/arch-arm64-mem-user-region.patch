@@ -1,0 +1,46 @@
+diff --git a/arch/arm64/core/Kconfig b/arch/arm64/core/Kconfig
+index 78c494dbd1a..a47850ea651 100644
+--- a/arch/arm64/core/Kconfig
++++ b/arch/arm64/core/Kconfig
+@@ -320,6 +320,7 @@ config ARM_MMU
+ 	select MMU
+ 	select ARCH_HAS_MEM_WRITE_FAULT
+ 	select ARCH_HAS_MEM_PAGE_REMAP
++	select ARCH_HAS_MEM_USER_REGION
+ 	select SRAM_REGION_PERMISSIONS
+ 	select ARCH_MEM_DOMAIN_SYNCHRONOUS_API if USERSPACE
+ 	select ARCH_MEM_DOMAIN_DATA if USERSPACE
+diff --git a/arch/arm64/core/mmu.c b/arch/arm64/core/mmu.c
+index 0fe23accb87..4ad497aefb8 100644
+--- a/arch/arm64/core/mmu.c
++++ b/arch/arm64/core/mmu.c
+@@ -1744,6 +1744,29 @@ int arch_mem_domain_page_remap(struct k_mem_domain *domain, void *virt, uintptr_
+ 
+ 	return ret;
+ }
++
++#ifdef CONFIG_MEM_USER_REGION
++int arch_mem_domain_page_unmap(struct k_mem_domain *domain, void *virt)
++{
++	struct arm_mmu_ptables *domain_ptables = &domain->arch.ptables;
++	uintptr_t va = (uintptr_t)virt;
++	int ret;
++
++	if ((va % CONFIG_MMU_PAGE_SIZE) != 0U) {
++		return -EINVAL;
++	}
++
++	/* the leaf table is the domain's own before its entry goes */
++	ret = privatize_page_range(domain_ptables, &kernel_ptables, va, CONFIG_MMU_PAGE_SIZE,
++				   "page unmap");
++	if (ret == 0) {
++		ret = remove_map(domain_ptables, "page unmap", va, CONFIG_MMU_PAGE_SIZE);
++		invalidate_tlb_page(va);
++	}
++
++	return ret;
++}
++#endif /* CONFIG_MEM_USER_REGION */
+ #endif /* CONFIG_MEM_PAGE_REMAP */
+ 
+ static int map_thread_stack(struct k_thread *thread,
