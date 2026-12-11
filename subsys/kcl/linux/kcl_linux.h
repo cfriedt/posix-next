@@ -72,6 +72,8 @@ struct zkcl_linux_image {
 	void *mem;
 	size_t size;
 	atomic_t refs;
+	/* the reservation is a range of each process's own in the user region */
+	bool region;
 };
 
 /* the per-process state of a Linux executable, hanging off k_process.compat */
