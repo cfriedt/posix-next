@@ -1,0 +1,74 @@
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 3650600140a..812d1900a33 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -20,6 +20,7 @@ config CPU_ATOM
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_USER_REGION if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select X86_CPU_HAS_MMX
+ 	select X86_CPU_HAS_SSE
+@@ -36,6 +37,7 @@ config CPU_APOLLO_LAKE
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_USER_REGION if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select X86_MMU
+ 	select X86_CPU_HAS_MMX
+@@ -56,6 +58,7 @@ config CPU_LAKEMONT_VALUE
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_USER_REGION if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select CPU_HAS_DCACHE
+ 	help
+@@ -68,6 +71,7 @@ config CPU_LAKEMONT_PERF
+ 	select ARCH_HAS_USERSPACE if X86_MMU
+ 	select ARCH_HAS_PROCESS_VM if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_MEM_PAGE_REMAP if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
++	select ARCH_HAS_MEM_USER_REGION if X86_MMU && !X86_COMMON_PAGE_TABLE && !X86_KPTI
+ 	select ARCH_HAS_FORK_RESUME if X86_MMU && !X86_COMMON_PAGE_TABLE
+ 	select X86_CPU_HAS_MMX
+ 	select X86_CPU_HAS_SSE
+diff --git a/arch/x86/core/x86_mmu.c b/arch/x86/core/x86_mmu.c
+index 4ca9e77aba3..68da9d5db14 100644
+--- a/arch/x86/core/x86_mmu.c
++++ b/arch/x86/core/x86_mmu.c
+@@ -1934,6 +1934,33 @@ int arch_mem_domain_page_remap(struct k_mem_domain *domain, void *virt, uintptr_
+ 
+ 	return ret;
+ }
++
++#ifdef CONFIG_MEM_USER_REGION
++/* the tables are laid out at build time for the kernel's address space, and for nothing else */
++BUILD_ASSERT(((uint64_t)CONFIG_MEM_USER_REGION_BASE >= CONFIG_KERNEL_VM_BASE) &&
++	     ((uint64_t)CONFIG_MEM_USER_REGION_BASE + CONFIG_MEM_USER_REGION_SIZE <=
++	      (uint64_t)CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE),
++	     "the user region lies outside the kernel's address space");
++
++int arch_mem_domain_page_unmap(struct k_mem_domain *domain, void *virt)
++{
++	int ret;
++
++	CHECKIF(((uintptr_t)virt % CONFIG_MMU_PAGE_SIZE) != 0U) {
++		return -EINVAL;
++	}
++
++	K_SPINLOCK(&x86_mmu_lock) {
++		ret = page_map_set(domain->arch.ptables, virt, 0, NULL, MASK_ALL,
++				   OPTION_USER | OPTION_FLUSH | OPTION_CLEAR);
++	}
++#ifdef CONFIG_SMP
++	tlb_shootdown();
++#endif
++
++	return ret;
++}
++#endif /* CONFIG_MEM_USER_REGION */
+ #endif /* CONFIG_MEM_PAGE_REMAP */
+ 
+ /* Invoked from memory domain API calls, as well as during thread creation */
