@@ -1,0 +1,928 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 15ee9501251..ebb8bae0ae1 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -1289,6 +1289,15 @@ config ARCH_HAS_MEM_PAGE_REMAP
+ 	  map there, while the domain is live, and
+ 	  arch_mem_domain_page_attr_set() preserves such a frame.
+ 
++config ARCH_HAS_MEM_USER_REGION
++	bool
++	help
++	  This hidden configuration should be selected by the architecture if
++	  arch_mem_domain_page_remap() works at an address the kernel's own
++	  tables map nothing at and it implements
++	  arch_mem_domain_page_unmap(), so that the kernel can offer
++	  MEM_USER_REGION.
++
+ config ARCH_HAS_DEMAND_PAGING
+ 	bool
+ 	help
+diff --git a/doc/kernel/memory_management/virtual_memory.rst b/doc/kernel/memory_management/virtual_memory.rst
+index b5530162462..316dd8d3acb 100644
+--- a/doc/kernel/memory_management/virtual_memory.rst
++++ b/doc/kernel/memory_management/virtual_memory.rst
+@@ -218,6 +218,38 @@ would otherwise not cover the caller until it has been switched out and in
+ again.
+ 
+ 
++A User Region
++=============
++
++The kernel's address space is one: a memory domain differs from another in
++what its threads may touch and in the private pages the page cache points it
++at, not in where things are. A program linked at a fixed address cannot run in
++two domains at once that way, and the kernel's own memory may already sit at
++its link address.
++
++:kconfig:option:`CONFIG_MEM_USER_REGION` sets aside a range of virtual
++addresses, :kconfig:option:`CONFIG_MEM_USER_REGION_BASE` for
++:kconfig:option:`CONFIG_MEM_USER_REGION_SIZE` bytes, that the kernel neither
++maps anything of its own at nor hands out from
++:c:func:`k_mem_map`. Pages there are set in one domain with
++``arch_mem_domain_page_remap()`` and cleared with
++``arch_mem_domain_page_unmap()``; the kernel's tables and the other domains
++never see them, so every domain can hold different frames at the same address.
++A loader reserves the ranges a process will occupy with
++:c:func:`sys_process_user_reserve`, per process, so that only a process's own
++ranges exclude one another.
++
++The region must lie outside the kernel image, the free region past it and
++anything the kernel maps flat, such as device registers. An architecture
++whose page tables are laid out at build time (x86) can only map pages inside
++``CONFIG_KERNEL_VM_BASE`` .. ``CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE``,
++so there the region sits below the kernel image, which
++:kconfig:option:`CONFIG_KERNEL_VM_OFFSET` and
++:kconfig:option:`CONFIG_SRAM_OFFSET` move up inside RAM; the memory below the
++image stays ordinary page frames. Architectures that allocate tables at run
++time (arm64, RISC-V) take the region anywhere free. The build refuses a region
++that is empty or overlaps the kernel's address space.
++
+ API Reference
+ *************
+ 
+diff --git a/include/zephyr/sys/process.h b/include/zephyr/sys/process.h
+index 8e494539588..b6d6241646a 100644
+--- a/include/zephyr/sys/process.h
++++ b/include/zephyr/sys/process.h
+@@ -255,6 +255,47 @@ __syscall int sys_process_threads(uintptr_t *tls, size_t max);
+  */
+ __syscall int sys_exec_load(k_pid_t child, const char *path);
+ 
++/**
++ * @brief Reserve a range of the user region for a process
++ *
++ * The user region (@kconfig{CONFIG_MEM_USER_REGION}) holds addresses whose
++ * pages differ per memory domain. A loader reserves the range an image or a
++ * mapping of @a proc will occupy there, so the process's own ranges do not
++ * collide; another process may hold the same addresses. With @a fixed the
++ * range starts at @a hint; otherwise @a hint is used when free and the
++ * highest free range of @a size is taken when not, or when @a hint is 0.
++ * The pages are mapped by the caller, per domain. The reservation is kept
++ * with the process record and copied to a forked child; a static process has
++ * none.
++ *
++ * @param proc A process created by the system layer
++ * @param hint Page-aligned preferred address, 0 for none
++ * @param size Page-rounded size, non-zero
++ * @param fixed The range must start at @a hint
++ * @param addr Where the range's start is stored
++ *
++ * @retval 0 on success
++ * @retval -EINVAL if @a proc is static, or an argument is misaligned or outside the region
++ * @retval -EEXIST if @a fixed and the range overlaps one of the process's
++ * @retval -ENOMEM if no free range of @a size, or no slot
++ *         (@kconfig{CONFIG_SYS_PROCESS_USER_RANGES}), is left
++ */
++int sys_process_user_reserve(struct k_process *proc, uintptr_t hint, size_t size, bool fixed,
++			     uintptr_t *addr);
++
++/**
++ * @brief Release a range of the user region reserved for a process
++ *
++ * @param proc The process the range was reserved for
++ * @param addr The range's start, as sys_process_user_reserve() stored it
++ * @param size The range's size, as reserved
++ *
++ * @retval 0 on success
++ * @retval -EINVAL if @a proc is static
++ * @retval -ENOENT if the process holds no such range
++ */
++int sys_process_user_release(struct k_process *proc, uintptr_t addr, size_t size);
++
+ /**
+  * @brief Replace the calling process's image
+  *
+diff --git a/kernel/Kconfig.vm b/kernel/Kconfig.vm
+index a446e25fc5b..143535147c0 100644
+--- a/kernel/Kconfig.vm
++++ b/kernel/Kconfig.vm
+@@ -143,6 +143,42 @@ config MEM_PAGE_REMAP
+ 	  virtual address space to map frames at with z_mem_virt_reserve().
+ 	  Selected by the subsystem that needs it.
+ 
++config MEM_USER_REGION
++	bool "Per-domain user address region"
++	depends on ARCH_HAS_MEM_PAGE_REMAP && ARCH_HAS_MEM_USER_REGION && USERSPACE
++	select MEM_PAGE_REMAP
++	help
++	  Set aside a range of virtual addresses that the kernel neither maps
++	  anything of its own at nor hands out, so that memory domains can
++	  hold different page frames at the same address there: a program
++	  linked at a fixed address runs in several domains at once. A page
++	  of the region is set in one domain with arch_mem_domain_page_remap()
++	  and cleared with arch_mem_domain_page_unmap(). The range must not
++	  overlap the kernel image, the free virtual region past it, or an
++	  address the kernel maps flat, such as device registers. An
++	  architecture whose page tables are laid out at build time needs it
++	  inside KERNEL_VM_BASE..KERNEL_VM_BASE+KERNEL_VM_SIZE and below the
++	  kernel image, which KERNEL_VM_OFFSET and SRAM_OFFSET move up.
++
++config MEM_USER_REGION_BASE
++	hex "User region base address"
++	depends on MEM_USER_REGION
++	default 0x10000
++	help
++	  Page-aligned start of the user region.
++
++config MEM_USER_REGION_SIZE
++	hex "User region size"
++	depends on MEM_USER_REGION
++	default 0x1ff0000 if RISCV
++	default 0x3ff0000 if ARM64
++	default 0
++	help
++	  Page-aligned size of the user region. The defaults end below the
++	  first device the kernel maps flat on the QEMU boards. 0 is refused
++	  at build time: a board whose RAM begins at the bottom of the address
++	  space moves the kernel up and sets the region below it.
++
+ menuconfig DEMAND_PAGING
+ 	bool "Demand paging [EXPERIMENTAL]"
+ 	depends on ARCH_HAS_DEMAND_PAGING
+diff --git a/kernel/include/kernel_arch_interface.h b/kernel/include/kernel_arch_interface.h
+index ed12cf22910..f42e3406772 100644
+--- a/kernel/include/kernel_arch_interface.h
++++ b/kernel/include/kernel_arch_interface.h
+@@ -444,6 +444,25 @@ FUNC_NORETURN void arch_exec_jump(uintptr_t sp, uintptr_t entry);
+  */
+ int arch_mem_domain_page_remap(struct k_mem_domain *domain, void *virt, uintptr_t phys,
+ 			       k_mem_partition_attr_t attr);
++
++#ifdef CONFIG_MEM_USER_REGION
++/**
++ * Clear one page of a memory domain
++ *
++ * The inverse of arch_mem_domain_page_remap() for a page of the user region:
++ * the leaf entry for @a virt in the domain's tables is cleared, the kernel's
++ * tables and other domains are untouched, and the stale translation is
++ * invalidated on every CPU the architecture can reach. A page with no entry
++ * is left as it is.
++ *
++ * @param domain Memory domain
++ * @param virt Page-aligned virtual address in the user region
++ *
++ * @retval 0 on success
++ * @retval -errno on failure
++ */
++int arch_mem_domain_page_unmap(struct k_mem_domain *domain, void *virt);
++#endif /* CONFIG_MEM_USER_REGION */
+ #endif /* CONFIG_MEM_PAGE_REMAP && CONFIG_USERSPACE */
+ 
+ /**
+diff --git a/kernel/include/mmu.h b/kernel/include/mmu.h
+index f3b4b5f370e..41548899a99 100644
+--- a/kernel/include/mmu.h
++++ b/kernel/include/mmu.h
+@@ -100,6 +100,23 @@
+ #define K_MEM_VM_FREE_START	K_MEM_KERNEL_VIRT_END
+ #endif /* CONFIG_ARCH_MAPS_ALL_RAM */
+ 
++#ifdef CONFIG_MEM_USER_REGION
++/** Start address of the user region: addresses with a meaning per memory domain. */
++#define K_MEM_USER_REGION_START	((uint8_t *)CONFIG_MEM_USER_REGION_BASE)
++/** Size of the user region. */
++#define K_MEM_USER_REGION_SIZE	((size_t)CONFIG_MEM_USER_REGION_SIZE)
++/** End address (exclusive) of the user region. */
++#define K_MEM_USER_REGION_END	(K_MEM_USER_REGION_START + K_MEM_USER_REGION_SIZE)
++
++/** [addr, addr + size) lies wholly in the user region */
++static inline bool k_mem_user_region_contains(uintptr_t addr, size_t size)
++{
++	return (addr >= (uintptr_t)K_MEM_USER_REGION_START) &&
++	       (addr < (uintptr_t)K_MEM_USER_REGION_END) &&
++	       (size <= (uintptr_t)K_MEM_USER_REGION_END - addr);
++}
++#endif /* CONFIG_MEM_USER_REGION */
++
+ /**
+  * @defgroup kernel_mm_page_frame_apis Kernel Memory Page Frame Management APIs
+  * @ingroup kernel_mm_internal_apis
+diff --git a/kernel/mmu.c b/kernel/mmu.c
+index cc6df169ee0..a08d5869ac0 100644
+--- a/kernel/mmu.c
++++ b/kernel/mmu.c
+@@ -24,6 +24,20 @@
+ #include <zephyr/logging/log.h>
+ LOG_MODULE_DECLARE(os, CONFIG_KERNEL_LOG_LEVEL);
+ 
++#ifdef CONFIG_MEM_USER_REGION
++BUILD_ASSERT(CONFIG_MEM_USER_REGION_SIZE > 0, "CONFIG_MEM_USER_REGION_SIZE: an empty user region");
++BUILD_ASSERT(((CONFIG_MEM_USER_REGION_BASE | CONFIG_MEM_USER_REGION_SIZE) %
++	      CONFIG_MMU_PAGE_SIZE) == 0, "the user region is not page aligned");
++BUILD_ASSERT((uint64_t)CONFIG_MEM_USER_REGION_BASE + CONFIG_MEM_USER_REGION_SIZE <= UINTPTR_MAX,
++	     "the user region wraps the address space");
++/* the kernel image is linked at KERNEL_VM_BASE + KERNEL_VM_OFFSET; the free region follows it */
++BUILD_ASSERT(((uint64_t)CONFIG_MEM_USER_REGION_BASE + CONFIG_MEM_USER_REGION_SIZE <=
++	      (uint64_t)CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_OFFSET) ||
++	     ((uint64_t)CONFIG_MEM_USER_REGION_BASE >=
++	      (uint64_t)CONFIG_KERNEL_VM_BASE + CONFIG_KERNEL_VM_SIZE),
++	     "the user region overlaps the kernel's address space");
++#endif /* CONFIG_MEM_USER_REGION */
++
+ #ifdef CONFIG_DEMAND_PAGING
+ #include <zephyr/kernel/mm/demand_paging.h>
+ #endif /* CONFIG_DEMAND_PAGING */
+diff --git a/lib/os/Kconfig.sys_process b/lib/os/Kconfig.sys_process
+index a42add3e33e..8e1b2b0e646 100644
+--- a/lib/os/Kconfig.sys_process
++++ b/lib/os/Kconfig.sys_process
+@@ -76,6 +76,16 @@ config SYS_PROCESS_STATE_AREA
+ 	  and standard streams. 0 leaves image processes sharing the boot
+ 	  image's C library state.
+ 
++config SYS_PROCESS_USER_RANGES
++	int "Reservations a process may hold in the user region"
++	depends on MEM_USER_REGION
++	default 8
++	help
++	  Number of address ranges of the user region (MEM_USER_REGION) a
++	  process record keeps for its loader: a program's segments, its break
++	  and its mappings. sys_process_user_reserve() fails with -ENOMEM past
++	  it.
++
+ config SYS_PROCESS_EXEC_PATH_MAX
+ 	int "Maximum image path length for sys_exec_load()"
+ 	depends on SYS_PROCESS_EXEC
+diff --git a/lib/os/process.c b/lib/os/process.c
+index 807f3158d40..632e3c05c1b 100644
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -30,6 +30,9 @@
+ #include <zephyr/sys/thread.h>
+ #include <zephyr/sys/zvfs_fs.h>
+ #include <kernel_internal.h>
++#ifdef CONFIG_MEM_USER_REGION
++#include <mmu.h>
++#endif
+ #include "sys_process_priv.h"
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+ #include <stdlib.h>
+@@ -544,15 +547,28 @@ static inline k_pid_t z_vrfy_sys_session_find(int id)
+  * heap is off limits, so pool releases pass through graveyards drained on the
+  * next allocation.
+  */
++/* a pooled record: the kernel's process and, after it, the system layer's own state */
++struct process_record {
++	struct k_process proc;
++#ifdef CONFIG_MEM_USER_REGION
++	/* the process's reservations in the user region; a range of size 0 is free */
++	struct {
++		uintptr_t start;
++		size_t size;
++	} ranges[CONFIG_SYS_PROCESS_USER_RANGES];
++#endif /* CONFIG_MEM_USER_REGION */
++};
++
+ #define CELL_POOL_MIN (SYS_PROCESS_MIN + 3)
+ #define CELL_POOL_MAX (CELL_POOL_MIN + CONFIG_SYS_PROCESS_MAX)
+ #define RECORD_POOL_MAX (SYS_PROCESS_MIN + CONFIG_SYS_PROCESS_MAX)
+ 
+-__aligned(WB_UP(__alignof(struct k_process))) static uint8_t
+-	record_pool_storage[ROUND_UP(sizeof(struct k_process), __alignof(struct k_process)) *
++__aligned(WB_UP(__alignof(struct process_record))) static uint8_t
++	record_pool_storage[ROUND_UP(sizeof(struct process_record),
++				     __alignof(struct process_record)) *
+ 			    SYS_PROCESS_MIN];
+-SYS_ELASTIPOOL_DEFINE_ADVANCED(record_pool, sizeof(struct k_process), __alignof(struct k_process),
+-			       SYS_PROCESS_MIN, RECORD_POOL_MAX,
++SYS_ELASTIPOOL_DEFINE_ADVANCED(record_pool, sizeof(struct process_record),
++			       __alignof(struct process_record), SYS_PROCESS_MIN, RECORD_POOL_MAX,
+ 			       SYS_ELASTIPOOL_KERNEL_HEAP_ALLOC_FN(SYS_PROCESS_MIN,
+ 								   RECORD_POOL_MAX),
+ 			       record_pool_storage, static);
+@@ -617,7 +633,7 @@ static struct k_process *record_alloc(void)
+ 		return NULL;
+ 	}
+ 
+-	memset(obj, 0, sizeof(struct k_process));
++	memset(obj, 0, sizeof(struct process_record));
+ 
+ 	return obj;
+ }
+@@ -638,6 +654,144 @@ int z_process_record_free(struct k_process *proc)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_MEM_USER_REGION
++static struct k_spinlock user_lock;
++
++/* the pooled record of @a proc, NULL for a static process */
++static struct process_record *user_record(struct k_process *proc)
++{
++	if ((proc == NULL) || (sys_elastipool_check(&record_pool, proc) != 0)) {
++		return NULL;
++	}
++
++	return CONTAINER_OF(proc, struct process_record, proc);
++}
++
++/* the live range of @a rec overlapping [start, start + size), or NULL; user_lock held */
++static const struct process_record *user_range_taken(const struct process_record *rec,
++						     uintptr_t start, size_t size, uintptr_t *at)
++{
++	for (size_t i = 0; i < ARRAY_SIZE(rec->ranges); i++) {
++		const uintptr_t rs = rec->ranges[i].start;
++		const size_t rz = rec->ranges[i].size;
++
++		if ((rz != 0U) && (start < rs + rz) && (rs < start + size)) {
++			*at = rs;
++			return rec;
++		}
++	}
++
++	return NULL;
++}
++
++int sys_process_user_reserve(struct k_process *proc, uintptr_t hint, size_t size, bool fixed,
++			     uintptr_t *addr)
++{
++	struct process_record *rec = user_record(proc);
++	const uintptr_t region_end = (uintptr_t)K_MEM_USER_REGION_END;
++	uintptr_t start;
++	uintptr_t taken;
++	int ret = -ENOMEM;
++
++	if ((rec == NULL) || (addr == NULL) || (size == 0U) ||
++	    ((size % CONFIG_MMU_PAGE_SIZE) != 0U) || ((hint % CONFIG_MMU_PAGE_SIZE) != 0U) ||
++	    (size > K_MEM_USER_REGION_SIZE)) {
++		return -EINVAL;
++	}
++	if ((hint != 0U) && !k_mem_user_region_contains(hint, size)) {
++		return -EINVAL;
++	}
++	if (fixed && (hint == 0U)) {
++		return -EINVAL;
++	}
++
++	K_SPINLOCK(&user_lock) {
++		if (hint != 0U) {
++			start = hint;
++			if (user_range_taken(rec, start, size, &taken) == NULL) {
++				ret = 0;
++			} else if (fixed) {
++				ret = -EEXIST;
++				K_SPINLOCK_BREAK;
++			}
++		}
++		if (ret != 0) {
++			/* from the top of the region down, below each range in the way */
++			start = region_end - size;
++			while (user_range_taken(rec, start, size, &taken) != NULL) {
++				if (taken - (uintptr_t)K_MEM_USER_REGION_START < size) {
++					break;
++				}
++				start = taken - size;
++			}
++			if (user_range_taken(rec, start, size, &taken) == NULL) {
++				ret = 0;
++			}
++		}
++		if (ret != 0) {
++			K_SPINLOCK_BREAK;
++		}
++		ret = -ENOMEM;
++		for (size_t i = 0; i < ARRAY_SIZE(rec->ranges); i++) {
++			if (rec->ranges[i].size == 0U) {
++				rec->ranges[i].start = start;
++				rec->ranges[i].size = size;
++				*addr = start;
++				ret = 0;
++				break;
++			}
++		}
++	}
++
++	return ret;
++}
++
++int sys_process_user_release(struct k_process *proc, uintptr_t addr, size_t size)
++{
++	struct process_record *rec = user_record(proc);
++	int ret = -ENOENT;
++
++	if (rec == NULL) {
++		return -EINVAL;
++	}
++
++	K_SPINLOCK(&user_lock) {
++		for (size_t i = 0; i < ARRAY_SIZE(rec->ranges); i++) {
++			if ((rec->ranges[i].size == size) && (rec->ranges[i].start == addr) &&
++			    (size != 0U)) {
++				rec->ranges[i].size = 0U;
++				ret = 0;
++				break;
++			}
++		}
++	}
++
++	return ret;
++}
++
++#ifdef CONFIG_PROCESS_VM
++/* a forked child holds the ranges of its parent */
++static void user_ranges_clone(struct k_process *child, struct k_process *parent)
++{
++	struct process_record *c = user_record(child);
++	const struct process_record *p = user_record(parent);
++
++	if ((c == NULL) || (p == NULL)) {
++		return;
++	}
++	K_SPINLOCK(&user_lock) {
++		memcpy(c->ranges, p->ranges, sizeof(c->ranges));
++	}
++}
++#endif /* CONFIG_PROCESS_VM */
++#elif defined(CONFIG_PROCESS_VM)
++static inline void user_ranges_clone(struct k_process *child, struct k_process *parent)
++{
++	ARG_UNUSED(child);
++	ARG_UNUSED(parent);
++}
++#endif /* CONFIG_MEM_USER_REGION */
++
+ static struct k_process_group *pgrp_cell_alloc(void)
+ {
+ 	void *obj = NULL;
+@@ -1335,6 +1489,7 @@ int z_sys_clone_vm_copy(const struct sys_clone_args *args, k_pid_t *child)
+ 	}
+ 
+ 	/* and the caller's memory mappings, in the copied address space */
++	user_ranges_clone(proc, parent);
+ 	ret = z_zvfs_mmap_clone(proc, z_process_vm_domain(proc->vm));
+ 	if (ret < 0) {
+ 		fork_leader_discard(tid);
+diff --git a/tests/kernel/mem_protect/user_region/CMakeLists.txt b/tests/kernel/mem_protect/user_region/CMakeLists.txt
+new file mode 100644
+index 00000000000..3a8219f2b94
+--- /dev/null
++++ b/tests/kernel/mem_protect/user_region/CMakeLists.txt
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: Apache-2.0
++
++cmake_minimum_required(VERSION 3.20.0)
++find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
++project(user_region)
++
++# the test calls the kernel-arch interface and the kernel's frame helpers
++target_include_directories(app PRIVATE ${ZEPHYR_BASE}/kernel/include ${ARCH_DIR}/${ARCH}/include)
++
++target_sources(app PRIVATE src/main.c)
+diff --git a/tests/kernel/mem_protect/user_region/Kconfig b/tests/kernel/mem_protect/user_region/Kconfig
+new file mode 100644
+index 00000000000..08f59544d08
+--- /dev/null
++++ b/tests/kernel/mem_protect/user_region/Kconfig
+@@ -0,0 +1,14 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++
++mainmenu "User region test"
++
++source "Kconfig.zephyr"
++
++config TEST_MEM_USER_REGION
++	bool
++	default y
++	depends on ARCH_HAS_MEM_USER_REGION && MMU && USERSPACE
++	select MEM_USER_REGION
++	help
++	  The test is the consumer of the user region.
+diff --git a/tests/kernel/mem_protect/user_region/boards/qemu_x86_64.conf b/tests/kernel/mem_protect/user_region/boards/qemu_x86_64.conf
+new file mode 100644
+index 00000000000..e79312bb405
+--- /dev/null
++++ b/tests/kernel/mem_protect/user_region/boards/qemu_x86_64.conf
+@@ -0,0 +1,7 @@
++# RAM begins at 0, where fixed-address programs are linked: the kernel moves up
++# inside it and the user region takes the 64 MiB below
++CONFIG_SRAM_OFFSET=0x4000000
++CONFIG_KERNEL_VM_OFFSET=0x4000000
++CONFIG_KERNEL_VM_SIZE=0x8000000
++CONFIG_MEM_USER_REGION_BASE=0x10000
++CONFIG_MEM_USER_REGION_SIZE=0x3ff0000
+diff --git a/tests/kernel/mem_protect/user_region/boards/qemu_x86_64.overlay b/tests/kernel/mem_protect/user_region/boards/qemu_x86_64.overlay
+new file mode 100644
+index 00000000000..af1ae9c792b
+--- /dev/null
++++ b/tests/kernel/mem_protect/user_region/boards/qemu_x86_64.overlay
+@@ -0,0 +1,9 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* QEMU's default memory: room for the kernel at 64 MiB */
++&dram0 {
++	reg = <0x0 0x8000000>;
++};
+diff --git a/tests/kernel/mem_protect/user_region/prj.conf b/tests/kernel/mem_protect/user_region/prj.conf
+new file mode 100644
+index 00000000000..73ede09ba65
+--- /dev/null
++++ b/tests/kernel/mem_protect/user_region/prj.conf
+@@ -0,0 +1,7 @@
++CONFIG_ZTEST=y
++CONFIG_ZTEST_FATAL_HOOK=y
++CONFIG_MAIN_STACK_SIZE=4096
++CONFIG_ZTEST_STACK_SIZE=4096
++CONFIG_PROCESS=y
++CONFIG_SYS_PROCESS=y
++CONFIG_SYS_THREAD=y
+diff --git a/tests/kernel/mem_protect/user_region/src/main.c b/tests/kernel/mem_protect/user_region/src/main.c
+new file mode 100644
+index 00000000000..58acf0b707a
+--- /dev/null
++++ b/tests/kernel/mem_protect/user_region/src/main.c
+@@ -0,0 +1,345 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * CONFIG_MEM_USER_REGION: a range of addresses the kernel never maps, where
++ * two memory domains hold different page frames at the same address, each
++ * seen by its own threads only; and the system layer's bookkeeping of the
++ * ranges a process has taken there.
++ */
++
++#include <string.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/kernel/mm.h>
++#include <zephyr/sys/process.h>
++#include <zephyr/sys/thread.h>
++#include <zephyr/ztest.h>
++#include <zephyr/ztest_error_hook.h>
++
++#include <kernel_arch_interface.h>
++#include <kernel_internal.h>
++#include <mmu.h>
++
++#define PAGE   CONFIG_MMU_PAGE_SIZE
++#define FRAMES 2
++
++static sys_sflist_t frames;
++static uintptr_t phys[FRAMES];
++
++/* a kernel window onto one frame at a time */
++static uint8_t *window;
++
++/* the address both domains hold: where fixed-address programs are linked when the region has it */
++static uint8_t *page_pick(void)
++{
++	uintptr_t linked = 0x400000;
++
++	if (k_mem_user_region_contains(linked, PAGE)) {
++		return (uint8_t *)linked;
++	}
++
++	return K_MEM_USER_REGION_START;
++}
++
++static void frames_take(void)
++{
++	sys_sfnode_t *node;
++	size_t n = 0;
++
++	sys_sflist_init(&frames);
++	zassert_ok(z_mem_frames_alloc(&frames, FRAMES), "no page frames");
++	SYS_SFLIST_FOR_EACH_NODE(&frames, node) {
++		struct k_mem_page_frame *pf = CONTAINER_OF(node, struct k_mem_page_frame, node);
++
++		phys[n++] = k_mem_page_frame_to_phys(pf);
++	}
++	zassert_equal(n, FRAMES);
++
++	window = z_mem_virt_reserve(PAGE);
++	zassert_not_null(window, "no address space for the window");
++}
++
++static void frames_drop(void)
++{
++	z_mem_virt_release(window, PAGE);
++	z_mem_frames_free(&frames);
++}
++
++static void frame_fill(uintptr_t p, uint8_t b)
++{
++	zassert_ok(arch_mem_map(window, p, PAGE, K_MEM_PERM_RW));
++	memset(window, b, PAGE);
++	zassert_ok(arch_mem_unmap(window, PAGE));
++}
++
++static uint8_t frame_peek(uintptr_t p, size_t off)
++{
++	uint8_t b;
++
++	zassert_ok(arch_mem_map(window, p, PAGE, 0));
++	b = window[off];
++	zassert_ok(arch_mem_unmap(window, PAGE));
++
++	return b;
++}
++
++/*
++ * a user thread of one domain: copies the page's first byte to its second and signs the
++ * third; told to expect a fault, it is the thread the fault must come from
++ */
++static void user_step(void *p1, void *p2, void *p3)
++{
++	volatile uint8_t *page = p1;
++	uint8_t b = (uint8_t)(uintptr_t)p2;
++	bool faults = p3 != NULL;
++
++	if (faults) {
++		ztest_set_fault_valid(true);
++	}
++	page[1] = page[0];
++	page[2] = b;
++	if (faults) {
++		ztest_test_fail();
++	}
++}
++
++static K_THREAD_STACK_DEFINE(user_stack, 2048);
++static struct k_thread user_thread;
++
++static void user_go(struct k_mem_domain *domain, uint8_t *page, uint8_t b, bool faults)
++{
++	k_thread_create(&user_thread, user_stack, K_THREAD_STACK_SIZEOF(user_stack), user_step,
++			page, (void *)(uintptr_t)b, faults ? (void *)1 : NULL, K_PRIO_PREEMPT(0),
++			K_USER, K_FOREVER);
++	zassert_ok(k_mem_domain_add_thread(domain, &user_thread));
++	k_thread_start(&user_thread);
++	zassert_ok(k_thread_join(&user_thread, K_SECONDS(5)));
++}
++
++static void user_run(struct k_mem_domain *domain, uint8_t *page, uint8_t b)
++{
++	user_go(domain, page, b, false);
++}
++
++static struct k_mem_domain dom_a;
++static struct k_mem_domain dom_b;
++
++static void *domains_init(void)
++{
++	zassert_ok(k_mem_domain_init(&dom_a, 0, NULL));
++	zassert_ok(k_mem_domain_init(&dom_b, 0, NULL));
++
++	return NULL;
++}
++
++ZTEST(user_region, test_k_mem_user_region_contains)
++{
++	uintptr_t start = (uintptr_t)K_MEM_USER_REGION_START;
++	uintptr_t end = (uintptr_t)K_MEM_USER_REGION_END;
++
++	zassert_true(k_mem_user_region_contains(start, PAGE));
++	zassert_true(k_mem_user_region_contains(start, K_MEM_USER_REGION_SIZE));
++	zassert_true(k_mem_user_region_contains(end - PAGE, PAGE));
++	zassert_false(k_mem_user_region_contains(start - PAGE, PAGE));
++	zassert_false(k_mem_user_region_contains(end - PAGE, 2 * PAGE));
++	zassert_false(k_mem_user_region_contains(end, PAGE));
++	zassert_false(k_mem_user_region_contains(start, K_MEM_USER_REGION_SIZE + PAGE));
++	zassert_false(k_mem_user_region_contains(UINTPTR_MAX - PAGE + 1, PAGE));
++}
++
++/* the same address, a frame of its own in each domain, seen by that domain's threads only */
++ZTEST(user_region, test_arch_mem_domain_page_remap)
++{
++	uint8_t *page = page_pick();
++
++	frames_take();
++	frame_fill(phys[0], 'A');
++	frame_fill(phys[1], 'B');
++
++	zassert_ok(arch_mem_domain_page_remap(&dom_a, page, phys[0], K_MEM_PARTITION_P_RW_U_RW));
++	zassert_ok(arch_mem_domain_page_remap(&dom_b, page, phys[1], K_MEM_PARTITION_P_RW_U_RW));
++
++	user_run(&dom_a, page, 'a');
++	zassert_equal(frame_peek(phys[0], 1), 'A', "domain A read %c", frame_peek(phys[0], 1));
++	zassert_equal(frame_peek(phys[0], 2), 'a');
++	zassert_equal(frame_peek(phys[1], 1), 'B', "domain A's write reached domain B's frame");
++
++	user_run(&dom_b, page, 'b');
++	zassert_equal(frame_peek(phys[1], 1), 'B', "domain B read %c", frame_peek(phys[1], 1));
++	zassert_equal(frame_peek(phys[1], 2), 'b');
++	zassert_equal(frame_peek(phys[0], 2), 'a', "domain B's write reached domain A's frame");
++
++	/* pointed elsewhere: the next thread of A sees B's frame, B is unchanged */
++	zassert_ok(arch_mem_domain_page_remap(&dom_a, page, phys[1], K_MEM_PARTITION_P_RW_U_RW));
++	user_run(&dom_a, page, 'c');
++	zassert_equal(frame_peek(phys[1], 2), 'c');
++	zassert_equal(frame_peek(phys[0], 2), 'a');
++
++	zassert_ok(arch_mem_domain_page_unmap(&dom_a, page));
++	zassert_ok(arch_mem_domain_page_unmap(&dom_b, page));
++	frames_drop();
++}
++
++/* a cleared page faults in its domain and stays in the other; clearing twice is harmless */
++ZTEST(user_region, test_arch_mem_domain_page_unmap)
++{
++	uint8_t *page = page_pick();
++
++	frames_take();
++	frame_fill(phys[0], 'A');
++	frame_fill(phys[1], 'B');
++
++	zassert_ok(arch_mem_domain_page_remap(&dom_a, page, phys[0], K_MEM_PARTITION_P_RW_U_RW));
++	zassert_ok(arch_mem_domain_page_remap(&dom_b, page, phys[1], K_MEM_PARTITION_P_RW_U_RW));
++	zassert_ok(arch_mem_domain_page_unmap(&dom_a, page));
++
++	user_go(&dom_a, page, 'a', true);
++	zassert_equal(frame_peek(phys[0], 2), 'A', "the write landed after the page was cleared");
++	zassert_equal(frame_peek(phys[1], 2), 'B');
++
++	user_run(&dom_b, page, 'b');
++	zassert_equal(frame_peek(phys[1], 1), 'B');
++	zassert_equal(frame_peek(phys[1], 2), 'b');
++
++	zassert_ok(arch_mem_domain_page_unmap(&dom_a, page));
++	zassert_ok(arch_mem_domain_page_unmap(&dom_b, page));
++	zassert_equal(arch_mem_domain_page_unmap(&dom_a, page + 1), -EINVAL);
++	frames_drop();
++}
++
++#ifdef CONFIG_SYS_PROCESS
++static K_THREAD_STACK_DEFINE(child_stack, 2048);
++static struct k_thread child_thread;
++
++static void child_entry(void *p1, void *p2, void *p3)
++{
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++}
++
++/* a process from the system layer's pool, paused before its first instruction */
++static k_pid_t process_make(void)
++{
++	struct sys_clone_args args = {
++		.flags = SYS_CLONE_PAUSED,
++		.entry = child_entry,
++		.thread = &child_thread,
++		.stack = child_stack,
++		.stack_size = K_THREAD_STACK_SIZEOF(child_stack),
++		.prio = k_thread_priority_get(k_current_get()),
++		.options = K_USER,
++	};
++	k_pid_t child = NULL;
++	int ret = sys_clone(&args, &child);
++
++	zassert_ok(ret, "sys_clone: %d", ret);
++	zassert_not_null(child);
++
++	return child;
++}
++
++static void process_finish(k_pid_t child)
++{
++	int wstatus = -1;
++
++	k_thread_start(child);
++	zassert_ok(k_waitpid(child, NULL, &wstatus, 0, K_FOREVER));
++}
++
++/* a process's own ranges exclude one another; hints, fixed requests and the slot limit */
++ZTEST(user_region, test_sys_process_user_reserve)
++{
++	const uintptr_t base = (uintptr_t)K_MEM_USER_REGION_START;
++	const uintptr_t end = (uintptr_t)K_MEM_USER_REGION_END;
++	uintptr_t held[CONFIG_SYS_PROCESS_USER_RANGES];
++	uintptr_t addr;
++	k_pid_t child = process_make();
++	struct k_process *proc = child->process;
++	size_t n = 0;
++
++	/* a static process has no ranges */
++	zassert_equal(sys_process_user_reserve(k_current_get()->process, 0, PAGE, false, &addr),
++		      -EINVAL);
++
++	/* arguments */
++	zassert_equal(sys_process_user_reserve(proc, 0, 0, false, &addr), -EINVAL);
++	zassert_equal(sys_process_user_reserve(proc, 0, PAGE + 1, false, &addr), -EINVAL);
++	zassert_equal(sys_process_user_reserve(proc, base + 1, PAGE, false, &addr), -EINVAL);
++	zassert_equal(sys_process_user_reserve(proc, base - PAGE, PAGE, true, &addr), -EINVAL);
++	zassert_equal(sys_process_user_reserve(proc, end - PAGE, 2 * PAGE, true, &addr), -EINVAL);
++	zassert_equal(sys_process_user_reserve(proc, 0, PAGE, true, &addr), -EINVAL);
++	zassert_equal(sys_process_user_reserve(proc, 0, PAGE, false, NULL), -EINVAL);
++
++	/* fixed: at the address, once */
++	zassert_ok(sys_process_user_reserve(proc, base + PAGE, 2 * PAGE, true, &addr));
++	zassert_equal(addr, base + PAGE);
++	held[n++] = addr;
++	zassert_equal(sys_process_user_reserve(proc, base + 2 * PAGE, PAGE, true, &addr), -EEXIST);
++	zassert_equal(sys_process_user_reserve(proc, base, 2 * PAGE, true, &addr), -EEXIST);
++
++	/* a hint is taken when free, else the highest free range */
++	zassert_ok(sys_process_user_reserve(proc, base + 4 * PAGE, PAGE, false, &addr));
++	zassert_equal(addr, base + 4 * PAGE);
++	held[n++] = addr;
++	zassert_ok(sys_process_user_reserve(proc, base + 4 * PAGE, PAGE, false, &addr));
++	zassert_equal(addr, end - PAGE);
++	held[n++] = addr;
++	zassert_ok(sys_process_user_reserve(proc, 0, 2 * PAGE, false, &addr));
++	zassert_equal(addr, end - 3 * PAGE, "below the range in the way");
++	held[n++] = addr;
++
++	/* every slot taken: the next request fails, a release frees one */
++	while (n < ARRAY_SIZE(held)) {
++		zassert_ok(sys_process_user_reserve(proc, 0, PAGE, false, &held[n]));
++		n++;
++	}
++	zassert_equal(sys_process_user_reserve(proc, 0, PAGE, false, &addr), -ENOMEM);
++	zassert_ok(sys_process_user_release(proc, held[0], 2 * PAGE));
++	zassert_ok(sys_process_user_reserve(proc, held[0], 2 * PAGE, true, &addr));
++
++	/* a range as large as the region fits only an empty record */
++	zassert_equal(sys_process_user_reserve(proc, 0, K_MEM_USER_REGION_SIZE, false, &addr),
++		      -ENOMEM);
++	for (size_t i = 0; i < n; i++) {
++		size_t size = (i == 0 || i == 3) ? 2 * PAGE : PAGE;
++
++		zassert_ok(sys_process_user_release(proc, held[i], size));
++	}
++	zassert_ok(sys_process_user_reserve(proc, 0, K_MEM_USER_REGION_SIZE, false, &addr));
++	zassert_equal(addr, base);
++	zassert_ok(sys_process_user_release(proc, addr, K_MEM_USER_REGION_SIZE));
++
++	process_finish(child);
++}
++
++/* only a range as reserved is released */
++ZTEST(user_region, test_sys_process_user_release)
++{
++	const uintptr_t base = (uintptr_t)K_MEM_USER_REGION_START;
++	uintptr_t addr;
++	k_pid_t child = process_make();
++	struct k_process *proc = child->process;
++
++	zassert_equal(sys_process_user_release(k_current_get()->process, base, PAGE), -EINVAL);
++	zassert_equal(sys_process_user_release(proc, base, PAGE), -ENOENT);
++
++	zassert_ok(sys_process_user_reserve(proc, base, 2 * PAGE, true, &addr));
++	zassert_equal(sys_process_user_release(proc, base, PAGE), -ENOENT, "a part of a range");
++	zassert_equal(sys_process_user_release(proc, base + PAGE, PAGE), -ENOENT);
++	zassert_equal(sys_process_user_release(proc, base, 0), -ENOENT);
++	zassert_ok(sys_process_user_release(proc, base, 2 * PAGE));
++	zassert_equal(sys_process_user_release(proc, base, 2 * PAGE), -ENOENT, "released twice");
++
++	/* the record is empty again */
++	zassert_ok(sys_process_user_reserve(proc, 0, K_MEM_USER_REGION_SIZE, false, &addr));
++	zassert_ok(sys_process_user_release(proc, addr, K_MEM_USER_REGION_SIZE));
++
++	process_finish(child);
++}
++#endif /* CONFIG_SYS_PROCESS */
++
++ZTEST_SUITE(user_region, NULL, domains_init, NULL, NULL, NULL);
+diff --git a/tests/kernel/mem_protect/user_region/testcase.yaml b/tests/kernel/mem_protect/user_region/testcase.yaml
+new file mode 100644
+index 00000000000..c632aba92aa
+--- /dev/null
++++ b/tests/kernel/mem_protect/user_region/testcase.yaml
+@@ -0,0 +1,19 @@
++common:
++  ignore_faults: true
++  tags:
++    - kernel
++    - mmu
++    - userspace
++  filter: CONFIG_ARCH_HAS_MEM_USER_REGION and CONFIG_MMU and CONFIG_ARCH_HAS_USERSPACE
++  platform_key:
++    - arch
++    - simulation
++tests:
++  kernel.memory_protection.user_region:
++    extra_configs:
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      # a per-domain remap needs the kernel on the domain's page tables
++      - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
++      # the private leaf tables of two domains and a process's own
++      - platform:qemu_riscv64/qemu_virt_riscv64:CONFIG_MAX_XLAT_TABLES=48
