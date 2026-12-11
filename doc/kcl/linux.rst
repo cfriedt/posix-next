@@ -74,6 +74,26 @@ whose segments share a page is refused with ``ENOEXEC``; toolchains align
 segments to the page size by default. The loader needs per-domain page remapping
 (:kconfig:option:`CONFIG_ARCH_HAS_MEM_PAGE_REMAP`), which on x86 means
 :kconfig:option:`CONFIG_X86_KPTI` off.
+
+With :kconfig:option:`CONFIG_MEM_USER_REGION` the image lies in the user
+region, where its addresses are the process's own, and
+:kconfig:option:`CONFIG_KCL_LINUX_EXEC_FIXED` then accepts executables linked
+at a fixed address (``ET_EXEC``: ``-static`` without ``-static-pie``,
+``-no-pie``, Go's default), placed at their link addresses; two processes may
+run the same one at once, and a Linux ``execve()`` of one over a running image
+at the same addresses drops the running image first, so a failure past that
+point ends the process, as on Linux. The toolchain's default text address
+(0x400000 on x86_64 and AArch64, 0x10000 on RISC-V) must lie in the region: on
+``qemu_x86_64`` RAM begins at 0 and the kernel is identity mapped, so the
+samples move the kernel up inside RAM (:kconfig:option:`CONFIG_SRAM_OFFSET` and
+:kconfig:option:`CONFIG_KERNEL_VM_OFFSET` at 64 MiB, 128 MiB of RAM in
+:file:`boards/qemu_x86_64.overlay`) and give the region the memory below it,
+whose page frames stay ordinary free frames; the build refuses the option when
+the default address is outside the region. Any board whose RAM window contains
+that address needs the same fragment. Linking the kernel in the upper half of
+the address space, as Linux does, would free the whole lower half on every
+board without moving RAM, at the cost of a kernel code model change and a
+non-identity boot path on x86_64; nothing else needs it, so it was not done.
 A running executable is held against writers as a native image is
 (:kconfig:option:`CONFIG_ZVFS_TEXT_BUSY`, which the layer implies): opening it
 for writing or truncating it fails with ``ETXTBSY``, and so does running a file
