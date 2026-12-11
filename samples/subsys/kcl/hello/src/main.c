@@ -25,6 +25,14 @@ static const uint8_t guest_xz[] __aligned(8) = {
 #include "hello.inc"
 };
 
+#ifdef CONFIG_KCL_LINUX_EXEC_FIXED
+#define GUEST_FIXED_PATH "/bin/hello-fixed"
+
+static const uint8_t guest_fixed_xz[] __aligned(8) = {
+#include "hello-fixed.inc"
+};
+#endif /* CONFIG_KCL_LINUX_EXEC_FIXED */
+
 static int spawn(k_pid_t *child, const char *path, char *const argv[], char *const envp[])
 {
 	struct sys_clone_args args = {
@@ -51,6 +59,52 @@ static int spawn(k_pid_t *child, const char *path, char *const argv[], char *con
 
 	return 0;
 }
+
+#ifdef CONFIG_KCL_LINUX_EXEC_FIXED
+/* the same program linked at a fixed address: two instances at once, at the same addresses */
+static int fixed_pair(void)
+{
+	static char *const argv[] = {GUEST_FIXED_PATH, "fixed", NULL};
+	static char *const envp[] = {"LANG=C", NULL};
+	k_pid_t pid[2];
+	int exited = 0;
+	long n;
+	int ret;
+
+	n = xz_extract(guest_fixed_xz, sizeof(guest_fixed_xz), GUEST_FIXED_PATH);
+	if (n < 0) {
+		printf("extracting %s failed: %ld\n", GUEST_FIXED_PATH, n);
+		return (int)n;
+	}
+	printf("running two of %s (%ld bytes)\n", GUEST_FIXED_PATH, n);
+	for (int i = 0; i < 2; i++) {
+		ret = spawn(&pid[i], GUEST_FIXED_PATH, argv, envp);
+		if (ret < 0) {
+			printf("spawning %s failed: %d\n", GUEST_FIXED_PATH, ret);
+			return ret;
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		int status = 0;
+
+		ret = k_waitpid(pid[i], NULL, &status, 0, K_FOREVER);
+		if (ret < 0) {
+			printf("waiting for %s failed: %d\n", GUEST_FIXED_PATH, ret);
+			return ret;
+		}
+		if (K_WIFEXITED(status)) {
+			printf("%s exited with status %d\n", GUEST_FIXED_PATH,
+			       K_WEXITSTATUS(status));
+		} else if (K_WIFSIGNALED(status)) {
+			printf("%s killed by signal %d\n", GUEST_FIXED_PATH, K_WTERMSIG(status));
+		}
+		exited += K_WIFEXITED(status) && (K_WEXITSTATUS(status) == 42);
+	}
+	printf("%s: %d of 2 exited with status 42\n", GUEST_FIXED_PATH, exited);
+
+	return 0;
+}
+#endif /* CONFIG_KCL_LINUX_EXEC_FIXED */
 
 int main(void)
 {
@@ -89,6 +143,12 @@ int main(void)
 	} else if (K_WIFSIGNALED(status)) {
 		printf("%s killed by signal %d\n", GUEST_PATH, K_WTERMSIG(status));
 	}
+#ifdef CONFIG_KCL_LINUX_EXEC_FIXED
+	ret = fixed_pair();
+	if (ret < 0) {
+		return ret;
+	}
+#endif /* CONFIG_KCL_LINUX_EXEC_FIXED */
 	printf("kcl linux hello sample complete\n");
 
 	return 0;

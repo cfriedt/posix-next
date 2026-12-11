@@ -35,6 +35,17 @@ else()
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/hello.c
     COMMENT "Building the Linux guest with ${HOST_CC}"
   )
+  if(CONFIG_KCL_LINUX_EXEC_FIXED)
+    # the same program linked at the toolchain's fixed default address (ET_EXEC)
+    set(guest_fixed ${CMAKE_CURRENT_BINARY_DIR}/hello-fixed)
+    add_custom_command(
+      OUTPUT ${guest_fixed}
+      COMMAND ${HOST_CC} -static -no-pie -O2 -Wall -o ${guest_fixed}
+              ${CMAKE_CURRENT_SOURCE_DIR}/guest/hello.c
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/hello.c
+      COMMENT "Building the fixed-address Linux guest with ${HOST_CC}"
+    )
+  endif()
 endif()
 # stripped and compressed: inflated into the root file system at boot
 find_program(XZ xz REQUIRED)
@@ -53,3 +64,19 @@ add_dependencies(app guest)
 target_sources(app PRIVATE src/main.c)
 target_sources_ifdef(CONFIG_TRACING_USER app PRIVATE src/trace.c)
 generate_inc_file_for_target(app ${guest_xz} ${ZEPHYR_BINARY_DIR}/include/generated/hello.inc)
+
+if(CONFIG_KCL_LINUX_EXEC_FIXED AND guest_fixed)
+  set(guest_fixed_xz ${CMAKE_CURRENT_BINARY_DIR}/hello-fixed.xz)
+  add_custom_command(
+    OUTPUT ${guest_fixed_xz}
+    COMMAND ${CMAKE_STRIP} -o ${guest_fixed_xz}.elf ${guest_fixed}
+    COMMAND sh -c "${XZ} --format=xz --check=crc32 --lzma2=preset=9e,dict=2MiB -c ${guest_fixed_xz}.elf > ${guest_fixed_xz}"
+    DEPENDS ${guest_fixed}
+    COMMENT "Stripping and compressing the fixed-address Linux guest"
+    VERBATIM
+  )
+  add_custom_target(guest_fixed DEPENDS ${guest_fixed} ${guest_fixed_xz})
+  add_dependencies(app guest_fixed)
+  generate_inc_file_for_target(app ${guest_fixed_xz}
+                               ${ZEPHYR_BINARY_DIR}/include/generated/hello-fixed.inc)
+endif()
