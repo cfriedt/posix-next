@@ -1,0 +1,51 @@
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+index 2408e4f1e90..dfa3bc0af27 100644
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -908,6 +908,7 @@ config RISCV_MMU
+ 	select ARCH_HAS_PROCESS_VM if USERSPACE
+ 	select ARCH_HAS_FORK_RESUME if USERSPACE
+ 	select ARCH_HAS_MEM_PAGE_REMAP if USERSPACE
++	select ARCH_HAS_MEM_USER_REGION if USERSPACE
+ 	select ARCH_MEM_DOMAIN_DATA if USERSPACE
+ 	select ARCH_MEM_DOMAIN_SYNCHRONOUS_API if USERSPACE
+ 	select ARCH_HAS_RESERVED_PAGE_FRAMES
+diff --git a/arch/riscv/core/mmu.c b/arch/riscv/core/mmu.c
+index 3c15540e16e..50e8e8dc180 100644
+--- a/arch/riscv/core/mmu.c
++++ b/arch/riscv/core/mmu.c
+@@ -1888,6 +1886,34 @@ int arch_mem_domain_page_remap(struct k_mem_domain *domain, void *virt, uintptr_
+ 
+ 	return ret;
+ }
++
++#ifdef CONFIG_MEM_USER_REGION
++int arch_mem_domain_page_unmap(struct k_mem_domain *domain, void *virt)
++{
++	uintptr_t va = (uintptr_t)virt;
++	k_spinlock_key_t key;
++
++	if ((va % PAGE_SIZE) != 0U) {
++		return -EINVAL;
++	}
++
++	key = k_spin_lock(&xlat_lock);
++
++	/* the kernel maps nothing in the user region: the entry goes, nothing comes back */
++	unmap_private_pages(domain->arch.ptables, va, PAGE_SIZE);
++	SFENCE_VMA_ASID(domain->arch.asid);
++#ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
++	if (domain->arch.kptables != NULL) {
++		unmap_private_pages(domain->arch.kptables, va, PAGE_SIZE);
++		SFENCE_VMA_ASID(domain->arch.kasid);
++	}
++#endif /* CONFIG_RISCV_MMU_KERNEL_VIEW */
++
++	k_spin_unlock(&xlat_lock, key);
++
++	return 0;
++}
++#endif /* CONFIG_MEM_USER_REGION */
+ #endif /* CONFIG_MEM_PAGE_REMAP */
+ 
+ int arch_mem_domain_thread_add(struct k_thread *thread)
