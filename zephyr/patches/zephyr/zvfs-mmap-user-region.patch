@@ -1,0 +1,340 @@
+diff --git a/lib/os/zvfs/zvfs_mmap.c b/lib/os/zvfs/zvfs_mmap.c
+--- a/lib/os/zvfs/zvfs_mmap.c
++++ b/lib/os/zvfs/zvfs_mmap.c
+@@ -173,6 +173,20 @@ static inline k_tid_t owner_self(void)
+ }
+ #endif /* CONFIG_PROCESS */
+ 
++#if defined(CONFIG_MEM_USER_REGION) && defined(CONFIG_ZVFS_MMAP_PLACED)
++/* placed in the user region: the pages are the domain's alone, the kernel maps none of them */
++static inline __maybe_unused bool mapping_user_region(const struct zvfs_mapping *m)
++{
++	return m->placed && k_mem_user_region_contains((uintptr_t)m->addr, m->len);
++}
++#else
++static inline __maybe_unused bool mapping_user_region(const struct zvfs_mapping *m)
++{
++	ARG_UNUSED(m);
++	return false;
++}
++#endif /* CONFIG_MEM_USER_REGION && CONFIG_ZVFS_MMAP_PLACED */
++
+ /* an operation reaches the caller's own mappings only; a root parked for its pieces is nobody's */
+ static inline bool mapping_mine(const struct zvfs_mapping *m)
+ {
+@@ -679,7 +693,9 @@ static void pc_pages_dup(struct zvfs_mapping *m, size_t from, size_t to, struct
+ /* the kernel's mapping of [start, end) of a root's range, and its hold on the file's pages */
+ static void pc_kview_drop(struct zvfs_mapping *root, uint8_t *start, uint8_t *end)
+ {
+-	(void)arch_mem_unmap(start, end - start);
++	if (!mapping_user_region(root)) {
++		(void)arch_mem_unmap(start, end - start);
++	}
+ 	K_SPINLOCK(&list_lock) {
+ 		for (uint8_t *page = start; page < end; page += MMAP_PAGE) {
+ 			size_t i = (page - (uint8_t *)root->mem) / MMAP_PAGE;
+@@ -772,21 +788,28 @@ static int pc_storage_alloc(struct zvfs_mapping *m)
+ 	m->mem_size = m->len;
+ 	for (size_t i = 0; i < n; i++) {
+ 		struct pc_page *pg = &pc_zero;
++		/* the kernel's view of the page; none in the user region */
++		const bool kview = !mapping_user_region(m);
+ 
+ 		if (!anon) {
+ 			pg = pc_page_get(m, m->pc, first + i, size);
+ 			if (pg == NULL) {
+ 				goto fail;
+ 			}
+-			K_SPINLOCK(&list_lock) {
+-				pg->refs++;
++			if (kview) {
++				K_SPINLOCK(&list_lock) {
++					pg->refs++;
++				}
+ 			}
+ 		} else {
+ 			K_SPINLOCK(&list_lock) {
+-				pg->refs += 2;
++				pg->refs += kview ? 2 : 1;
+ 			}
+ 		}
+ 		m->pages[i] = pg;
++		if (!kview) {
++			continue;
++		}
+ 		m->kview[i] = pg;
+ 		/* a run of contiguous frames is mapped at once */
+ 		if ((run != 0U) && (pc_page_phys(pg) != run_phys + run * MMAP_PAGE)) {
+@@ -1132,6 +1155,22 @@ static int mapping_user_grant(struct zvfs_mapping *m, int prot)
+ 		.size = ((m->mem != NULL) && !IS_ENABLED(CONFIG_MMU)) ? m->mem_size : m->len,
+ 		.attr = prot_to_attr(prot),
+ 	};
++#if defined(CONFIG_MEM_USER_REGION) && defined(CONFIG_ZVFS_MMAP_PLACED)
++	if (mapping_user_region(m)) {
++		/* no partition: the pages are set in the domain's tables one by one */
++		m->granted = true;
++		K_SPINLOCK(&list_lock) {
++			ret = pc_pages_apply(m);
++		}
++		if (ret != 0) {
++			m->granted = false;
++			return ret;
++		}
++		domain_apply_current(m->domain);
++
++		return 0;
++	}
++#endif /* CONFIG_MEM_USER_REGION && CONFIG_ZVFS_MMAP_PLACED */
+ 	if ((m->mem == NULL) && (alias_in_domain(m, true) != NULL)) {
+ 		/* an alias already holds the partition on these pages */
+ 		return 0;
+@@ -1174,6 +1213,15 @@ static void mapping_user_revoke(struct zvfs_mapping *m)
+ 	}
+ 	m->granted = false;
+ 
++#ifdef CONFIG_MEM_USER_REGION
++	if (mapping_user_region(m)) {
++		for (size_t idx = 0; idx < m->len / MMAP_PAGE; idx++) {
++			(void)arch_mem_domain_page_unmap(m->domain, m->addr + idx * MMAP_PAGE);
++		}
++		domain_apply_current(m->domain);
++		return;
++	}
++#endif /* CONFIG_MEM_USER_REGION */
+ 	heir = (m->mem == NULL) ? alias_in_domain(m, false) : NULL;
+ 	if (heir != NULL) {
+ 		/* the partition stays for the alias, which now owns it */
+@@ -1367,12 +1415,49 @@ static void pc_kernel_prot(struct zvfs_mapping *m, int prot)
+ 	if (mapping_private(m) || m->dirty) {
+ 		prot &= ~ZVFS_PROT_WRITE;
+ 	}
+-	(void)k_mem_update_flags(m->addr, m->len, prot_to_kernel_flags(prot));
++	if (!mapping_user_region(m)) {
++		(void)k_mem_update_flags(m->addr, m->len, prot_to_kernel_flags(prot));
++	}
+ 	K_SPINLOCK(&list_lock) {
+ 		pc_views_apply(mapping_root(m), m->addr, m->addr + m->len);
+ 	}
+ }
+ 
++#ifdef CONFIG_MEM_USER_REGION
++/* the kernel maps nothing in the user region: a window of its own, used under list_lock */
++static uint8_t *pc_cow_window;
++
++static int pc_cow_copy_window(const struct pc_page *pg, sys_sflist_t *frames)
++{
++	int ret;
++
++	if (pc_cow_window == NULL) {
++		pc_cow_window = z_mem_virt_reserve(MMAP_PAGE);
++		if (pc_cow_window == NULL) {
++			return -ENOMEM;
++		}
++	}
++	ret = arch_mem_map(pc_cow_window, pc_page_phys(pg), MMAP_PAGE, 0);
++	if (ret == 0) {
++		ret = z_mem_frames_copy_in(frames, pc_cow_window, MMAP_PAGE);
++		(void)arch_mem_unmap(pc_cow_window, MMAP_PAGE);
++	}
++
++	return ret;
++}
++#endif /* CONFIG_MEM_USER_REGION */
++
++/* page @a idx of @a m, as the mapping sees it, into @a frames */
++static int pc_cow_copy(struct zvfs_mapping *m, size_t idx, sys_sflist_t *frames)
++{
++#ifdef CONFIG_MEM_USER_REGION
++	if (mapping_user_region(m)) {
++		return pc_cow_copy_window(m->pages[idx], frames);
++	}
++#endif /* CONFIG_MEM_USER_REGION */
++	return z_mem_frames_copy_in(frames, m->addr + idx * MMAP_PAGE, MMAP_PAGE);
++}
++
+ /* copy the page the mapping is about to write, or make the copy it holds alone writable */
+ static int pc_cow(struct zvfs_mapping *m, size_t idx)
+ {
+@@ -1387,8 +1472,7 @@ static int pc_cow(struct zvfs_mapping *m, size_t idx)
+ 		}
+ 		sys_sflist_init(&frames);
+ 		/* the page as this mapping sees it now */
+-		if ((pc_frames_alloc(&frames, 1) != 0) ||
+-		    (z_mem_frames_copy_in(&frames, m->addr + idx * MMAP_PAGE, MMAP_PAGE) != 0)) {
++		if ((pc_frames_alloc(&frames, 1) != 0) || (pc_cow_copy(m, idx, &frames) != 0)) {
+ 			z_mem_frames_free(&frames);
+ 			k_free(copy);
+ 			return -ENOMEM;
+@@ -2273,6 +2357,13 @@ int z_zvfs_mmap_placed(struct k_process *owner, struct k_mem_domain *domain, int
+ 	if (!supported_prot(prot)) {
+ 		return -ENOTSUP;
+ 	}
++#if defined(CONFIG_MEM_USER_REGION) && defined(CONFIG_USERSPACE)
++	/* the region has meaning in a domain of the owner's own only */
++	if (k_mem_user_region_contains((uintptr_t)addr, len) &&
++	    ((domain == NULL) || (domain == &k_mem_domain_default))) {
++		return -EINVAL;
++	}
++#endif /* CONFIG_MEM_USER_REGION && CONFIG_USERSPACE */
+ 	if (fd >= 0) {
+ 		entry = zvfs_fd_entry_get(fd);
+ 		if (entry == NULL) {
+diff --git a/tests/lib/zvfs_mmap/boards/qemu_x86_64.overlay b/tests/lib/zvfs_mmap/boards/qemu_x86_64.overlay
+new file mode 100644
+--- /dev/null
++++ b/tests/lib/zvfs_mmap/boards/qemu_x86_64.overlay
+@@ -0,0 +1,12 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* the board overlay replaces the application's: the disk it defines comes along */
++#include "../app.overlay"
++
++/* QEMU's default memory: room for the kernel at 64 MiB in the user region scenario */
++&dram0 {
++	reg = <0x0 0x8000000>;
++};
+diff --git a/tests/lib/zvfs_mmap/src/main.c b/tests/lib/zvfs_mmap/src/main.c
+--- a/tests/lib/zvfs_mmap/src/main.c
++++ b/tests/lib/zvfs_mmap/src/main.c
+@@ -12,6 +12,7 @@
+ #include <zephyr/kernel.h>
+ #include <zephyr/sys/fdtable.h>
+ #include <zephyr/sys/internal/fdtable_priv.h>
++#include <zephyr/sys/process.h>
+ #include <zephyr/sys/thread.h>
+ #include <zephyr/sys/zvfs.h>
+ #include <zephyr/sys/zvfs_fs.h>
+@@ -19,6 +20,7 @@
+ #include <zephyr/ztest_error_hook.h>
+ 
+ #include <kernel_internal.h>
++#include <mmu.h>
+ 
+ #define MNT   "/RAM:"
+ #define TFILE MNT "/mapped.bin"
+@@ -1558,6 +1560,78 @@ static void suite_teardown(void *arg)
+ 
+ #ifdef CONFIG_ZVFS_MMAP_PLACED
+ /* mappings the kernel places inside a range of its own, for a process, and writes itself */
++#ifdef CONFIG_MEM_USER_REGION
++static K_THREAD_STACK_ARRAY_DEFINE(region_stacks, 2, 2048);
++static struct k_thread region_threads[2];
++
++/* exits with the first byte of the page its process holds in the region */
++static void region_child(void *p1, void *p2, void *p3)
++{
++	volatile uint8_t *page = p1;
++
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++	k_exit(page[0]);
++}
++
++/* two processes, the same address in the user region, each with content of its own */
++static void placed_user_region(int fd)
++{
++	const uintptr_t linked = 0x400000;
++	const uintptr_t start = (uintptr_t)K_MEM_USER_REGION_START;
++	uintptr_t addr = k_mem_user_region_contains(linked, PAGE) ? linked : start;
++	const uint8_t byte[2] = {0x5a, 0xa5};
++	k_pid_t child[2];
++	size_t free_before;
++
++	z_zvfs_mmap_orphans_release();
++	free_before = k_mem_free_get();
++	for (int i = 0; i < 2; i++) {
++		struct sys_clone_args args = {
++			.flags = SYS_CLONE_PAUSED,
++			.entry = region_child,
++			.p1 = (void *)addr,
++			.thread = &region_threads[i],
++			.stack = region_stacks[i],
++			.stack_size = K_THREAD_STACK_SIZEOF(region_stacks[i]),
++			.prio = k_thread_priority_get(k_current_get()),
++			.options = K_USER,
++		};
++		struct k_process *proc;
++		struct k_mem_domain *domain;
++		uintptr_t got;
++
++		zassert_ok(sys_clone(&args, &child[i]));
++		proc = child[i]->process;
++		domain = child[i]->mem_domain_info.mem_domain;
++		/* the kernel's view and the shared default domain have no place in the region */
++		zassert_equal(z_zvfs_mmap_placed(proc, NULL, fd, 0, PAGE, RW, (void *)addr),
++			      -EINVAL);
++		zassert_equal(z_zvfs_mmap_placed(proc, &k_mem_domain_default, fd, 0, PAGE, RW,
++						 (void *)addr),
++			      -EINVAL);
++		zassert_ok(sys_process_user_reserve(proc, addr, PAGE, true, &got));
++		zassert_equal(got, addr);
++		zassert_ok(z_zvfs_mmap_placed(proc, domain, fd, 0, PAGE, RW, (void *)addr));
++		/* the file's page, copied for this process alone and written through the window */
++		zassert_ok(z_zvfs_mmap_write(proc, (void *)addr, &byte[i], 1));
++	}
++	for (int i = 0; i < 2; i++) {
++		int wstatus = -1;
++
++		k_thread_start(child[i]);
++		zassert_ok(k_waitpid(child[i], NULL, &wstatus, 0, K_FOREVER));
++		zassert_true(K_WIFEXITED(wstatus), "wait status 0x%x", wstatus);
++		zassert_equal(K_WEXITSTATUS(wstatus), byte[i], "process %d read 0x%x", i,
++			      K_WEXITSTATUS(wstatus));
++	}
++	/* the mappings went with their processes */
++	z_zvfs_mmap_orphans_release();
++	zassert_equal(k_mem_free_get(), free_before, "%zu bytes not given back",
++		      free_before - k_mem_free_get());
++}
++#endif /* CONFIG_MEM_USER_REGION */
++
+ ZTEST(zvfs_mmap, test_z_zvfs_mmap_placed)
+ {
+ 	struct k_process *self = k_current_get()->process;
+@@ -1639,6 +1713,9 @@ ZTEST(zvfs_mmap, test_z_zvfs_mmap_placed)
+ 		      IS_ENABLED(CONFIG_ZVFS_PAGE_CACHE_RETAIN) ? free_mapped : free_before,
+ 		      "%zu bytes not given back", free_before - k_mem_free_get());
+ 	z_mem_virt_release(span, 3 * PAGE);
++#ifdef CONFIG_MEM_USER_REGION
++	placed_user_region(fd);
++#endif
+ 	zassert_ok(zvfs_close(fd));
+ }
+ #endif /* CONFIG_ZVFS_MMAP_PLACED */
+diff --git a/tests/lib/zvfs_mmap/testcase.yaml b/tests/lib/zvfs_mmap/testcase.yaml
+--- a/tests/lib/zvfs_mmap/testcase.yaml
++++ b/tests/lib/zvfs_mmap/testcase.yaml
+@@ -154,3 +154,30 @@ tests:
+       - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
+       # the kernel view of the test's own domain and the private leaf tables of its copies
+       - platform:qemu_riscv64/qemu_virt_riscv64:CONFIG_MAX_XLAT_TABLES=48
++  libraries.zvfs_mmap.page_cache.user_region:
++    # placed mappings in the user region: two processes hold the same address
++    filter: CONFIG_ARCH_HAS_MEM_USER_REGION and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
++    tags: userspace
++    platform_allow:
++      - qemu_x86_64
++      - qemu_cortex_a53
++      - qemu_riscv64
++    extra_configs:
++      - CONFIG_ZVFS_PAGE_CACHE=y
++      - CONFIG_FILE_SYSTEM_TMPFS=y
++      - CONFIG_ZVFS_MMAP_PLACED=y
++      - CONFIG_MEM_USER_REGION=y
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_PROCESS=y
++      - CONFIG_SYS_PROCESS=y
++      - CONFIG_SYS_THREAD=y
++      - CONFIG_HEAP_MEM_POOL_SIZE=131072
++      - platform:qemu_x86_64/atom:CONFIG_X86_KPTI=n
++      # RAM begins at 0 on this board: the kernel moves up, the region takes the 64 MiB below
++      - platform:qemu_x86_64/atom:CONFIG_SRAM_OFFSET=0x4000000
++      - platform:qemu_x86_64/atom:CONFIG_KERNEL_VM_OFFSET=0x4000000
++      - platform:qemu_x86_64/atom:CONFIG_KERNEL_VM_SIZE=0x8000000
++      - platform:qemu_x86_64/atom:CONFIG_MEM_USER_REGION_BASE=0x10000
++      - platform:qemu_x86_64/atom:CONFIG_MEM_USER_REGION_SIZE=0x3ff0000
++      - platform:qemu_riscv64/qemu_virt_riscv64:CONFIG_MAX_XLAT_TABLES=48
