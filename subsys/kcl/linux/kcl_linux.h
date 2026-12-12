@@ -76,6 +76,10 @@ struct zkcl_linux_process {
 	uintptr_t phdr;		/* the program headers, as loaded */
 	uint16_t phnum;
 	uint16_t phentsize;
+	/* the interpreter named by the executable, placed like a second image; NULL without one */
+	struct zkcl_linux_image *interp;
+	uintptr_t interp_base;
+	uintptr_t interp_entry;
 	uintptr_t brk_start;
 	uintptr_t brk;
 	uintptr_t brk_end;

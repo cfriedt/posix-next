@@ -168,7 +168,7 @@ void zkcl_linux_start(void *p1, void *p2, void *p3)
 		{AT_PHENT, info.phentsize},
 		{AT_PHNUM, info.phnum},
 		{AT_PAGESZ, ZKCL_LINUX_PAGE_SIZE},
-		{AT_BASE, 0},
+		{AT_BASE, info.base},
 		{AT_FLAGS, 0},
 		{AT_ENTRY, info.entry},
 		{AT_UID, 0},
@@ -191,5 +191,5 @@ void zkcl_linux_start(void *p1, void *p2, void *p3)
 	*vec++ = 0;
 
 	zkcl_linux_enter();
-	jump(sp, info.entry);
+	jump(sp, info.start);
 }

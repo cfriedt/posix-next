@@ -33,6 +33,10 @@ extern "C" {
 struct zkcl_linux_process_info {
 	/** Entry point, relocated */
 	uintptr_t entry;
+	/** Where the leader enters: the interpreter's entry point when there is one, else entry */
+	uintptr_t start;
+	/** The interpreter's load address, 0 without one */
+	uintptr_t base;
 	/** Program header table, as loaded */
 	uintptr_t phdr;
 	/** Number of program headers */
