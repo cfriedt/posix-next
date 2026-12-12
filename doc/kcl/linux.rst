@@ -105,6 +105,24 @@ executable in user mode. Any process creation over :c:func:`sys_exec_load`,
 executables like any other image. The layer depends on no POSIX option: it
 selects the kernel, ``sys_`` and ZVFS services it is built on.
 
+With :kconfig:option:`CONFIG_KCL_LINUX_EXEC_DYNAMIC` an executable with an
+interpreter runs too: the loader it names, the C library's
+``ld-linux-x86-64.so.2`` on x86_64, is placed from the file system like a
+second position-independent image and entered with ``AT_BASE`` its load
+address and ``AT_ENTRY`` the program's; it then maps the shared libraries
+itself, so the image must hold them at their Linux paths (the hello sample's
+``dynamic`` scenario carries the host's loader and ``libc.so.6``).
+
+``mmap()`` and its family are the page cache's own: a file mapping shares the
+file's pages, a private one copies a page when it is written, a shared
+writable one is written back, ``MAP_FIXED`` replaces whatever the process had
+at the address, as a dynamic loader lays a library's segments over its first
+one, ``munmap()`` may take part of a mapping, and a fork copies every mapping
+with the address space. Each mapping is a partition of the process's domain;
+the samples set :kconfig:option:`CONFIG_MAX_DOMAIN_PARTITIONS` to 32.
+``mprotect()`` changes the access of mapped regions and leaves the loader's
+own memory, the executable's segments and the stack, as it was given.
+
 A Linux executable runs its own thread-local storage: on x86_64 the FS base it
 sets with ``arch_prctl()`` is switched in on every return to user mode and the
 kernel's own TLS base on every entry (:kconfig:option:`CONFIG_USER_THREAD_POINTER`).
