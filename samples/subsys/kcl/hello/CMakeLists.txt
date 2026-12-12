@@ -35,6 +35,25 @@ else()
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/hello.c
     COMMENT "Building the Linux guest with ${HOST_CC}"
   )
+  if(CONFIG_KCL_LINUX_EXEC_DYNAMIC)
+    # the same program dynamically linked, with the host's loader and C library beside it
+    set(guest_dyn ${CMAKE_CURRENT_BINARY_DIR}/hello-dyn)
+    add_custom_command(
+      OUTPUT ${guest_dyn}
+      COMMAND ${HOST_CC} -O2 -Wall -o ${guest_dyn} ${CMAKE_CURRENT_SOURCE_DIR}/guest/hello.c
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/guest/hello.c
+      COMMENT "Building the dynamically linked Linux guest with ${HOST_CC}"
+    )
+    execute_process(COMMAND ${HOST_CC} -print-file-name=libc.so.6
+                    OUTPUT_VARIABLE host_libc OUTPUT_STRIP_TRAILING_WHITESPACE)
+    execute_process(COMMAND ${HOST_CC} -print-file-name=ld-linux-x86-64.so.2
+                    OUTPUT_VARIABLE host_ldso OUTPUT_STRIP_TRAILING_WHITESPACE)
+    foreach(lib host_libc host_ldso)
+      if(NOT EXISTS "${${lib}}")
+        message(FATAL_ERROR "the host's ${lib} was not found by ${HOST_CC}")
+      endif()
+    endforeach()
+  endif()
   if(CONFIG_KCL_LINUX_EXEC_FIXED)
     # the same program linked at the toolchain's fixed default address (ET_EXEC)
     set(guest_fixed ${CMAKE_CURRENT_BINARY_DIR}/hello-fixed)
@@ -64,6 +83,25 @@ add_dependencies(app guest)
 target_sources(app PRIVATE src/main.c)
 target_sources_ifdef(CONFIG_TRACING_USER app PRIVATE src/trace.c)
 generate_inc_file_for_target(app ${guest_xz} ${ZEPHYR_BINARY_DIR}/include/generated/hello.inc)
+
+if(CONFIG_KCL_LINUX_EXEC_DYNAMIC AND guest_dyn)
+  # the guest, the loader and the C library, each compressed on its own
+  set(dyn_files "${guest_dyn}" "${host_ldso}" "${host_libc}")
+  set(dyn_names hello-dyn ld-linux-x86-64.so.2 libc.so.6)
+  foreach(src name IN ZIP_LISTS dyn_files dyn_names)
+    set(xz_out ${CMAKE_CURRENT_BINARY_DIR}/${name}.xz)
+    add_custom_command(
+      OUTPUT ${xz_out}
+      COMMAND sh -c "${XZ} --format=xz --check=crc32 --lzma2=preset=9e,dict=2MiB -c ${src} > ${xz_out}"
+      DEPENDS ${src}
+      COMMENT "Compressing ${name}"
+      VERBATIM
+    )
+    add_custom_target(guest_${name} DEPENDS ${xz_out})
+    add_dependencies(app guest_${name})
+    generate_inc_file_for_target(app ${xz_out} ${ZEPHYR_BINARY_DIR}/include/generated/${name}.inc)
+  endforeach()
+endif()
 
 if(CONFIG_KCL_LINUX_EXEC_FIXED AND guest_fixed)
   set(guest_fixed_xz ${CMAKE_CURRENT_BINARY_DIR}/hello-fixed.xz)

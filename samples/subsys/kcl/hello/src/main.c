@@ -25,6 +25,21 @@ static const uint8_t guest_xz[] __aligned(8) = {
 #include "hello.inc"
 };
 
+#ifdef CONFIG_KCL_LINUX_EXEC_DYNAMIC
+#define GUEST_DYN_PATH "/bin/hello-dyn"
+
+static const uint8_t guest_dyn_xz[] __aligned(8) = {
+#include "hello-dyn.inc"
+};
+/* the host's loader and C library, at the paths a Linux program expects */
+static const uint8_t ldso_xz[] __aligned(8) = {
+#include "ld-linux-x86-64.so.2.inc"
+};
+static const uint8_t libc_xz[] __aligned(8) = {
+#include "libc.so.6.inc"
+};
+#endif /* CONFIG_KCL_LINUX_EXEC_DYNAMIC */
+
 #ifdef CONFIG_KCL_LINUX_EXEC_FIXED
 #define GUEST_FIXED_PATH "/bin/hello-fixed"
 
@@ -59,6 +74,62 @@ static int spawn(k_pid_t *child, const char *path, char *const argv[], char *con
 
 	return 0;
 }
+
+#ifdef CONFIG_KCL_LINUX_EXEC_DYNAMIC
+static int extract(const uint8_t *xz, size_t size, const char *path)
+{
+	long n = xz_extract(xz, size, path);
+
+	if (n < 0) {
+		printf("extracting %s failed: %ld\n", path, n);
+		return (int)n;
+	}
+	printf("%s: %ld bytes\n", path, n);
+
+	return 0;
+}
+
+/* the same program dynamically linked: its loader maps the C library itself */
+static int dynamic_run(void)
+{
+	static char *const argv[] = {GUEST_DYN_PATH, "dynamic", NULL};
+	static char *const envp[] = {"LANG=C", NULL};
+	k_pid_t pid;
+	int status = 0;
+	int ret;
+
+	(void)fs_mkdir("/lib");
+	(void)fs_mkdir("/lib/x86_64-linux-gnu");
+	(void)fs_mkdir("/lib64");
+	ret = extract(ldso_xz, sizeof(ldso_xz), "/lib64/ld-linux-x86-64.so.2");
+	if (ret == 0) {
+		ret = extract(libc_xz, sizeof(libc_xz), "/lib/x86_64-linux-gnu/libc.so.6");
+	}
+	if (ret == 0) {
+		ret = extract(guest_dyn_xz, sizeof(guest_dyn_xz), GUEST_DYN_PATH);
+	}
+	if (ret < 0) {
+		return ret;
+	}
+	ret = spawn(&pid, GUEST_DYN_PATH, argv, envp);
+	if (ret < 0) {
+		printf("spawning %s failed: %d\n", GUEST_DYN_PATH, ret);
+		return ret;
+	}
+	ret = k_waitpid(pid, NULL, &status, 0, K_FOREVER);
+	if (ret < 0) {
+		printf("waiting for %s failed: %d\n", GUEST_DYN_PATH, ret);
+		return ret;
+	}
+	if (K_WIFEXITED(status)) {
+		printf("%s exited with status %d\n", GUEST_DYN_PATH, K_WEXITSTATUS(status));
+	} else if (K_WIFSIGNALED(status)) {
+		printf("%s killed by signal %d\n", GUEST_DYN_PATH, K_WTERMSIG(status));
+	}
+
+	return 0;
+}
+#endif /* CONFIG_KCL_LINUX_EXEC_DYNAMIC */
 
 #ifdef CONFIG_KCL_LINUX_EXEC_FIXED
 /* the same program linked at a fixed address: two instances at once, at the same addresses */
@@ -149,6 +220,12 @@ int main(void)
 		return ret;
 	}
 #endif /* CONFIG_KCL_LINUX_EXEC_FIXED */
+#ifdef CONFIG_KCL_LINUX_EXEC_DYNAMIC
+	ret = dynamic_run();
+	if (ret < 0) {
+		return ret;
+	}
+#endif /* CONFIG_KCL_LINUX_EXEC_DYNAMIC */
 	printf("kcl linux hello sample complete\n");
 
 	return 0;
