@@ -133,7 +133,7 @@ ZKCL_LINUX_IMPL(msync)(unsigned long start, size_t len, int flags)
 	return 0;
 }
 
-/* [start, start + len) is memory the loader gave the process: image or stack */
+/* [start, start + len) is memory the loader gave the process: image, interpreter or stack */
 static bool loaded_range(const struct zkcl_linux_process *p, uintptr_t start, size_t len)
 {
 	const uintptr_t end = start + len;
@@ -148,6 +148,13 @@ static bool loaded_range(const struct zkcl_linux_process *p, uintptr_t start, si
 	}
 	if ((start >= stack) && (end <= stack + p->stack_size)) {
 		return true;
+	}
+	if (p->interp != NULL) {
+		const uintptr_t interp = (uintptr_t)p->interp->mem;
+
+		if ((start >= interp) && (end <= interp + p->interp->size)) {
+			return true;
+		}
 	}
 
 	return false;

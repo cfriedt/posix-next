@@ -93,6 +93,7 @@ static void image_unref(struct zkcl_linux_image *img)
 
 static void process_free(struct zkcl_linux_process *p)
 {
+	image_unref(p->interp);
 	image_unref(p->image);
 	if (p->stack_owned) {
 		k_free(p->stack_mem);
@@ -199,44 +200,44 @@ static int place(struct k_process *proc, struct k_mem_domain *domain, int fd, si
  */
 static int image_place(struct k_process *proc, struct k_mem_domain *domain, const char *path,
 		       const struct elf_phdr *ph, size_t nload, uintptr_t lo, uintptr_t hi,
-		       bool fixed, struct zkcl_linux_process *p)
+		       bool fixed, bool brk, struct zkcl_linux_image *img, uintptr_t *base)
 {
 	const bool last_rw = (ph[nload - 1].p_flags & PF_W) != 0U;
 	uintptr_t end;
 	int ret = 0;
 	int fd;
 
-	p->image->size = (hi - lo) + ROUND_UP(CONFIG_KCL_LINUX_BRK_SIZE, PAGE);
+	img->size = (hi - lo) + (brk ? ROUND_UP(CONFIG_KCL_LINUX_BRK_SIZE, PAGE) : 0);
 #ifdef CONFIG_MEM_USER_REGION
 	{
 		uintptr_t at;
 
 		/* the process's own addresses: at the link address when fixed */
-		ret = sys_process_user_reserve(proc, fixed ? lo : 0, p->image->size, fixed, &at);
+		ret = sys_process_user_reserve(proc, fixed ? lo : 0, img->size, fixed, &at);
 		if (ret != 0) {
 			return ret;
 		}
-		p->image->mem = (void *)at;
-		p->image->region = true;
+		img->mem = (void *)at;
+		img->region = true;
 	}
 #else
 	ARG_UNUSED(fixed);
-	p->image->mem = z_mem_virt_reserve(p->image->size);
-	if (p->image->mem == NULL) {
+	img->mem = z_mem_virt_reserve(img->size);
+	if (img->mem == NULL) {
 		return -ENOMEM;
 	}
 #endif /* CONFIG_MEM_USER_REGION */
-	p->base = (uintptr_t)p->image->mem - lo;
-	end = (uintptr_t)p->image->mem + p->image->size;
+	*base = (uintptr_t)img->mem - lo;
+	end = (uintptr_t)img->mem + img->size;
 	fd = zvfs_open(path, ZVFS_O_RDONLY, 0);
 	if (fd < 0) {
 		return -ENOENT;
 	}
 	for (size_t i = 0; (ret == 0) && (i < nload); i++) {
-		uintptr_t start = p->base + ROUND_DOWN(ph[i].p_vaddr, PAGE);
-		uintptr_t tail = p->base + ph[i].p_vaddr + ph[i].p_filesz;
+		uintptr_t start = *base + ROUND_DOWN(ph[i].p_vaddr, PAGE);
+		uintptr_t tail = *base + ph[i].p_vaddr + ph[i].p_filesz;
 		uintptr_t file_end = ROUND_UP(tail, PAGE);
-		uintptr_t mem_end = p->base + ROUND_UP(ph[i].p_vaddr + ph[i].p_memsz, PAGE);
+		uintptr_t mem_end = *base + ROUND_UP(ph[i].p_vaddr + ph[i].p_memsz, PAGE);
 		int prot = segment_prot(ph[i].p_flags);
 
 		ret = place(proc, domain, fd, ROUND_DOWN(ph[i].p_offset, PAGE), start, file_end,
@@ -250,9 +251,8 @@ static int image_place(struct k_process *proc, struct k_mem_domain *domain, cons
 				    ((i == nload - 1) && last_rw) ? end : mem_end, prot);
 		}
 	}
-	if ((ret == 0) && !last_rw) {
-		ret = place(proc, domain, -1, 0, p->base + hi, end,
-			    ZVFS_PROT_READ | ZVFS_PROT_WRITE);
+	if ((ret == 0) && !last_rw && (end > *base + hi)) {
+		ret = place(proc, domain, -1, 0, *base + hi, end, ZVFS_PROT_READ | ZVFS_PROT_WRITE);
 	}
 	(void)zvfs_close(fd);
 
@@ -301,7 +301,95 @@ static inline bool fixed_fits(uintptr_t lo, uintptr_t hi)
 }
 #endif /* CONFIG_KCL_LINUX_EXEC_FIXED */
 
-/* load a static executable into a fresh state: position independent, or fixed in the user region */
+#ifdef CONFIG_KCL_LINUX_EXEC_DYNAMIC
+/* the interpreter the executable names: a position-independent image of its own, no break area */
+static int interp_load(struct k_process *proc, struct k_mem_domain *domain, const char *path,
+		       struct zkcl_linux_process *p)
+{
+	struct elf_phdr *ph = NULL;
+	struct fs_file_t f;
+	elf_ehdr_t ehdr;
+	uintptr_t lo = UINTPTR_MAX;
+	uintptr_t hi = 0;
+	size_t nload = 0;
+	int ret;
+
+	fs_file_t_init(&f);
+	ret = fs_open(&f, path, FS_O_READ);
+	if (ret < 0) {
+		LOG_ERR("%s: interpreter not found: %d", path, ret);
+		return -ENOENT;
+	}
+	ret = read_at(&f, 0, &ehdr, sizeof(ehdr));
+	if (ret < 0) {
+		goto out;
+	}
+	ret = -ENOEXEC;
+	if ((memcmp(ehdr.e_ident, "\177ELF", 4) != 0) || (ehdr.e_type != ET_DYN) ||
+	    (ehdr.e_machine != ZKCL_LINUX_EM) || (ehdr.e_phentsize != sizeof(struct elf_phdr)) ||
+	    (ehdr.e_phnum == 0U) || (ehdr.e_phnum > PHDRS_MAX)) {
+		LOG_ERR("%s: not a position-independent interpreter for this machine", path);
+		goto out;
+	}
+	ph = k_malloc(ehdr.e_phnum * sizeof(*ph));
+	if (ph == NULL) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = read_at(&f, ehdr.e_phoff, ph, ehdr.e_phnum * sizeof(*ph));
+	if (ret < 0) {
+		goto out;
+	}
+	ret = -ENOEXEC;
+	for (size_t i = 0; i < ehdr.e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD) {
+			continue;
+		}
+		if (((nload > 0) && (ph[i].p_vaddr < ph[nload - 1].p_vaddr)) ||
+		    (ph[i].p_filesz > ph[i].p_memsz)) {
+			LOG_ERR("%s: malformed segment %zu", path, i);
+			goto out;
+		}
+		ph[nload++] = ph[i];
+		lo = MIN(lo, ROUND_DOWN(ph[i].p_vaddr, PAGE));
+		hi = MAX(hi, ROUND_UP(ph[i].p_vaddr + ph[i].p_memsz, PAGE));
+	}
+	if ((nload == 0) || !image_placeable(ph, nload)) {
+		LOG_ERR("%s: not placeable", path);
+		goto out;
+	}
+	p->interp = k_calloc(1, sizeof(*p->interp));
+	if (p->interp == NULL) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	p->interp->refs = ATOMIC_INIT(1);
+	ret = image_place(proc, domain, path, ph, nload, lo, hi, false, false, p->interp,
+			  &p->interp_base);
+	if (ret < 0) {
+		goto out;
+	}
+	p->interp_entry = p->interp_base + ehdr.e_entry;
+	LOG_DBG("%s: %zu segments at %p (bias %lx), entry %lx", path, nload, p->interp->mem,
+		(unsigned long)p->interp_base, (unsigned long)p->interp_entry);
+out:
+	k_free(ph);
+	(void)fs_close(&f);
+	return ret;
+}
+#else
+static inline int interp_load(struct k_process *proc, struct k_mem_domain *domain,
+			      const char *path, struct zkcl_linux_process *p)
+{
+	ARG_UNUSED(proc);
+	ARG_UNUSED(domain);
+	ARG_UNUSED(path);
+	ARG_UNUSED(p);
+	return -ENOEXEC;
+}
+#endif /* CONFIG_KCL_LINUX_EXEC_DYNAMIC */
+
+/* load an executable into a fresh state: static, or with its interpreter beside it */
 static int image_load(struct k_process *proc, const char *path, struct k_mem_domain *domain,
 		      struct zkcl_linux_process **out)
 {
@@ -316,6 +404,7 @@ static int image_load(struct k_process *proc, const char *path, struct k_mem_dom
 	size_t nload = 0;
 	size_t nparts;
 	size_t added = 0;
+	char interp[CONFIG_KCL_LINUX_INTERP_MAX] = "";
 	bool fixed;
 	int ret;
 
@@ -359,8 +448,14 @@ static int image_load(struct k_process *proc, const char *path, struct k_mem_dom
 	ret = -ENOEXEC;
 	for (size_t i = 0; i < ehdr.e_phnum; i++) {
 		if (ph[i].p_type == PT_INTERP) {
-			LOG_ERR("%s: dynamically linked", path);
-			goto out;
+			if (!IS_ENABLED(CONFIG_KCL_LINUX_EXEC_DYNAMIC) ||
+			    (ph[i].p_filesz == 0U) || (ph[i].p_filesz >= sizeof(interp)) ||
+			    (read_at(&f, ph[i].p_offset, interp, ph[i].p_filesz) < 0)) {
+				LOG_ERR("%s: dynamically linked", path);
+				goto out;
+			}
+			interp[ph[i].p_filesz] = '\0';
+			continue;
 		}
 		if (ph[i].p_type != PT_LOAD) {
 			continue;
@@ -415,7 +510,10 @@ static int image_load(struct k_process *proc, const char *path, struct k_mem_dom
 		ret = -ENOEXEC;
 		goto out;
 	}
-	ret = image_place(proc, domain, path, ph, nload, lo, hi, fixed, p);
+	ret = image_place(proc, domain, path, ph, nload, lo, hi, fixed, true, p->image, &p->base);
+	if ((ret == 0) && (interp[0] != '\0')) {
+		ret = interp_load(proc, domain, interp, p);
+	}
 	if (ret < 0) {
 		goto out;
 	}
@@ -464,6 +562,7 @@ out:
 		for (size_t i = 0; i < added; i++) {
 			(void)k_mem_domain_remove_partition(domain, &parts[i]);
 		}
+		image_unplace(proc, p->interp);
 		image_unplace(proc, p->image);
 		process_free(p);
 	}
@@ -564,9 +663,12 @@ static void old_image_drop(struct k_process *proc, struct k_mem_domain *domain,
 		(void)k_mem_domain_remove_partition(domain, &old->parts[i]);
 	}
 	old->nparts = 0;
+	image_unplace(proc, old->interp);
 	image_unplace(proc, old->image);
-	/* a fork child's share of the image is its own */
+	/* a fork child's share of the images is its own */
+	image_unref(old->interp);
 	image_unref(old->image);
+	old->interp = NULL;
 	old->image = NULL;
 	/* the program's own mappings; the new image's placed ones stay */
 	z_zvfs_munmap_owner(proc);
@@ -644,6 +746,9 @@ int zkcl_linux_process_clone(k_tid_t child)
 	}
 	memcpy(p, src, sizeof(*p));
 	atomic_inc(&p->image->refs);
+	if (p->interp != NULL) {
+		atomic_inc(&p->interp->refs);
+	}
 	p->stack_owned = false;
 	child->process->compat = p;
 #ifdef CONFIG_USER_THREAD_POINTER
@@ -663,6 +768,8 @@ int z_impl_zkcl_linux_process_info(struct zkcl_linux_process_info *info)
 		return -ENOENT;
 	}
 	info->entry = p->entry;
+	info->start = (p->interp != NULL) ? p->interp_entry : p->entry;
+	info->base = p->interp_base;
 	info->phdr = p->phdr;
 	info->phnum = p->phnum;
 	info->phentsize = p->phentsize;
