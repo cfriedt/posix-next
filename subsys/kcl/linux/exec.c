@@ -97,11 +97,6 @@ static void process_free(struct zkcl_linux_process *p)
 	if (p->stack_owned) {
 		k_free(p->stack_mem);
 	}
-	for (size_t i = 0; i < ARRAY_SIZE(p->maps); i++) {
-		if ((p->maps[i].part.size != 0U) && p->maps[i].owned) {
-			k_free((void *)p->maps[i].part.start);
-		}
-	}
 	k_free(p);
 }
 
@@ -573,12 +568,8 @@ static void old_image_drop(struct k_process *proc, struct k_mem_domain *domain,
 	/* a fork child's share of the image is its own */
 	image_unref(old->image);
 	old->image = NULL;
-	for (size_t i = 0; i < ARRAY_SIZE(old->maps); i++) {
-		if (old->maps[i].part.size != 0U) {
-			(void)k_mem_domain_remove_partition(domain, &old->maps[i].part);
-			old->maps[i].part.size = 0U;
-		}
-	}
+	/* the program's own mappings; the new image's placed ones stay */
+	z_zvfs_munmap_owner(proc);
 }
 
 int zkcl_linux_exec_self(const char *path)
@@ -635,7 +626,8 @@ int zkcl_linux_exec_self(const char *path)
 /*
  * A fork() child shares the image and runs on copies of everything writable
  * (the process layer copies the domain's frames at the same addresses), so
- * its state is the parent's with nothing of its own to free but later maps.
+ * its state is the parent's with nothing of its own to free; its mappings are
+ * copied by the page cache with the address space.
  */
 int zkcl_linux_process_clone(k_tid_t child)
 {
@@ -653,10 +645,6 @@ int zkcl_linux_process_clone(k_tid_t child)
 	memcpy(p, src, sizeof(*p));
 	atomic_inc(&p->image->refs);
 	p->stack_owned = false;
-	for (size_t i = 0; i < ARRAY_SIZE(p->maps); i++) {
-		p->maps[i].owned = false;
-		p->maps[i].fd = -1;
-	}
 	child->process->compat = p;
 #ifdef CONFIG_USER_THREAD_POINTER
 	arch_user_thread_pointer_set(child, arch_user_thread_pointer_get(_current));

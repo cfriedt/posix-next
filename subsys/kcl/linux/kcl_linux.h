@@ -31,7 +31,6 @@
 	COND_CODE_1(ZKCL_LINUX_SYSCALL_##name, (long z_impl_zkcl_linux_syscall_##name),           \
 		    (static long __unused zkcl_linux_off_##name))
 
-#define ZKCL_LINUX_MMAP_MAX 8
 #define ZKCL_LINUX_SOCK_MAX 8
 #define ZKCL_LINUX_PARTS_MAX 8
 
@@ -53,17 +52,6 @@ struct zkcl_linux_sock {
 	bool recvttl;		/* IP_RECVTTL / IPV6_RECVHOPLIMIT asked for */
 	uint16_t echo_id;	/* the id of the last echo request sent */
 	uint8_t peer[32];	/* where the last echo request went (struct net_sockaddr_storage) */
-};
-
-/* a mapping made by mmap(), one partition each */
-struct zkcl_linux_mapping {
-	struct k_mem_partition part;
-	bool owned;		/* allocated by this process, not inherited by fork() */
-	/* a shared writable file mapping: written back through fd, the layer's own duplicate */
-	int fd;			/* -1: nothing to write back */
-	const void *file;	/* the description fd named when the mapping was made */
-	unsigned long off;
-	size_t file_len;	/* bytes the file supplied */
 };
 
 /* the loaded segments and the brk area, shared by a process and its forks */
@@ -97,7 +85,6 @@ struct zkcl_linux_process {
 	struct k_mem_partition parts[ZKCL_LINUX_PARTS_MAX];
 	uint8_t nparts;
 	struct zkcl_linux_termios termios;
-	struct zkcl_linux_mapping maps[ZKCL_LINUX_MMAP_MAX];
 	/* a directory entry read ahead of a getdents64() buffer that could not take it */
 	int dirent_fd;
 	bool dirent_pending;

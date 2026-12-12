@@ -153,6 +153,20 @@ ZKCL_LINUX_IMPL(read)(unsigned int fd, char *buf, size_t count)
 	return result(zvfs_read(fd, buf, count));
 }
 
+ZKCL_LINUX_IMPL(pread64)(unsigned int fd, char *buf, size_t count, zkcl_linux_loff_t pos)
+{
+	size_t from = (size_t)pos;
+
+	if ((pos < 0) || ((zkcl_linux_loff_t)from != pos)) {
+		return -EINVAL;
+	}
+	if (zkcl_linux_user_ok(buf, count, true) != 0) {
+		return -EFAULT;
+	}
+
+	return result(zvfs_read_offset(fd, buf, count, &from));
+}
+
 static long rw_vectors(unsigned int fd, const struct zkcl_linux_iovec *vec, unsigned long vlen,
 		       bool write)
 {
