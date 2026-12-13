@@ -1884,7 +1884,15 @@ Resource usage
    compiles; nothing in the kernel counts them, and they are zero.
 
 Resource limits
-   The limits are the build's, and the same for every process: ``RLIMIT_NOFILE`` is the size of
+   ``RLIMIT_AS`` is each process's own. With :kconfig:option:`CONFIG_ZVFS_RLIMIT_AS`, which the
+   option group selects where ZVFS maps memory, it is the bound ZVFS keeps on the bytes the
+   process's mappings cover (``ZVFS_RLIMIT_AS``): inherited from the parent at :c:func:`fork`,
+   kept across :c:func:`exec`, and in force on :c:func:`mmap`, which fails with ``ENOMEM`` for a
+   mapping that would take the total past the soft limit. :c:func:`setrlimit` lowers either
+   limit and raises the soft limit up to the hard one; a hard limit above the one in force fails
+   with ``EPERM``, as there is no privilege to raise it. Every process starts at
+   :kconfig:option:`CONFIG_ZVFS_RLIMIT_AS_DEFAULT`, ``RLIM_INFINITY`` by default. The other
+   limits are the build's, and the same for every process: ``RLIMIT_NOFILE`` is the size of
    the descriptor table (:kconfig:option:`CONFIG_ZVFS_OPEN_MAX` plus the descriptors the enabled
    libraries add), ``RLIMIT_NPROC`` the number of process records, the statically defined ones and
    :kconfig:option:`CONFIG_SYS_PROCESS_MAX` heap-provided ones, ``RLIMIT_STACK`` is the stack a new thread or process
@@ -1892,8 +1900,8 @@ Resource limits
    stacks), ``RLIMIT_CORE`` is 0 since no core file is ever written, and the rest are
    ``RLIM_INFINITY``; the hard limit always equals the soft limit. :c:func:`getrlimit` reports
    them. :c:func:`setrlimit` checks its arguments (``EINVAL`` for an unknown resource or a soft
-   limit above the hard limit) and accepts the limits in force, but no process can change a limit,
-   so any other value fails with ``EPERM`` :ref:`†<posix_undefined_behaviour>`.
+   limit above the hard limit) and accepts the limits in force, but no process can change one of
+   them, so any other value fails with ``EPERM`` :ref:`†<posix_undefined_behaviour>`.
 
 .. _posix_xsi_file_system_design:
 
