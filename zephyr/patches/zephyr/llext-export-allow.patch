@@ -1,0 +1,889 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -972,10 +972,24 @@ if(CONFIG_LEGACY_GENERATED_INCLUDE_PATH)
+     ${CMAKE_CURRENT_BINARY_DIR}/include/generated/syscall_list.h)
+ endif()
+ 
++# The exports an image keeps, when CONFIG_LLEXT_EXPORT_ALLOW lists them: the
++# system call generator drops the dispatch of the rest and writes the header
++# that gates EXPORT_SYMBOL(); the header is written, empty, in every build.
++set(SYSCALL_EXPORT_ALLOW_ARGS)
++set(syscall_export_allow_file)
++if(CONFIG_LLEXT_EXPORT_ALLOW)
++  set(syscall_export_allow_file ${CONFIG_LLEXT_EXPORT_ALLOW_FILE})
++  if(NOT IS_ABSOLUTE ${syscall_export_allow_file})
++    set(syscall_export_allow_file ${APPLICATION_SOURCE_DIR}/${syscall_export_allow_file})
++  endif()
++  set(SYSCALL_EXPORT_ALLOW_ARGS --export-allow ${syscall_export_allow_file})
++endif()
++
+ add_custom_command(
+   OUTPUT
+   include/generated/zephyr/syscall_dispatch.c
+   include/generated/zephyr/syscall_exports_llext.c
++  include/generated/zephyr/llext_export_allow.h
+   syscall_weakdefs_llext.c
+   ${syscall_list_h}
+   # Also, some files are written to include/generated/zephyr/syscalls/
+@@ -988,6 +1002,8 @@ add_custom_command(
+   --syscall-exports-llext  include/generated/zephyr/syscall_exports_llext.c
+   --syscall-weakdefs-llext syscall_weakdefs_llext.c # compiled in CMake library 'syscall_weakdefs'
+   --syscall-list     ${syscall_list_h}
++  --export-allow-header include/generated/zephyr/llext_export_allow.h
++  ${SYSCALL_EXPORT_ALLOW_ARGS}
+   $<$<BOOL:${CONFIG_USERSPACE}>:--gen-mrsh-files>
+   ${SYSCALL_LONG_REGISTERS_ARG}
+   ${SYSCALL_SPLIT_TIMEOUT_ARG}
+@@ -995,9 +1011,35 @@ add_custom_command(
+   COMMAND
+   ${LEGACY_SYSCALL_LIST_H_ARGS}
+   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+-  DEPENDS ${syscalls_json} ${syscall_reserve_files}
++  DEPENDS ${syscalls_json} ${syscall_reserve_files} ${syscall_export_allow_file}
+   )
+ 
++if(CONFIG_LDSO)
++  # The dynamic linker binds no kernel symbol: it compiles against wrappers that only trap.
++  set(user_syscalls_dir ${CMAKE_CURRENT_BINARY_DIR}/include/generated/user)
++  add_custom_command(
++    OUTPUT
++    ${user_syscalls_dir}/zephyr/syscall_dispatch.c
++    ${user_syscalls_dir}/zephyr/syscall_list.h
++    ${user_syscalls_dir}/zephyr/llext_export_allow.h
++    COMMAND
++    ${PYTHON_EXECUTABLE}
++    ${ZEPHYR_BASE}/scripts/build/gen_syscalls.py
++    --json-file        ${syscalls_json}
++    --base-output      ${user_syscalls_dir}/zephyr/syscalls
++    --syscall-dispatch ${user_syscalls_dir}/zephyr/syscall_dispatch.c
++    --syscall-list     ${user_syscalls_dir}/zephyr/syscall_list.h
++    --export-allow-header ${user_syscalls_dir}/zephyr/llext_export_allow.h
++    --userspace-only
++    ${SYSCALL_LONG_REGISTERS_ARG}
++    ${SYSCALL_SPLIT_TIMEOUT_ARG}
++    ${SYSCALL_RESERVE_ARGS}
++    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
++    DEPENDS ${syscalls_json} ${syscall_reserve_files}
++    )
++  add_custom_target(user_syscall_headers DEPENDS ${user_syscalls_dir}/zephyr/syscall_list.h)
++endif()
++
+ include(${ZEPHYR_BASE}/cmake/kobj.cmake)
+ 
+ set(DRV_VALIDATION ${PROJECT_BINARY_DIR}/include/generated/zephyr/driver-validation.h)
+@@ -2451,6 +2493,7 @@ if(CONFIG_LLEXT_EDK)
+       --base-output      edk/include/generated/zephyr/syscalls           # Write to this dir
+       --syscall-dispatch edk/include/generated/zephyr/syscall_dispatch.c # Write this file
+       --syscall-list     ${edk_syscall_list_h}
++      --export-allow-header edk/include/generated/zephyr/llext_export_allow.h
+       $<$<BOOL:${CONFIG_LLEXT_EDK_USERSPACE_ONLY}>:--userspace-only>
+       ${SYSCALL_LONG_REGISTERS_ARG}
+       ${SYSCALL_SPLIT_TIMEOUT_ARG}
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -256,7 +256,9 @@ them) and writes them to ``/lib`` itself.
+ A build is a closed world: the image, the shared objects and the programs it
+ embeds are all of the code that will run, so what none of them imports is dead
+ weight. :ref:`llext_unused` describes the tool that reports it, prunes the
+-shared objects to what their users import and keeps unused exports from growing.
++shared objects to what their users import, keeps unused exports from growing,
++and, with :kconfig:option:`CONFIG_LLEXT_EXPORT_ALLOW`, limits the image's own
++exports and system calls to the list a build needs.
+ 
+ With :kconfig:option:`CONFIG_LLEXT_DLFCN` the same comes in the shape of
+ ``<dlfcn.h>``, from ``<zephyr/llext/dlfcn.h>``: :c:func:`llext_dlopen` takes a
+diff --git a/doc/services/llext/unused.rst b/doc/services/llext/unused.rst
+--- a/doc/services/llext/unused.rst
++++ b/doc/services/llext/unused.rst
+@@ -8,8 +8,9 @@ and the programs in its root file system are all of the code that will run, so
+ an export none of them imports, and a system call none of them makes, is dead
+ weight the image carries for nobody. :zephyr_file:`scripts/build/llext_unused_support.py`
+ finds it from a build directory and, step by step and each step opted into,
+-removes it: it prunes the shared objects to what their users import and fails
+-a build whose unused exports grow. Nothing in it runs unless a build asks.
++removes it: it prunes the shared objects to what their users import, fails a
++build whose unused exports grow, and writes the list of what the image itself
++must export and dispatch. Nothing in it runs unless a build asks.
+ 
+ The report
+ **********
+@@ -96,4 +97,78 @@ allows. The file maps an object's name to its count:
+    }
+ 
+ A change that means to add an export regenerates the file from the report
+-(``--json``); one that does not, fails.
++(``--json``); one that does not, fails. The check also fails when an object
++imports a name the image does not provide, which the loader would otherwise
++report only when the program runs.
++
++.. _llext_export_allow:
++
++Keeping only the exports a build needs
++**************************************
++
++Pruning reaches the shared objects; the image's own export table and system
++call dispatch table root everything behind them, so a system call nothing in
++the root file system makes still carries its marshalling stub, its verifier
++and, when the kernel itself does not call it, its implementation. With
++:kconfig:option:`CONFIG_LLEXT_EXPORT_ALLOW` the image exports only the names
++listed in the file :kconfig:option:`CONFIG_LLEXT_EXPORT_ALLOW_FILE` names
++(relative to the application directory) and dispatches only the system calls
++whose implementations are listed; the slot of any other traps as a bad call,
++so what was behind it loses its last reference and the linker drops it. The
++file holds one name per line, with ``#`` comments; a name followed by
++``dispatch`` keeps its system call's slot without exporting it, for a call only
++the image's own code makes from user mode:
++
++.. code-block:: none
++
++   # what the programs and libraries import, and what the image's own code calls
++   printf
++   z_impl_zvfs_read
++   z_impl_k_sig_return dispatch
++
++The report writes the list from a build (``--allowlist FILE``), and the names
++come from four sources, so that nothing a build will call is missing:
++
++#. What the objects import and no object provides: every ``z_impl_*`` an
++   extension binds and every kernel function or variable it calls.
++
++#. What the image's own code can call from user mode. The process leader runs
++   in user mode before it enters a program, the C library it runs finds the
++   process state area and writes the standard streams out at exit, and an
++   exported function an object calls makes system calls of its own. None of
++   that imports anything, so the report builds a graph of the build's object
++   files, sections as nodes and relocations as edges, and follows it from the
++   functions user mode enters, collecting every ``z_impl_*`` name it reaches
++   and stopping there, since the kernel side of a system call runs in kernel
++   mode. The roots are the process leader and a thread's entry, which are
++   fixed, plus the exported functions the objects import, plus any function
++   given with ``--root``: a thread function that is itself image code is
++   reached through a pointer, which leaves no relocation, so a build with such
++   user threads names them. A system call implemented in the same object file
++   as a caller may have been inlined and left no relocation either, so every
++   system call such a file defines counts; this is where the derivation is
++   conservative.
++
++#. Calls made by number, which leave no reference at all. The wrappers
++   generated for user mode alone (``--userspace-only``, which the dynamic
++   linker compiles against since it binds no kernel symbol) record the call
++   they make in an absolute symbol the report reads from the linked object,
++   and so does the cancellation check a wrapper makes before a cancellation
++   point. The signal trampolines make theirs from assembly; the report knows
++   them by the options that build them.
++
++#. System calls whose implementation is not a symbol, inline in its header or
++   absent from the configuration: nothing shows their use, so they are kept.
++
++A list is derived from one build, and a project that builds for several boards
++takes the union of their lists, since the architecture decides some of the
++calls. With the option on, the report's ``--check`` also fails a build whose
++objects import a name the image no longer provides, so a stale list fails the
++build rather than a process. The cost of a miss is otherwise a trap in the
++program that makes the call, never silent misbehaviour.
++
++On the ``samples/posix/toybox`` sample under its shared C library on
++``qemu_x86_64/atom`` the list leaves 207 of 433 exports and 305 of 346
++dispatched system calls, and the image's text goes from 412 to 396 KiB before
++any library is pruned. The sample uses every step: it prunes its two libraries,
++checks its counts, and derives its list.
+diff --git a/include/zephyr/llext/symbol.h b/include/zephyr/llext/symbol.h
+--- a/include/zephyr/llext/symbol.h
++++ b/include/zephyr/llext/symbol.h
+@@ -10,6 +10,7 @@
+ #include <zephyr/sys/iterable_sections.h>
+ #include <zephyr/sys/util_macro.h>
+ #include <zephyr/toolchain.h>
++#include <zephyr/llext_export_allow.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+@@ -222,10 +223,21 @@ struct z_llext_discarded_const_symbol {
+ #define Z_EXPORT_SYMBOL_NAMED_IN_GROUP(group, sym_ident, sym_name)		\
+ 	Z_EXPORT_SYMBOL_NAMED(sym_ident, sym_name)
+ #else
+-/* LLEXT application: Export if relevant group is enabled */
++/*
++ * LLEXT application: export if the relevant group is enabled and, with
++ * CONFIG_LLEXT_EXPORT_ALLOW, if the name is in the build's allowlist, which
++ * the generated header defines one Z_LLEXT_EXPORT_ALLOW_<name> at a time.
++ */
++#ifdef CONFIG_LLEXT_EXPORT_ALLOW
++#define Z_LLEXT_EXPORT_ALLOWED(sym_name) IS_ENABLED(Z_LLEXT_EXPORT_ALLOW_ ## sym_name)
++#else
++#define Z_LLEXT_EXPORT_ALLOWED(sym_name) 1
++#endif
+ #define Z_EXPORT_SYMBOL_NAMED_IN_GROUP(group, sym_ident, sym_name)		\
+ 	COND_CODE_1(CONFIG_LLEXT_EXPORT_SYMBOL_GROUP_ ## group,			\
+-		(Z_EXPORT_SYMBOL_NAMED(sym_ident, sym_name)),			\
++		(COND_CODE_1(Z_LLEXT_EXPORT_ALLOWED(sym_name),			\
++			(Z_EXPORT_SYMBOL_NAMED(sym_ident, sym_name)),		\
++			(Z_MARKUP_NOT_EXPORTED_SYMBOL(group, sym_ident, sym_name)))), \
+ 		(Z_MARKUP_NOT_EXPORTED_SYMBOL(group, sym_ident, sym_name)))
+ #endif /* defined(LL_EXTENSION_BUILD) */
+ 
+diff --git a/lib/ldso/CMakeLists.txt b/lib/ldso/CMakeLists.txt
+--- a/lib/ldso/CMakeLists.txt
++++ b/lib/ldso/CMakeLists.txt
+@@ -33,4 +33,7 @@ function(add_ldso_target target_name)
+   )
+   target_link_options(${target_name}_llext_lib PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined)
+   target_include_directories(${target_name}_llext_lib PRIVATE ${LDSO_SOURCE_DIR})
++  target_include_directories(${target_name}_llext_lib BEFORE PRIVATE
++    ${ZEPHYR_BINARY_DIR}/include/generated/user)
++  add_dependencies(${target_name}_llext_lib user_syscall_headers)
+ endfunction()
+diff --git a/lib/ldso/sys.h b/lib/ldso/sys.h
+--- a/lib/ldso/sys.h
++++ b/lib/ldso/sys.h
+@@ -5,9 +5,9 @@
+  */
+ 
+ /*
+- * The system calls the dynamic linker makes, invoked directly: it runs in user
+- * mode only and binds no kernel symbol, so the inline stubs, which fall back to
+- * the kernel's implementations when not in user mode, are not for it.
++ * The system calls the dynamic linker makes. It runs in user mode only and binds
++ * no kernel symbol, so it compiles against the wrappers generated for user mode
++ * alone (include/generated/user), which trap without a kernel fallback.
+  */
+ 
+ #ifndef ZEPHYR_LIB_LDSO_SYS_H_
+@@ -16,91 +16,78 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-#include <zephyr/toolchain.h>
+-#include <zephyr/sys/util.h>
+-#include <zephyr/syscall.h>
++#include <zephyr/kernel.h>
++#include <zephyr/llext/dl.h>
+ #include <zephyr/sys/fdtable.h>
++#include <zephyr/sys/process.h>
+ #include <zephyr/sys/zvfs.h>
+-
+-struct zvfs_stat;
++#include <zephyr/sys/zvfs_fs.h>
+ 
+ static inline int sys_open(const char *path)
+ {
+-	return (int)arch_syscall_invoke4((uintptr_t)ZVFS_AT_FDCWD, (uintptr_t)path, ZVFS_O_RDONLY, 0,
+-					 K_SYSCALL_ZVFS_OPENAT);
++	return zvfs_openat(ZVFS_AT_FDCWD, path, ZVFS_O_RDONLY, 0);
+ }
+ 
+ static inline int sys_close(int fd)
+ {
+-	return (int)arch_syscall_invoke1((uintptr_t)fd, K_SYSCALL_ZVFS_CLOSE);
++	return zvfs_close(fd);
+ }
+ 
+ static inline long sys_pread(int fd, void *buf, size_t len, size_t off)
+ {
+-	return (long)arch_syscall_invoke4((uintptr_t)fd, (uintptr_t)buf, len, (uintptr_t)&off,
+-					  K_SYSCALL_ZVFS_READ_OFFSET);
++	return (long)zvfs_read_offset(fd, buf, len, &off);
+ }
+ 
+ static inline long sys_write(int fd, const void *buf, size_t len)
+ {
+-	return (long)arch_syscall_invoke4((uintptr_t)fd, (uintptr_t)buf, len, 0,
+-					  K_SYSCALL_ZVFS_WRITE_OFFSET);
++	return (long)zvfs_write_offset(fd, buf, len, NULL);
+ }
+ 
+ static inline int sys_fstat(int fd, struct zvfs_stat *st)
+ {
+-	return (int)arch_syscall_invoke2((uintptr_t)fd, (uintptr_t)st, K_SYSCALL_ZVFS_FSTAT);
++	return zvfs_fstat(fd, st);
+ }
+ 
+ static inline int sys_mmap(size_t len, int prot, int flags, int fd, size_t off, void **addr)
+ {
+-	return (int)arch_syscall_invoke6(len, (uintptr_t)prot, (uintptr_t)flags, (uintptr_t)fd, off,
+-					 (uintptr_t)addr, K_SYSCALL_ZVFS_MMAP);
++	return zvfs_mmap(len, prot, flags, fd, off, addr);
+ }
+ 
+ static inline int sys_mprotect(void *addr, size_t len, int prot)
+ {
+-	return (int)arch_syscall_invoke3((uintptr_t)addr, len, (uintptr_t)prot,
+-					 K_SYSCALL_ZVFS_MPROTECT);
++	return zvfs_mprotect(addr, len, prot);
+ }
+ 
+ static inline int sys_munmap(void *addr, size_t len)
+ {
+-	return (int)arch_syscall_invoke2((uintptr_t)addr, len, K_SYSCALL_ZVFS_MUNMAP);
+-}
+-
+-static inline int sys_process_threads(uintptr_t *tls, size_t max)
+-{
+-	return (int)arch_syscall_invoke2((uintptr_t)tls, max, K_SYSCALL_SYS_PROCESS_THREADS);
++	return zvfs_munmap(addr, len);
+ }
+ 
+ static inline int sys_tls_layout(ptrdiff_t *offset, size_t *words)
+ {
+-	return (int)arch_syscall_invoke2((uintptr_t)offset, (uintptr_t)words,
+-					 K_SYSCALL_LLEXT_DL_TLS_LAYOUT);
++	return llext_dl_tls_layout(offset, words);
+ }
+ 
+ static inline int sys_tls_image(const uintptr_t *image, size_t words)
+ {
+-	return (int)arch_syscall_invoke2((uintptr_t)image, words, K_SYSCALL_LLEXT_DL_TLS_IMAGE);
++	return llext_dl_tls_image(image, words);
+ }
+ 
+ /* a symbol the kernel exports, through the kernel linker's global scope */
+ static inline int sys_kernel_sym(const char *name, void **addr)
+ {
+-	return (int)arch_syscall_invoke3((uintptr_t)-1, (uintptr_t)name, (uintptr_t)addr,
+-					 K_SYSCALL_LLEXT_DL_SYM);
++	return llext_dl_sym((llext_dl_t)-1, name, addr);
+ }
+ 
+ static inline void sys_yield(void)
+ {
+-	(void)arch_syscall_invoke0(K_SYSCALL_K_YIELD);
++	k_yield();
+ }
+ 
+ static inline FUNC_NORETURN void sys_exit(int status)
+ {
+ 	for (;;) {
+-		(void)arch_syscall_invoke1((uintptr_t)status, K_SYSCALL_K_EXIT);
++		k_exit(status);
+ 	}
+ }
+ 
+diff --git a/scripts/build/gen_syscalls.py b/scripts/build/gen_syscalls.py
+--- a/scripts/build/gen_syscalls.py
++++ b/scripts/build/gen_syscalls.py
+@@ -305,6 +305,13 @@ def union_decl(ctype, split):
+     return f"union {{ {middle}; {ctype} val; }}"
+ 
+ 
++def user_use_record(func_name):
++    """An absolute symbol naming a system call the wrapper makes by number, for
++    scripts/build/llext_unused_support.py: no reference shows such a call."""
++    sym = "__syscall_user_use_" + func_name
++    return f'__asm__(".weak {sym}\\n.set {sym}, 1");\n'
++
++
+ def wrapper_defs(func_name, func_type, args, fn, userspace_only):
+     ret64 = need_split(func_type)
+     mrsh_args = []  # List of rvalue expressions for the marshalled invocation
+@@ -321,7 +328,9 @@ def wrapper_defs(func_name, func_type, args, fn, userspace_only):
+     inline_kw = "inline" if any(argtype == "va_list" for argtype, _ in args) else "Z_SYSCALL_INLINE"
+     wrap += f"static {inline_kw} {func_type} {func_name}({decl_arglist})\n"
+     wrap += "{\n"
+-    if not userspace_only:
++    if userspace_only:
++        wrap += "\t" + user_use_record(func_name)
++    else:
+         wrap += "#ifdef CONFIG_USERSPACE\n"
+ 
+     wrap += ("\t" + "uint64_t ret64;\n") if ret64 else ""
+@@ -371,6 +380,7 @@ def wrapper_defs(func_name, func_type, args, fn, userspace_only):
+             saved_args.append(f"syscall_arg{i}")
+         mrsh_args = saved_args
+         wrap += "\t\t" + "#ifdef CONFIG_THREAD_CANCEL\n"
++        wrap += "\t\t" + user_use_record("k_thread_testcancel")
+         wrap += "\t\t" + "(void) arch_syscall_invoke0(K_SYSCALL_K_THREAD_TESTCANCEL);\n"
+         wrap += "\t\t" + "compiler_barrier();\n"
+         wrap += "\t\t" + "#endif\n"
+@@ -658,6 +668,17 @@ def parse_args():
+     parser.add_argument(
+         "-e", "--syscall-exports-llext", help="output C system call export for extensions"
+     )
++    parser.add_argument(
++        "--export-allow",
++        help="File of names to keep, one per line, optionally followed by 'dispatch': a "
++        "system call whose z_impl_ function is not listed traps as a bad call; one listed "
++        "with 'dispatch' keeps its dispatch slot but is not exported",
++    )
++    parser.add_argument(
++        "--export-allow-header",
++        help="output C header defining Z_LLEXT_EXPORT_ALLOW_<name> for every listed name "
++        "(empty without --export-allow)",
++    )
+     parser.add_argument(
+         "-w", "--syscall-weakdefs-llext", help="output C system call weak definitions"
+     )
+@@ -696,6 +717,19 @@ def main():
+     handlers = []
+     emit_list = []
+     exported = []
++    allow = None
++    export_allow = None
++    if args.export_allow:
++        allow = set()
++        export_allow = set()
++        with open(args.export_allow) as fp:
++            for line in fp:
++                words = line.split()
++                if not words or words[0].startswith("#"):
++                    continue
++                allow.add(words[0])
++                if "dispatch" not in words[1:]:
++                    export_allow.add(words[0])
+ 
+     # IDs of syscalls declared in a registered header. A syscall also declared
+     # in a scanned header must not get a second ID above K_SYSCALL_LIMIT.
+@@ -705,6 +739,9 @@ def main():
+ 
+     for match_group, fn, to_emit in syscalls:
+         handler, inv, mrsh, sys_id, entry = analyze_fn(match_group, fn, args.userspace_only)
++        allowed = allow is None or handler.replace("z_mrsh_", "z_impl_") in allow
++        if not allowed:
++            entry = f"[{sys_id}] = handler_bad_syscall"
+ 
+         if fn not in invocations:
+             invocations[fn] = []
+@@ -719,7 +756,9 @@ def main():
+             ids_emit.append(sys_id)
+             table_entries.append(entry)
+             emit_list.append(handler)
+-            exported.append(handler.replace("z_mrsh_", "z_impl_"))
++            impl = handler.replace("z_mrsh_", "z_impl_")
++            if export_allow is None or (allowed and impl in export_allow):
++                exported.append(impl)
+         elif sys_id not in emitted_ids and sys_id not in ids_not_emit:
+             ids_not_emit.append(sys_id)
+ 
+@@ -759,6 +798,14 @@ def main():
+             )
+             fp.write(llext_weakdefs_template % weak_refs)
+ 
++    if args.export_allow_header:
++        with open(args.export_allow_header, "w") as fp:
++            fp.write("/* auto-generated by gen_syscalls.py, don't edit */\n\n")
++            fp.write("#ifndef ZEPHYR_LLEXT_EXPORT_ALLOW_H\n#define ZEPHYR_LLEXT_EXPORT_ALLOW_H\n\n")
++            for name in sorted(export_allow or ()):
++                fp.write(f"#define Z_LLEXT_EXPORT_ALLOW_{name} 1\n")
++            fp.write("\n#endif\n")
++
+     if args.syscall_exports_llext:
+         with open(args.syscall_exports_llext, "w") as fp:
+             # Export symbols for emitted syscalls
+diff --git a/scripts/build/llext_check_shared.py b/scripts/build/llext_check_shared.py
+--- a/scripts/build/llext_check_shared.py
++++ b/scripts/build/llext_check_shared.py
+@@ -20,14 +20,16 @@ from elftools.elf.elffile import ELFFile
+ 
+ 
+ def defined_symbols(elf):
+-    """the names an object provides: defined, global or weak, default visibility"""
++    """the names an object provides: defined, global or weak, default visibility; not the
++    records of the system calls it makes by number, which every object may carry"""
+     names = set()
+     dynsym = elf.get_section_by_name(".dynsym")
+     if dynsym is None:
+         return names
+     for sym in dynsym.iter_symbols():
+         if (sym["st_shndx"] != "SHN_UNDEF" and sym["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK")
+-                and sym["st_other"]["visibility"] == "STV_DEFAULT" and sym.name):
++                and sym["st_other"]["visibility"] == "STV_DEFAULT" and sym.name
++                and not sym.name.startswith("__syscall_user_use_")):
+             names.add(sym.name)
+     return names
+ 
+diff --git a/scripts/build/llext_unused_support.py b/scripts/build/llext_unused_support.py
+old mode 100644
+new mode 100755
+--- a/scripts/build/llext_unused_support.py
++++ b/scripts/build/llext_unused_support.py
+@@ -3,7 +3,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Report, bound or prune the support a build's root file system does not use.
+ 
+-  llext_unused_support.py BUILD_DIR [--json OUT] [--check COUNTS] [--version-scripts DIR]
++  llext_unused_support.py BUILD_DIR [--json OUT] [--check COUNTS] [--allowlist OUT]
++                          [--version-scripts DIR]
+   llext_unused_support.py version-script --defines ... --users ... --out MAP [--keep ...]
+   llext_unused_support.py prune --build-dir B --app PROG... --libs LIB... --image zephyr.elf
+ 
+@@ -16,18 +17,38 @@ system calls the image offers, with the sizes the unstripped *_debug.elf
+ beside each object gives for the functions involved; a weak reference
+ counts as a use when something defines the name and is never unresolved.
+ --check fails when an object's unused exports outgrow the counts in a
+-JSON file. version-script writes the linker version script that keeps a
++JSON file, or when an object imports a name nothing provides. --allowlist
++writes the names the objects need from the image, one per line, for
++CONFIG_LLEXT_EXPORT_ALLOW_FILE: the image then exports those alone and
++dispatches only their system calls. version-script writes the linker version script that keeps a
+ library's exports to what its users import. prune relinks the libraries
+ of a finished build that way, in dependency order, and rebuilds the image
+ on the result, printing the sizes before and after.
+ """
+ 
+ import argparse
++import io
+ import json
+ import os
+ import sys
+ 
+ from elftools.elf.elffile import ELFFile
++from elftools.elf.relocation import RelocationSection
++
++# absolute symbols K_SYSCALL_USER_USE() and K_USER_MODE_ROOT() leave in an image or object
++# the record a generated user-only wrapper leaves of the system call it makes by number
++MARKER_PREFIX = "__syscall_user_use_"
++# the functions of the image that user mode enters: the process leader, a thread's entry
++DEFAULT_ROOTS = ("process_leader_entry", "z_thread_entry")
++# the system calls the architectures' user-mode signal trampolines make by number from
++# assembly, which no object file shows, by the options that build them
++TRAMPOLINE_SYSCALLS = (
++    (
++        ("CONFIG_USERSPACE", "CONFIG_SYSCALL_RETURN_HOOK"),
++        ("k_sig_action", "k_sig_current", "k_sig_return"),
++    ),
++    (("CONFIG_USERSPACE", "CONFIG_SIGNAL"), ("k_sig_fault",)),
++)
+ 
+ 
+ def elf_symbols(path):
+@@ -106,12 +127,13 @@ def dyn_symbols(path):
+     """(imports, {export: size}, weak imports) of a shared object or extension, from .dynsym"""
+     imports = set()
+     weak = set()
++    markers = set()
+     exports = {}
+     with open(path, "rb") as f:
+         elf = ELFFile(f)
+         dynsym = elf.get_section_by_name(".dynsym")
+         if dynsym is None:
+-            return imports, exports, weak
++            return imports, exports, weak, markers
+         for sym in dynsym.iter_symbols():
+             if not sym.name or sym["st_info"]["bind"] not in ("STB_GLOBAL", "STB_WEAK"):
+                 continue
+@@ -119,9 +141,154 @@ def dyn_symbols(path):
+                 imports.add(sym.name)
+                 if sym["st_info"]["bind"] == "STB_WEAK":
+                     weak.add(sym.name)
++            elif sym.name.startswith(MARKER_PREFIX):
++                markers.add(sym.name)
+             elif sym["st_other"]["visibility"] == "STV_DEFAULT":
+                 exports[sym.name] = sym["st_size"]
+-    return imports, exports, weak
++    return imports, exports, weak, markers
++
++
++def archive_streams(path):
++    """(member name, bytes) of an ar archive"""
++    with open(path, "rb") as f:
++        data = f.read()
++    if not data.startswith(b"!<arch>\n"):
++        return
++    pos = 8
++    strtab = b""
++    while pos + 60 <= len(data):
++        name = data[pos : pos + 16].rstrip()
++        size = int(data[pos + 48 : pos + 58])
++        body = data[pos + 60 : pos + 60 + size]
++        if name.startswith(b"//"):
++            strtab = body
++        elif name not in (b"/", b"/SYM64/"):
++            if name.startswith(b"/"):
++                off = int(name[1:])
++                member = strtab[off : strtab.index(b"/\n", off)].decode()
++            else:
++                member = name.rstrip(b"/").decode()
++            yield member, body
++        pos += 60 + size + (size & 1)
++
++
++class CallGraph:
++    """the image's code and data sections and what they refer to, from the build's object files
++
++    A node is one allocated section of one object file (one function or one object with
++    -ffunction-sections and -fdata-sections); its edges are its relocations: to another section
++    of the same object, or to a name defined elsewhere. Following edges from a function that user
++    mode enters visits every function it can call directly or through a pointer it stores, and
++    every z_impl_ name met on the way is a system call that code can make. The kernel side of a
++    system call is not followed: it runs in kernel mode.
++    """
++
++    def __init__(self):
++        self.defs = {}
++        self.local_defs = {}
++        self.nodes = {}
++        self.impls_by_obj = {}
++
++    def add_object(self, tag, stream):
++        elf = ELFFile(stream)
++        symtab = elf.get_section_by_name(".symtab")
++        if symtab is None:
++            return
++        secs = list(elf.iter_sections())
++        by_sec = {}
++        for sym in symtab.iter_symbols():
++            if not sym.name or isinstance(sym["st_shndx"], str):
++                continue
++            by_sec.setdefault(sym["st_shndx"], []).append(sym)
++        node_of_sec = {}
++        for idx, sec in enumerate(secs):
++            if sec["sh_type"] not in ("SHT_PROGBITS", "SHT_NOBITS") or not (sec["sh_flags"] & 0x2):
++                continue
++            nid = f"{tag}#{idx}"
++            node_of_sec[idx] = nid
++            self.nodes[nid] = []
++            for sym in by_sec.get(idx, []):
++                if sym["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK"):
++                    self.defs.setdefault(sym.name, nid)
++                self.local_defs.setdefault(sym.name, []).append(nid)
++                if sym.name.startswith("z_impl_"):
++                    self.impls_by_obj.setdefault(tag, set()).add(sym.name)
++        for sec in secs:
++            if not isinstance(sec, RelocationSection) or sec["sh_info"] not in node_of_sec:
++                continue
++            edges = self.nodes[node_of_sec[sec["sh_info"]]]
++            for rel in sec.iter_relocations():
++                sym = symtab.get_symbol(rel["r_info_sym"])
++                if sym["st_info"]["type"] == "STT_SECTION":
++                    if sym["st_shndx"] in node_of_sec:
++                        edges.append(node_of_sec[sym["st_shndx"]])
++                elif sym.name:
++                    local = sym["st_info"]["bind"] == "STB_LOCAL" and sym["st_shndx"] != "SHN_UNDEF"
++                    if local and sym["st_shndx"] in node_of_sec:
++                        edges.append(node_of_sec[sym["st_shndx"]])
++                    else:
++                        edges.append(("name", sym.name))
++
++    def add_build(self, build_dir):
++        """every object file and archive the image links, not the extensions'"""
++        count = 0
++        for sub in ("zephyr", "modules"):
++            for root, _dirs, files in os.walk(os.path.join(build_dir, sub)):
++                if "llext" in root or "/edk" in root:
++                    continue
++                for name in files:
++                    path = os.path.join(root, name)
++                    if name.endswith((".obj", ".o")):
++                        with open(path, "rb") as f:
++                            self.add_object(path, f)
++                        count += 1
++                    elif name.endswith(".a"):
++                        for member, body in archive_streams(path):
++                            self.add_object(path + ":" + member, io.BytesIO(body))
++                            count += 1
++        return count
++
++    def syscalls_from(self, roots):
++        """the z_impl_ names reachable from the named functions"""
++        seen = set()
++        found = set()
++        stack = [n for r in roots for n in self.local_defs.get(r, [])]
++        while stack:
++            node = stack.pop()
++            if node in seen:
++                continue
++            seen.add(node)
++            # a system call implemented in the same object file as its caller may have been
++            # inlined there and left no relocation: every one the object defines counts
++            found |= self.impls_by_obj.get(node.rsplit("#", 1)[0], set())
++            for edge in self.nodes[node]:
++                if isinstance(edge, tuple):
++                    name = edge[1]
++                    if name.startswith("z_impl_"):
++                        found.add(name)
++                    elif name.startswith(("z_vrfy_", "z_mrsh_")):
++                        continue
++                    elif name in self.defs:
++                        stack.append(self.defs[name])
++                else:
++                    stack.append(edge)
++        return found
++
++
++def impl_aliases(path):
++    """z_impl_ names that alias no_syscall_impl: implementations that are not symbols"""
++    names = set()
++    with open(path, "rb") as f:
++        elf = ELFFile(f)
++        tab = elf.get_section_by_name(".symtab")
++        if tab is None:
++            return names
++        syms = [s for s in tab.iter_symbols() if s.name]
++        base = [s["st_value"] for s in syms if s.name == "no_syscall_impl"]
++        if not base:
++            return names
++        names = {s.name for s in syms if s.name.startswith("z_impl_") and s["st_value"] == base[0]}
++    return names
+ 
+ 
+ def image_exports(path):
+@@ -164,6 +331,28 @@ def image_exports(path):
+     return names, sizes
+ 
+ 
++def config_options(build_dir):
++    """the options set in the build's .config"""
++    path = os.path.join(build_dir, "zephyr", ".config")
++    if not os.path.exists(path):
++        return set()
++    with open(path) as f:
++        return {line.split("=")[0] for line in f if line.startswith("CONFIG_") and "=" in line}
++
++
++def trampoline_syscalls(build_dir):
++    """the system calls the build's signal trampolines make, of those the image offers"""
++    options = config_options(build_dir)
++    offered = syscalls(build_dir)
++    return {
++        name
++        for needs, names in TRAMPOLINE_SYSCALLS
++        if all(o in options for o in needs)
++        for name in names
++        if name in offered
++    }
++
++
+ def syscalls(build_dir):
+     """the system calls the image offers, from the generated list"""
+     path = os.path.join(build_dir, "zephyr", "misc", "generated", "syscalls.json")
+@@ -241,6 +430,8 @@ def version_script(defines, users, out, keep=()):
+     with open(out, "w") as f:
+         f.write("{\n  global:\n")
+         f.writelines(f"    {n};\n" for n in kept)
++        # the markers of what the object calls by number stay visible to the report
++        f.write(f"    {MARKER_PREFIX}*;\n")
+         f.write("  local: *;\n};\n")
+     return len(kept), len(defined)
+ 
+@@ -390,6 +581,20 @@ def main():
+     parser.add_argument("build_dir")
+     parser.add_argument("--json", default=None)
+     parser.add_argument("--baseline", default=None)
++    parser.add_argument(
++        "--root",
++        action="append",
++        metavar="FUNCTION",
++        help="a function of the image user mode enters, besides the process leader and a "
++        "thread's entry",
++    )
++    parser.add_argument(
++        "--allowlist",
++        default=None,
++        metavar="OUT",
++        help="write the names the objects import and no object provides, for "
++        "CONFIG_LLEXT_EXPORT_ALLOW_FILE",
++    )
+     parser.add_argument(
+         "--check",
+         default=None,
+@@ -411,11 +616,13 @@ def main():
+     imports_by = {}
+     exports_by = {}
+     weak_by = {}
++    markers = set()
+     for name, (path, _debug) in sorted(objects.items()):
+-        imp, exp, weak = dyn_symbols(path)
++        imp, exp, weak, marks = dyn_symbols(path)
+         imports_by[name] = imp
+         exports_by[name] = exp
+         weak_by[name] = weak
++        markers |= marks
+     all_imports = set().union(*imports_by.values()) if imports_by else set()
+ 
+     report = {"image": {"sections": image_sections(image), "exports": len(exports)}, "objects": {}}
+@@ -427,6 +634,37 @@ def main():
+         for name, imp in imports_by.items()
+         if imp - provided - weak_by[name]
+     }
++    # what the objects need from the image: every import no object provides, weak ones included
++    object_exports = set().union(*(set(e) for e in exports_by.values())) if exports_by else set()
++    # and the system calls made by number: the records of the user-only wrappers (the dynamic
++    # linker's, and the cancellation check before a cancellation point) and the signal
++    # trampolines' calls, which assembly makes with the number as an immediate; and the system
++    # calls whose implementation is not a symbol (inline in its header, or absent in this
++    # configuration): the weak alias of no_syscall_impl stands for them, so no object imports a
++    # z_impl_ name for them and their use cannot be seen
++    markers |= {n for n in elf_symbols(image)[1] if n.startswith(MARKER_PREFIX)}
++    by_number = {n[len(MARKER_PREFIX) :] for n in markers}
++    trampolines = trampoline_syscalls(args.build_dir)
++    user_uses = {"z_impl_" + n for n in by_number | trampolines}
++    unseen = impl_aliases(image)
++    # and what the image's own code can call from user mode: from the functions user mode
++    # enters and the exported functions the objects import, through the object files' relocations
++    roots = set(DEFAULT_ROOTS) | set(args.root or ())
++    roots |= {
++        n for n in (all_imports - object_exports) if n in exports and not n.startswith("z_impl_")
++    }
++    graph = CallGraph()
++    graph.add_build(args.build_dir)
++    user_mode = graph.syscalls_from(roots)
++    report["image"]["user_uses"] = sorted(user_uses)
++    report["image"]["trampoline_syscalls"] = sorted(trampolines)
++    report["image"]["unseen_impls"] = sorted(unseen)
++    report["image"]["user_mode_roots"] = sorted(roots)
++    report["image"]["user_mode_syscalls"] = sorted(user_mode)
++    imported = all_imports - object_exports
++    report["needed_from_image"] = sorted(imported | user_uses | unseen | user_mode)
++    # a system call only the image's own code makes needs its dispatch slot, not an export
++    report["dispatch_only"] = sorted((user_uses | unseen | user_mode) - imported)
+     unused_exports = sorted(exports - all_imports)
+     report["image"]["unused_exports"] = unused_exports
+     report["image"]["unused_export_bytes"] = sum(image_sizes.get(n, 0) for n in unused_exports)
+@@ -486,9 +724,26 @@ def main():
+     if args.json:
+         with open(args.json, "w") as f:
+             json.dump(report, f, indent=1, sort_keys=True)
++    if args.allowlist:
++        with open(args.allowlist, "w") as f:
++            f.write(
++                "# names the build's objects import from the image, and the system calls its "
++                "own user-mode code makes; llext_unused_support.py --allowlist\n"
++            )
++            dispatch_only = set(report["dispatch_only"])
++            f.write(
++                "".join(
++                    n + (" dispatch\n" if n in dispatch_only else "\n")
++                    for n in report["needed_from_image"]
++                )
++            )
+     if args.check:
+         with open(args.check) as f:
+             allowed = json.load(f)
++        if report["unresolved"]:
++            for name, missing in report["unresolved"].items():
++                print(f"{name}: imports nothing provides: {' '.join(missing)}", file=sys.stderr)
++            return 1
+         counts = {"zephyr.elf": len(unused_exports)}
+         counts.update({name: len(obj["unused_exports"]) for name, obj in report["objects"].items()})
+         grew = [
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -552,6 +552,26 @@ config LLEXT_EXPORT_SYMBOL_GROUP_DEVICE
+ 
+ endmenu
+ 
++config LLEXT_EXPORT_ALLOW
++	bool "Export only the names in a list"
++	help
++	  The export table carries only the names listed in
++	  LLEXT_EXPORT_ALLOW_FILE, and a system call whose implementation is
++	  not listed traps as a bad call, so the functions nothing in the root
++	  file system imports lose their last reference and the linker drops
++	  them. scripts/build/llext_unused_support.py writes the list from a
++	  build's objects and from the calls the image's own code can make in
++	  user mode (--allowlist), and fails a build whose objects import a
++	  name the image does not provide (--check).
++
++config LLEXT_EXPORT_ALLOW_FILE
++	string "The list of exported names"
++	depends on LLEXT_EXPORT_ALLOW
++	help
++	  One name per line, followed by "dispatch" for a system call that
++	  keeps its dispatch slot without being exported; # for a comment. A
++	  relative path is taken from the application source directory.
++
+ module = LLEXT
+ module-str = llext
+ source "subsys/logging/Kconfig.template.log_config"
