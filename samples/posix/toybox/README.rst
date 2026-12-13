@@ -58,9 +58,13 @@ system calls and kernel helpers only. A build is a closed world, so what toybox 
 not import from the two libraries is dead weight: ``west build -t prune`` relinks the libraries
 down to the names their users import and rebuilds the image on the result, printing the sizes
 before and after (``scripts/build/llext_unused_support.py`` in the Zephyr tree, which also
-reports the unused exports and system calls of any build directory). The ``libc.unused``
-scenario fails the build if an object's unused exports outgrow ``unused-exports.json`` beside
-this file; regenerate the file from the report when a change means to add exports.
+reports the unused exports and system calls of any build directory). With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_EXPORT_ALLOW`, on by default
+there, the image itself exports and dispatches only what ``export-allow.txt`` beside this file
+lists: what the programs and libraries import, and the system calls the image's own code can
+make from user mode, both derived from a build by the same script (``--allowlist``). The
+``libc.unused`` scenario fails the build if an object's unused exports outgrow
+``unused-exports.json`` beside this file, or if an object imports a name the image no longer
+provides; regenerate the files from the report when a change means to add exports.
 
 The image is on qemu's user-mode network, which needs no setup on the host: the virtual
 gateway reaches the host's network and its DNS forwarders ask the host's resolver, so
