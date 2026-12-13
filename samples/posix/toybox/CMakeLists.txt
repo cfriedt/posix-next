@@ -23,6 +23,18 @@ target_compile_options(app PRIVATE
 # the toybox module builds toybox.llext; embed it for installation into ext2,
 # with the list of its commands for the /bin links
 add_dependencies(app toybox_llext)
+if(CONFIG_LLEXT_LIBC_SHARED)
+  # the build's libc and libposix targets make them, in other directories
+  add_dependencies(app libc libposix)
+  set_source_files_properties(${LIBC_SHARED_FILE} ${LIBPOSIX_SHARED_FILE}
+    PROPERTIES GENERATED TRUE)
+  generate_inc_file_for_target(app ${LIBC_SHARED_FILE}
+    ${ZEPHYR_BINARY_DIR}/include/generated/libc_so.inc
+  )
+  generate_inc_file_for_target(app ${LIBPOSIX_SHARED_FILE}
+    ${ZEPHYR_BINARY_DIR}/include/generated/libposix_so.inc
+  )
+endif()
 generate_inc_file_for_target(app ${TOYBOX_LLEXT_FILE}
   ${ZEPHYR_BINARY_DIR}/include/generated/toybox.inc
 )
@@ -52,11 +64,15 @@ if(CONFIG_SAMPLE_TOYBOX_DYNAMIC)
 endif()
 
 # a command of our own beside toybox: an image that faults
+if(CONFIG_LLEXT_LIBC_SHARED)
+  set(fault_needed NEEDED libposix libc)
+endif()
 add_llext_target(fault_ext
   OUTPUT  ${PROJECT_BINARY_DIR}/llext/fault.llext
   SOURCES ${PROJECT_SOURCE_DIR}/src/fault_ext.c
   TYPE    SHARED
   ${interp}
+  ${fault_needed}
 )
 generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/fault.llext
   ${ZEPHYR_BINARY_DIR}/include/generated/fault_ext.inc
