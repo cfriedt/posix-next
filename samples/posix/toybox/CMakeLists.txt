@@ -74,3 +74,13 @@ add_llext_target(fault_ext
 generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/fault.llext
   ${ZEPHYR_BINARY_DIR}/include/generated/fault_ext.inc
 )
+
+# the shared libraries stripped to what this root file system calls, on demand (west build -t
+# prune): the programs first, then libposix.so by what they import, then libc.so by what they and
+# the pruned libposix.so import; and a check that no unused export grew, for CI
+if(CONFIG_LLEXT_LIBC_SHARED)
+  llext_prune_exports(APP toybox_llext fault_ext LIBS libposix libc)
+endif()
+if(CONFIG_SAMPLE_TOYBOX_UNUSED_CHECK)
+  llext_unused_check(COUNTS ${CMAKE_CURRENT_SOURCE_DIR}/unused-exports.json)
+endif()
