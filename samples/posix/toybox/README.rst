@@ -51,6 +51,17 @@ leads the console's foreground process group, so Ctrl-C interrupts the command i
    $ timeout -s SEGV 1 sleep 10; echo $?
    124
 
+With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_LIBC_SHARED` (the ``libc`` scenarios) the C library
+and the POSIX layer are shared objects of their own, ``/lib/libc.so`` and ``/lib/libposix.so``,
+that toybox names in ``DT_NEEDED`` and every process maps like the image, so the kernel exports
+system calls and kernel helpers only. A build is a closed world, so what toybox and ``fault`` do
+not import from the two libraries is dead weight: ``west build -t prune`` relinks the libraries
+down to the names their users import and rebuilds the image on the result, printing the sizes
+before and after (``scripts/build/llext_unused_support.py`` in the Zephyr tree, which also
+reports the unused exports and system calls of any build directory). The ``libc.unused``
+scenario fails the build if an object's unused exports outgrow ``unused-exports.json`` beside
+this file; regenerate the file from the report when a change means to add exports.
+
 The image is on qemu's user-mode network, which needs no setup on the host: the virtual
 gateway reaches the host's network and its DNS forwarders ask the host's resolver, so
 ``ping``, ``wget`` and ``nc`` work by name from the shell wherever the host can resolve and
