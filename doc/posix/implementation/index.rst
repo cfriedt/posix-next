@@ -2150,6 +2150,21 @@ Errors
    directories of the caller's ``LD_LIBRARY_PATH`` first, for a bare name only; this is the one
    thing the wrapper adds. Off, nothing of it is built.
 
+Shared C library
+   By default a loaded object binds ``printf()`` or ``malloc()`` to the image's copies through the
+   kernel's export table, which :kconfig:option:`CONFIG_POSIX_LLEXT_SYMBOLS` fills with the POSIX
+   surface. With :kconfig:option:`CONFIG_LLEXT_LIBC_SHARED` the table carries system calls and
+   kernel helpers only, and two shared objects provide the rest: ``/lib/libc.so``, the picolibc
+   module built position-independent with the glue of ``lib/libc/picolibc/shared``, and
+   ``/lib/libposix.so``, the POSIX layer the image is configured with, linked from the same
+   objects as the image's own copy and needing ``libc.so``. An executable names them in
+   ``DT_NEEDED`` and every process runs its own copy-on-write instance: stdio buffers, the malloc
+   arena, the environment (``environ`` and the ``getenv()`` family are ``libc.so``'s, and
+   ``putenv()`` with them) and the locale are private, the text is shared. ``errno`` stays the
+   thread's, reached through ``z_errno_wrap()`` from both objects and the kernel. The build
+   proves that the two objects define disjoint symbols; ``clock()`` returns -1 in ``libc.so``, a
+   process's processor time being out of a C library's reach.
+
 Interpreted executables
    An executable that names the :ref:`user-mode dynamic linker <ldso>` as its program
    interpreter is relocated and bound by that linker in its own address space, through
