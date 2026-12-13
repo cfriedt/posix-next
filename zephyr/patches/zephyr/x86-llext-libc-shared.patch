@@ -1,0 +1,64 @@
+diff --git a/include/zephyr/arch/x86/intel64/linker.ld b/include/zephyr/arch/x86/intel64/linker.ld
+index 6dd83ebd092..07517e853f6 100644
+--- a/include/zephyr/arch/x86/intel64/linker.ld
++++ b/include/zephyr/arch/x86/intel64/linker.ld
+@@ -120,6 +120,15 @@ SECTIONS
+ 	*(.rodata)
+ 	*(.rodata.*)
+ 
++#ifdef CONFIG_LLEXT_LIBC_SHARED
++	/*
++	 * the C library and the POSIX layer are built position-independent, for the image and
++	 * for the shared objects alike: their global offset table, filled by the link
++	 */
++	*(.got)
++	*(.got.plt)
++#endif /* CONFIG_LLEXT_LIBC_SHARED */
++
+ 	MMU_PAGE_ALIGN
+ 	#include <snippets-rodata.ld>
+ 
+@@ -247,8 +256,10 @@ SECTION_PROLOGUE(.x86shadowstack.arr,,)
+ 
+ 	/DISCARD/ :
+ 	{
++#ifndef CONFIG_LLEXT_LIBC_SHARED
+ 	*(.got)
+ 	*(.got.plt)
++#endif /* CONFIG_LLEXT_LIBC_SHARED */
+ 	*(.igot)
+ 	*(.igot.plt)
+ 	*(.iplt)
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+index 9ae9e22b27e..d624f3f0f5d 100644
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -109,7 +109,6 @@ tests:
+   llext.dl.libc:
+     filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP
+     platform_exclude:
+-      - qemu_x86_64
+       - qemu_riscv64
+     extra_configs:
+       - CONFIG_PICOLIBC=y
+@@ -123,10 +122,11 @@ tests:
+       - CONFIG_LLEXT_DL_TLS=y
+       - CONFIG_LLEXT_HEAP_SIZE=256
+       - CONFIG_ZVFS_MMAP_MAX=64
++    integration_platforms:
++      - qemu_x86_64/atom
+   llext.dl.libc.userspace:
+     filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP
+     platform_exclude:
+-      - qemu_x86_64
+       - qemu_riscv64
+     tags: userspace
+     extra_configs:
+@@ -147,6 +147,7 @@ tests:
+       - CONFIG_MAX_DOMAIN_PARTITIONS=32
+       - CONFIG_PRIVILEGED_STACK_SIZE=8192
+       - CONFIG_SYS_PROCESS_STATE_AREA=4096
++      - platform:qemu_x86_64/atom:CONFIG_X86_MAX_ADDITIONAL_MEM_DOMAINS=8
+   llext.dl.interp.userspace:
+     filter: CONFIG_ARCH_HAS_EXEC_JUMP and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
+     tags: userspace
