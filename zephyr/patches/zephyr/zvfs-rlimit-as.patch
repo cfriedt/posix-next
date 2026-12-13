@@ -1,0 +1,509 @@
+diff --git a/doc/services/zvfs/index.rst b/doc/services/zvfs/index.rst
+index e39d702d484..7fef7463f2e 100644
+--- a/doc/services/zvfs/index.rst
++++ b/doc/services/zvfs/index.rst
+@@ -98,6 +98,20 @@ Ownership
+    new image has no mappings. Mapping operations only reach the caller's own
+    process's mappings.
+ 
++Resource limits
++   With :kconfig:option:`CONFIG_ZVFS_RLIMIT_AS` each process carries a soft and
++   a hard limit on the bytes its mappings cover, read and set with
++   ``zvfs_getrlimit()`` and ``zvfs_setrlimit()`` as ``ZVFS_RLIMIT_AS``: a
++   mapping that would take the total past the soft limit fails with
++   ``ENOMEM``; a ``ZVFS_MAP_FIXED`` mapping replaces as much of its reservation
++   as it covers and is not counted against it; the mappings a loader places for
++   a process count, but are placed regardless. A process may lower either limit
++   and raise the soft limit up to the hard one; raising the hard limit fails
++   with ``EPERM``. A child starts with its parent's limits, a new image keeps
++   them, and every process starts at
++   :kconfig:option:`CONFIG_ZVFS_RLIMIT_AS_DEFAULT`, 0 for no bound. Kernel
++   processes, which share the boot descriptor table, share one pair of limits.
++
+ ``zvfs_munmap()`` of part of a mapping trims it or splits it into two pieces
+ that share the original's storage, which is released with the last piece.
+ A mapping shared with forked copies keeps its shape, as does a mapping granted
+diff --git a/include/zephyr/sys/internal/fdtable_priv.h b/include/zephyr/sys/internal/fdtable_priv.h
+index 422d81f3794..9b04e434cf4 100644
+--- a/include/zephyr/sys/internal/fdtable_priv.h
++++ b/include/zephyr/sys/internal/fdtable_priv.h
+@@ -61,6 +61,12 @@ static inline void zvfs_fds_cloexec(void)
+ bool *z_zvfs_proc_mlock_future(void);
+ #endif
+ 
++#ifdef CONFIG_ZVFS_RLIMIT_AS
++struct zvfs_rlimit;
++/* the caller's bound on the bytes its mappings cover: per process, one for the kernel's own */
++struct zvfs_rlimit *z_zvfs_proc_rlimit_as(void);
++#endif
++
+ struct k_mem_domain;
+ 
+ #if defined(CONFIG_ZVFS_MMAP) && defined(CONFIG_PROCESS_VM)
+diff --git a/include/zephyr/sys/zvfs.h b/include/zephyr/sys/zvfs.h
+index e2966b61058..7244a0422ba 100644
+--- a/include/zephyr/sys/zvfs.h
++++ b/include/zephyr/sys/zvfs.h
+@@ -16,6 +16,7 @@
+ 
+ #include <stdarg.h>
+ #include <stddef.h>
++#include <stdint.h>
+ #include <sys/types.h>
+ #include <time.h>
+ 
+@@ -326,6 +327,57 @@ __syscall int zvfs_mlock(const void *addr, size_t len, int flags);
+  */
+ __syscall int zvfs_munlock(const void *addr, size_t len, int flags);
+ 
++/**
++ * @name Resource limits
++ * @{
++ */
++/** No limit */
++#define ZVFS_RLIM_INFINITY SIZE_MAX
++/** The bytes the calling process's mappings cover; needs CONFIG_ZVFS_RLIMIT_AS */
++#define ZVFS_RLIMIT_AS     0
++/** @} */
++
++/** A limit of a process: the soft limit in force, within the hard limit */
++struct zvfs_rlimit {
++	/** The soft limit, which the process may set anywhere up to the hard limit */
++	size_t cur;
++	/** The hard limit, which the process may lower but never raise */
++	size_t max;
++};
++
++/**
++ * @brief Read a limit of the calling process.
++ *
++ * A child process starts with its parent's limits and keeps them across a new
++ * image; every process starts with CONFIG_ZVFS_RLIMIT_AS_DEFAULT, or with
++ * ZVFS_RLIM_INFINITY when that is 0.
++ *
++ * @param resource ZVFS_RLIMIT_AS.
++ * @param[out] rlim The limits.
++ *
++ * @return 0 on success, or -1 on error (errno is set): EINVAL for a resource
++ *         not known.
++ */
++__syscall int zvfs_getrlimit(int resource, struct zvfs_rlimit *rlim);
++
++/**
++ * @brief Set a limit of the calling process.
++ *
++ * With ZVFS_RLIMIT_AS, a mapping that would take the bytes the process's
++ * mappings cover past the soft limit fails with ENOMEM; a ZVFS_MAP_FIXED
++ * mapping replaces as much of its reservation as it covers and is not counted
++ * against it.
++ *
++ * @param resource ZVFS_RLIMIT_AS.
++ * @param rlim The limits: the soft limit at most the hard one, the hard limit
++ *             at most the one in force.
++ *
++ * @return 0 on success, or -1 on error (errno is set): EINVAL for a resource
++ *         not known or a soft limit above the hard one, EPERM for a hard
++ *         limit above the one in force.
++ */
++__syscall int zvfs_setrlimit(int resource, const struct zvfs_rlimit *rlim);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/os/zvfs/Kconfig b/lib/os/zvfs/Kconfig
+index c83cef1bf6e..270b3b79707 100644
+--- a/lib/os/zvfs/Kconfig
++++ b/lib/os/zvfs/Kconfig
+@@ -277,6 +277,23 @@ config ZVFS_MLOCK
+ 	  keeps pages resident under CONFIG_DEMAND_PAGING; without it every page
+ 	  is resident already and the calls succeed without effect.
+ 
++config ZVFS_RLIMIT_AS
++	bool "Per-process bound on the mapped address space"
++	depends on PROCESS
++	help
++	  Each process carries a soft and a hard limit on the bytes its
++	  mappings cover, read with zvfs_getrlimit(ZVFS_RLIMIT_AS) and set
++	  with zvfs_setrlimit(): a mapping that would take the total past the
++	  soft limit fails with ENOMEM. A child starts with its parent's
++	  limits and a new image keeps them. Selected by its consumers.
++
++config ZVFS_RLIMIT_AS_DEFAULT
++	int "Default bound on the mapped address space, in bytes"
++	depends on ZVFS_RLIMIT_AS
++	default 0
++	help
++	  The soft and the hard limit every process starts with; 0 is no bound.
++
+ endif # ZVFS_MMAP
+ 
+ config ZVFS_SHM
+diff --git a/lib/os/zvfs/zvfs_fdtable.c b/lib/os/zvfs/zvfs_fdtable.c
+index c06888e7ece..261041815a3 100644
+--- a/lib/os/zvfs/zvfs_fdtable.c
++++ b/lib/os/zvfs/zvfs_fdtable.c
+@@ -33,6 +33,7 @@
+ #include <zephyr/sys/speculation.h>
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/sys/atomic.h>
++#include <zephyr/sys/zvfs.h>
+ #ifdef CONFIG_ZVFS_RESERVE_STDIO_FDS
+ static const struct fd_op_vtable stdinout_fd_op_vtable;
+ BUILD_ASSERT(ZVFS_OPEN_SIZE >= 3, "ZVFS_OPEN_SIZE >= 3 to reserve stdin/stdout/stderr fds");
+@@ -103,6 +104,10 @@ struct zvfs_proc_fds {
+ 	/* zvfs_mlock(ZVFS_MLOCK_FUTURE) is in force: new mappings are locked */
+ 	bool mlock_future;
+ #endif /* CONFIG_ZVFS_MLOCK */
++#ifdef CONFIG_ZVFS_RLIMIT_AS
++	/* the bound on the bytes the process's mappings cover, a copy of its parent's at clone */
++	struct zvfs_rlimit rlimit_as;
++#endif /* CONFIG_ZVFS_RLIMIT_AS */
+ };
+ 
+ static struct k_spinlock fds_graveyard_lock;
+@@ -138,6 +143,24 @@ bool *z_zvfs_proc_mlock_future(void)
+ }
+ #endif /* CONFIG_ZVFS_MLOCK */
+ 
++#ifdef CONFIG_ZVFS_RLIMIT_AS
++#define RLIMIT_AS_DEFAULT                                                                          \
++	((CONFIG_ZVFS_RLIMIT_AS_DEFAULT == 0) ? ZVFS_RLIM_INFINITY                                 \
++					      : (size_t)CONFIG_ZVFS_RLIMIT_AS_DEFAULT)
++
++static struct zvfs_rlimit boot_rlimit_as = {RLIMIT_AS_DEFAULT, RLIMIT_AS_DEFAULT};
++
++struct zvfs_rlimit *z_zvfs_proc_rlimit_as(void)
++{
++	struct k_process *proc = k_current_get()->process;
++
++	if ((proc != NULL) && (proc->fds != NULL)) {
++		return &((struct zvfs_proc_fds *)proc->fds)->rlimit_as;
++	}
++	return &boot_rlimit_as;
++}
++#endif /* CONFIG_ZVFS_RLIMIT_AS */
++
+ /* the calling thread's descriptor table */
+ static struct fd_slot *fd_slots_n(int *n)
+ {
+@@ -758,6 +781,9 @@ int z_zvfs_fds_clone(struct k_process *child, k_tid_t leader)
+ 	}
+ 	memset(t, 0, sizeof(*t));
+ 	sys_dnode_init(&t->node);
++#ifdef CONFIG_ZVFS_RLIMIT_AS
++	t->rlimit_as = *z_zvfs_proc_rlimit_as();
++#endif /* CONFIG_ZVFS_RLIMIT_AS */
+ 
+ 	(void)k_mutex_lock(&fdtable_lock, K_FOREVER);
+ 	parent = fd_slots_n(&n);
+diff --git a/lib/os/zvfs/zvfs_mmap.c b/lib/os/zvfs/zvfs_mmap.c
+index 7661ddbd3b5..89a059f3ae3 100644
+--- a/lib/os/zvfs/zvfs_mmap.c
++++ b/lib/os/zvfs/zvfs_mmap.c
+@@ -66,6 +66,7 @@
+ #include <zephyr/sys/internal/fdtable_priv.h>
+ #include <zephyr/sys/math_extras.h>
+ #include <zephyr/sys/util.h>
++#include <zephyr/sys/zvfs.h>
+ 
+ #include <kernel_internal.h>
+ #include <mmu.h>
+@@ -2498,6 +2499,96 @@ static void pages_lock(uintptr_t start, uintptr_t end, bool lock)
+ }
+ #endif /* CONFIG_ZVFS_MLOCK */
+ 
++#ifdef CONFIG_ZVFS_RLIMIT_AS
++/* the bytes the caller's mappings cover; mmap_lock held */
++static size_t as_used(void)
++{
++	struct k_process *self = owner_self();
++	struct zvfs_mapping *m;
++	size_t used = 0;
++
++	SYS_DLIST_FOR_EACH_CONTAINER(&mappings, m, node) {
++		if (m->owner == self) {
++			used += m->len;
++		}
++	}
++	return used;
++}
++
++/* @a len more bytes stay within the caller's soft limit; mmap_lock held */
++static bool as_room(size_t len)
++{
++	size_t cur = z_zvfs_proc_rlimit_as()->cur;
++	size_t used;
++
++	if (cur == ZVFS_RLIM_INFINITY) {
++		return true;
++	}
++	used = as_used();
++	return (used <= cur) && (len <= cur - used);
++}
++
++int z_impl_zvfs_getrlimit(int resource, struct zvfs_rlimit *rlim)
++{
++	if ((resource != ZVFS_RLIMIT_AS) || (rlim == NULL)) {
++		errno = EINVAL;
++		return -1;
++	}
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	*rlim = *z_zvfs_proc_rlimit_as();
++	k_mutex_unlock(&mmap_lock);
++	return 0;
++}
++
++#ifdef CONFIG_USERSPACE
++static int z_vrfy_zvfs_getrlimit(int resource, struct zvfs_rlimit *rlim)
++{
++	K_OOPS(K_SYSCALL_MEMORY_WRITE(rlim, sizeof(*rlim)));
++	return z_impl_zvfs_getrlimit(resource, rlim);
++}
++#include <zephyr/syscalls/zvfs_getrlimit_mrsh.c>
++#endif /* CONFIG_USERSPACE */
++
++int z_impl_zvfs_setrlimit(int resource, const struct zvfs_rlimit *rlim)
++{
++	struct zvfs_rlimit *as;
++	int ret = 0;
++
++	if ((resource != ZVFS_RLIMIT_AS) || (rlim == NULL) || (rlim->cur > rlim->max)) {
++		errno = EINVAL;
++		return -1;
++	}
++	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
++	as = z_zvfs_proc_rlimit_as();
++	/* no privilege raises a hard limit */
++	if (rlim->max > as->max) {
++		errno = EPERM;
++		ret = -1;
++	} else {
++		*as = *rlim;
++	}
++	k_mutex_unlock(&mmap_lock);
++	return ret;
++}
++
++#ifdef CONFIG_USERSPACE
++static int z_vrfy_zvfs_setrlimit(int resource, const struct zvfs_rlimit *rlim)
++{
++	struct zvfs_rlimit copy;
++
++	K_OOPS(k_usermode_from_copy(&copy, rlim, sizeof(copy)));
++	return z_impl_zvfs_setrlimit(resource, &copy);
++}
++#include <zephyr/syscalls/zvfs_setrlimit_mrsh.c>
++#endif /* CONFIG_USERSPACE */
++#else
++static inline bool as_room(size_t len)
++{
++	ARG_UNUSED(len);
++	return true;
++}
++#endif /* CONFIG_ZVFS_RLIMIT_AS */
++
+ #ifdef CONFIG_ZVFS_MMAP_FIXED
+ static int mapping_unmap_part(struct zvfs_mapping *m, size_t lo, size_t hi);
+ 
+@@ -2544,8 +2635,8 @@ int z_impl_zvfs_mmap(size_t len, int prot, int flags, int fd, size_t off, void *
+ 	void *obj = NULL;
+ 	bool shared = (flags & ZVFS_MAP_SHARED) != 0;
+ 	bool anon = (flags & ZVFS_MAP_ANONYMOUS) != 0;
++	bool fixed = IS_ENABLED(CONFIG_ZVFS_MMAP_FIXED) && ((flags & ZVFS_MAP_FIXED) != 0);
+ #ifdef CONFIG_ZVFS_MMAP_FIXED
+-	bool fixed = (flags & ZVFS_MAP_FIXED) != 0;
+ 	struct zvfs_mapping *root = NULL;
+ 	uintptr_t want = fixed ? (uintptr_t)*addr : 0;
+ 	uintptr_t want_end;
+@@ -2594,6 +2685,12 @@ int z_impl_zvfs_mmap(size_t len, int prot, int flags, int fd, size_t off, void *
+ 
+ 	(void)k_mutex_lock(&mmap_lock, K_FOREVER);
+ 	orphans_release();
++	/* a fixed mapping replaces as much of a reservation as it covers */
++	if (!fixed && !as_room((size_t)end)) {
++		errno = ENOMEM;
++		ret = -1;
++		goto unlock;
++	}
+ 
+ #ifdef CONFIG_ZVFS_MMAP_FIXED
+ 	if (fixed) {
+diff --git a/tests/lib/zvfs_mmap/src/main.c b/tests/lib/zvfs_mmap/src/main.c
+index 63b8fc402ef..6bab4b5cc65 100644
+--- a/tests/lib/zvfs_mmap/src/main.c
++++ b/tests/lib/zvfs_mmap/src/main.c
+@@ -1007,6 +1007,154 @@ ZTEST(zvfs_mmap, test_zvfs_mmap_process_exit)
+ 
+ 	zassert_ok(zvfs_close(fd));
+ }
++#ifdef CONFIG_ZVFS_RLIMIT_AS
++#define AS_INF ZVFS_RLIM_INFINITY
++
++ZTEST_USER(zvfs_mmap, test_zvfs_getrlimit)
++{
++	struct zvfs_rlimit rl = {1, 1};
++	size_t def = (CONFIG_ZVFS_RLIMIT_AS_DEFAULT == 0) ? AS_INF : CONFIG_ZVFS_RLIMIT_AS_DEFAULT;
++
++	/* the build's default, soft equal to hard */
++	zassert_ok(zvfs_getrlimit(ZVFS_RLIMIT_AS, &rl), "errno %d", errno);
++	zassert_equal(rl.cur, def);
++	zassert_equal(rl.max, def);
++	errno = 0;
++	zassert_equal(zvfs_getrlimit(ZVFS_RLIMIT_AS + 1, &rl), -1);
++	zassert_equal(errno, EINVAL);
++	if (!k_is_user_context()) {
++		errno = 0;
++		zassert_equal(zvfs_getrlimit(ZVFS_RLIMIT_AS, NULL), -1);
++		zassert_equal(errno, EINVAL);
++	}
++}
++
++/* a soft limit above the hard one, an unknown resource: refused and not in force */
++static void setrlimit_invalid(void)
++{
++	struct zvfs_rlimit was, rl;
++
++	zassert_ok(zvfs_getrlimit(ZVFS_RLIMIT_AS, &was));
++	rl.cur = 2;
++	rl.max = 1;
++	errno = 0;
++	zassert_equal(zvfs_setrlimit(ZVFS_RLIMIT_AS, &rl), -1);
++	zassert_equal(errno, EINVAL);
++	errno = 0;
++	zassert_equal(zvfs_setrlimit(ZVFS_RLIMIT_AS + 1, &was), -1);
++	zassert_equal(errno, EINVAL);
++	if (!k_is_user_context()) {
++		errno = 0;
++		zassert_equal(zvfs_setrlimit(ZVFS_RLIMIT_AS, NULL), -1);
++		zassert_equal(errno, EINVAL);
++	}
++	zassert_ok(zvfs_getrlimit(ZVFS_RLIMIT_AS, &rl));
++	zassert_equal(rl.cur, was.cur);
++	zassert_equal(rl.max, was.max);
++}
++
++/* the soft limit bounds the bytes the caller maps, in force at once */
++static void setrlimit_bound(void)
++{
++	struct zvfs_rlimit was, rl, got;
++	void *p = NULL;
++	void *q = NULL;
++
++	zassert_ok(zvfs_getrlimit(ZVFS_RLIMIT_AS, &was));
++	rl = was;
++	rl.cur = 2 * PAGE;
++	zassert_ok(zvfs_setrlimit(ZVFS_RLIMIT_AS, &rl), "errno %d", errno);
++	zassert_ok(zvfs_getrlimit(ZVFS_RLIMIT_AS, &got));
++	zassert_equal(got.cur, 2 * PAGE);
++	zassert_equal(got.max, was.max);
++	p = map(PAGE, RW, ZVFS_MAP_PRIVATE | ZVFS_MAP_ANONYMOUS, -1, 0);
++	/* the mapping that would cross the limit fails whole */
++	errno = 0;
++	zassert_equal(zvfs_mmap(2 * PAGE, RW, ZVFS_MAP_SHARED | ZVFS_MAP_ANONYMOUS, -1, 0, &q), -1);
++	zassert_equal(errno, ENOMEM);
++	q = map(PAGE, RW, ZVFS_MAP_PRIVATE | ZVFS_MAP_ANONYMOUS, -1, 0);
++	/* releasing one makes room again */
++	zassert_ok(zvfs_munmap(p, PAGE));
++	p = map(PAGE, RW, ZVFS_MAP_SHARED | ZVFS_MAP_ANONYMOUS, -1, 0);
++	zassert_ok(zvfs_munmap(p, PAGE));
++	zassert_ok(zvfs_munmap(q, PAGE));
++	/* the limit is on bytes, not mappings: one that fits exactly */
++	p = map(2 * PAGE, RW, ZVFS_MAP_PRIVATE | ZVFS_MAP_ANONYMOUS, -1, 0);
++	zassert_ok(zvfs_munmap(p, 2 * PAGE));
++	zassert_ok(zvfs_setrlimit(ZVFS_RLIMIT_AS, &was));
++}
++
++#ifdef CONFIG_SYS_PROCESS
++static void rlimit_child(void *p1, void *p2, void *p3)
++{
++	struct zvfs_rlimit rl;
++	struct zvfs_rlimit low = {.cur = 2 * PAGE, .max = 2 * PAGE};
++	void *p = NULL;
++	int seen = 0;
++
++	ARG_UNUSED(p1);
++	ARG_UNUSED(p2);
++	ARG_UNUSED(p3);
++	/* the parent's limits at the clone */
++	seen += (zvfs_getrlimit(ZVFS_RLIMIT_AS, &rl) == 0) && (rl.cur == 4 * PAGE) &&
++		(rl.max == AS_INF);
++	/* lowering the hard limit is the process's to do ... */
++	seen += (zvfs_setrlimit(ZVFS_RLIMIT_AS, &low) == 0);
++	/* ... and final: no privilege raises it again */
++	low.cur = 3 * PAGE;
++	low.max = 3 * PAGE;
++	seen += (zvfs_setrlimit(ZVFS_RLIMIT_AS, &low) == -1) && (errno == EPERM);
++	seen += (zvfs_mmap(3 * PAGE, RW, ZVFS_MAP_PRIVATE | ZVFS_MAP_ANONYMOUS, -1, 0, &p) == -1) &&
++		(errno == ENOMEM);
++	k_exit(seen);
++}
++
++/* the limits are each process's own: the parent's at the clone, lowered for itself alone */
++static void setrlimit_process(void)
++{
++	struct zvfs_rlimit was, rl;
++	k_pid_t child = NULL;
++	int wstatus = -1;
++	struct sys_clone_args args = {
++		.entry = rlimit_child,
++		.thread = &child_thread,
++		.stack = child_stack,
++		.stack_size = K_THREAD_STACK_SIZEOF(child_stack),
++		.prio = K_PRIO_PREEMPT(0),
++	};
++	int ret;
++
++	zassert_ok(zvfs_getrlimit(ZVFS_RLIMIT_AS, &was));
++	zassert_equal(was.max, AS_INF, "the scenario's default");
++	rl = was;
++	rl.cur = 4 * PAGE;
++	zassert_ok(zvfs_setrlimit(ZVFS_RLIMIT_AS, &rl));
++	ret = sys_clone(&args, &child);
++	zassert_ok(ret, "sys_clone failed: %d", ret);
++	ret = k_waitpid(child, NULL, &wstatus, 0, K_FOREVER);
++	zassert_ok(ret, "k_waitpid failed: %d", ret);
++	zassert_true(K_WIFEXITED(wstatus), "wait status 0x%x", wstatus);
++	zassert_equal(K_WEXITSTATUS(wstatus), 4, "the child saw %d of 4", K_WEXITSTATUS(wstatus));
++	/* the child's hard limit was the child's */
++	zassert_ok(zvfs_getrlimit(ZVFS_RLIMIT_AS, &rl));
++	zassert_equal(rl.cur, 4 * PAGE);
++	zassert_equal(rl.max, was.max);
++	zassert_ok(zvfs_setrlimit(ZVFS_RLIMIT_AS, &was));
++}
++#endif /* CONFIG_SYS_PROCESS */
++
++ZTEST_USER(zvfs_mmap, test_zvfs_setrlimit)
++{
++	setrlimit_invalid();
++	setrlimit_bound();
++#ifdef CONFIG_SYS_PROCESS
++	if (!k_is_user_context()) {
++		setrlimit_process();
++	}
++#endif /* CONFIG_SYS_PROCESS */
++}
++#endif /* CONFIG_ZVFS_RLIMIT_AS */
++
+ #endif /* CONFIG_PROCESS */
+ 
+ #ifdef CONFIG_PROCESS_VM
+diff --git a/tests/lib/zvfs_mmap/testcase.yaml b/tests/lib/zvfs_mmap/testcase.yaml
+index 925627b2527..6b3f2e1319f 100644
+--- a/tests/lib/zvfs_mmap/testcase.yaml
++++ b/tests/lib/zvfs_mmap/testcase.yaml
+@@ -45,6 +45,7 @@ tests:
+     extra_configs:
+       - CONFIG_PROCESS=y
+       - CONFIG_SYS_PROCESS=y
++      - CONFIG_ZVFS_RLIMIT_AS=y
+   libraries.zvfs_mmap.process.userspace:
+     filter: CONFIG_ARCH_HAS_USERSPACE
+     tags: userspace
+@@ -55,6 +56,7 @@ tests:
+       - CONFIG_USERSPACE=y
+       - CONFIG_PROCESS=y
+       - CONFIG_SYS_PROCESS=y
++      - CONFIG_ZVFS_RLIMIT_AS=y
+       - CONFIG_MAX_THREAD_BYTES=3
+   libraries.zvfs_mmap.process.vm:
+     # the fork test: a child with a copy of the address space
