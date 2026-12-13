@@ -1,0 +1,1342 @@
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -229,6 +229,30 @@ kernel's own thread-local variables are not reachable from an object, and an
+ executable with a program interpreter leaves its thread-local storage to the
+ interpreter. Without the option such an object is refused (``-ENOEXEC``).
+ 
++Which C library a loaded object calls is the choice ``LLEXT_LIBC_BINDING``. With
++:kconfig:option:`CONFIG_LLEXT_LIBC_FROM_IMAGE`, the default, an object binds
++``printf()`` or ``malloc()`` to the image's own copy through the export table,
++like any other kernel symbol. With :kconfig:option:`CONFIG_LLEXT_LIBC_SHARED` the
++export table carries system calls and kernel helpers only, and the C library is a
++shared object of its own, ``/lib/libc.so``, that objects name in ``DT_NEEDED``
++and that is loaded like any other: the build links it, as the target ``libc`` at
++the path ``LIBC_SHARED_FILE``, from the objects of the picolibc module
++(:kconfig:option:`CONFIG_PICOLIBC_USE_MODULE`, built position-independent in this
++configuration) and the glue in :file:`lib/libc/picolibc/shared`, which puts the standard streams on the
++process's descriptors 0, 1 and 2, locks on user-memory mutexes, ``malloc()`` on an
++arena of :kconfig:option:`CONFIG_LLEXT_LIBC_SHARED_MALLOC_ARENA_SIZE` bytes in the
++object's instance, and ``exit()``, ``time()``, ``fopen()`` and the signals on the
++same kernel interfaces the image's C library uses. Every process has its own
++copy-on-write instance of it, so its stdio buffers, malloc arena and
++environment (``environ`` and the ``getenv()`` family live in ``libc.so``) are
++private while its text is shared; ``errno`` stays the thread's, reached through
++the exported ``z_errno_wrap()`` as in the image. ``clock()`` returns -1 there,
++the processor time of a process being out of a C library's reach. The POSIX
++layer is the companion object ``/lib/libposix.so``, which needs ``libc.so``;
++nothing in ``libc.so`` needs it back. An image that wants the two objects depends
++on their targets, embeds the outputs (marked generated, as another directory makes
++them) and writes them to ``/lib`` itself.
++
+ With :kconfig:option:`CONFIG_LLEXT_DLFCN` the same comes in the shape of
+ ``<dlfcn.h>``, from ``<zephyr/llext/dlfcn.h>``: :c:func:`llext_dlopen` takes a
+ mode of ``LLEXT_RTLD_NOW`` or ``LLEXT_RTLD_LAZY`` (bound at open all the same)
+diff --git a/include/zephyr/app_memory/app_memdomain.h b/include/zephyr/app_memory/app_memdomain.h
+--- a/include/zephyr/app_memory/app_memdomain.h
++++ b/include/zephyr/app_memory/app_memdomain.h
+@@ -17,7 +17,8 @@
+  * @{
+  */
+ 
+-#ifdef CONFIG_USERSPACE
++/* a shared object's data is its instance's: no partitions in an extension build */
++#if defined(CONFIG_USERSPACE) && !defined(LL_EXTENSION_BUILD)
+ 
+ /**
+  * @brief Name of the data section for a particular partition
+@@ -137,7 +138,7 @@ struct z_app_region {
+ #define K_APP_BMEM_SECTION(ptn) .bss
+ #define K_APPMEM_PARTITION_DEFINE(name)
+ 
+-#endif /* CONFIG_USERSPACE */
++#endif /* CONFIG_USERSPACE && !LL_EXTENSION_BUILD */
+ 
+ /**
+  * @}
+diff --git a/include/zephyr/sys/libc-hooks.h b/include/zephyr/sys/libc-hooks.h
+--- a/include/zephyr/sys/libc-hooks.h
++++ b/include/zephyr/sys/libc-hooks.h
+@@ -103,8 +103,12 @@ extern struct k_mem_partition z_libc_partition;
+ 
+ #include <zephyr/syscalls/libc-hooks.h>
+ 
+-/* C library memory partitions */
++/* C library memory partitions; a shared object's data is its instance's already */
++#ifdef LL_EXTENSION_BUILD
++#define Z_LIBC_DATA
++#else
+ #define Z_LIBC_DATA K_APP_DMEM(z_libc_partition)
++#endif
+ 
+ /**
+  * @brief An image process is about to enter its main()
+diff --git a/kernel/return_hook.c b/kernel/return_hook.c
+--- a/kernel/return_hook.c
++++ b/kernel/return_hook.c
+@@ -14,6 +14,7 @@
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/kernel.h>
+ #include <kernel_internal.h>
++#include <zephyr/llext/symbol.h>
+ 
+ /* work pending somewhere: the generated wrappers test this inline, see syscall.h */
+ atomic_t z_syscall_work_pending;
+@@ -375,3 +376,7 @@ void z_syscall_sig_check_slow(void)
+ 		}
+ 	}
+ }
++
++EXPORT_SYMBOL(z_syscall_cancel_check_slow);
++EXPORT_SYMBOL(z_syscall_sig_check_slow);
++EXPORT_SYMBOL(z_syscall_work_pending);
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -7,6 +7,7 @@
+ #include <errno.h>
+ #include <string.h>
+ #include <stdalign.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/kernel.h>
+@@ -1957,3 +1958,5 @@ static k_sig_handler_t z_sig_resolve(int sig)
+ 	CODE_UNREACHABLE;
+ }
+ 
++EXPORT_SYMBOL(k_sig_emptyset);
++EXPORT_SYMBOL(k_sig_addset);
+diff --git a/kernel/sys/condvar.c b/kernel/sys/condvar.c
+--- a/kernel/sys/condvar.c
++++ b/kernel/sys/condvar.c
+@@ -7,6 +7,7 @@
+ #include <errno.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/kernel.h>
+ #include <zephyr/sys/atomic.h>
+@@ -148,3 +149,12 @@ int sys_condvar_timedwait(struct sys_condvar *condvar, struct sys_mutex *mutex,
+ {
+ 	return sys_condvar_clockwait(condvar, mutex, sys_condvar_clock(condvar), abstime);
+ }
++
++EXPORT_SYMBOL(sys_condvar_broadcast);
++EXPORT_SYMBOL(sys_condvar_clock);
++EXPORT_SYMBOL(sys_condvar_clockwait);
++EXPORT_SYMBOL(sys_condvar_destroy);
++EXPORT_SYMBOL(sys_condvar_init);
++EXPORT_SYMBOL(sys_condvar_init_ext);
++EXPORT_SYMBOL(sys_condvar_signal);
++EXPORT_SYMBOL(sys_condvar_wait);
+diff --git a/kernel/sys/mutex.c b/kernel/sys/mutex.c
+--- a/kernel/sys/mutex.c
++++ b/kernel/sys/mutex.c
+@@ -6,6 +6,7 @@
+ #include <errno.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/kernel.h>
+@@ -141,6 +142,9 @@ int sys_mutex_lock(struct sys_mutex *mutex, k_timeout_t timeout)
+ 	return 0;
+ }
+ 
++EXPORT_SYMBOL(sys_mutex_init_ext);
++EXPORT_SYMBOL(sys_mutex_lock);
++
+ int sys_mutex_unlock(struct sys_mutex *mutex)
+ {
+ 	if (mutex_is_pi(mutex)) {
+@@ -169,6 +173,7 @@ int sys_mutex_unlock(struct sys_mutex *mutex)
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL(sys_mutex_unlock);
+ 
+ #ifdef CONFIG_SYS_MUTEX_PRIO_INHERIT
+ 
+@@ -322,3 +327,5 @@ static inline int z_vrfy_z_sys_mutex_kernel_destroy(struct sys_mutex *mutex)
+ }
+ #include <zephyr/syscalls/z_sys_mutex_kernel_destroy_mrsh.c>
+ #endif /* CONFIG_USERSPACE */
++
++EXPORT_SYMBOL(sys_mutex_destroy);
+diff --git a/kernel/sys_clock_hw_cycles.c b/kernel/sys_clock_hw_cycles.c
+--- a/kernel/sys_clock_hw_cycles.c
++++ b/kernel/sys_clock_hw_cycles.c
+@@ -9,6 +9,7 @@
+ #include <zephyr/drivers/timer/system_timer.h>
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/logging/log.h>
++#include <zephyr/llext/symbol.h>
+ 
+ LOG_MODULE_REGISTER(sys_clock_hw_cycles, CONFIG_KERNEL_LOG_LEVEL);
+ 
+@@ -50,3 +51,5 @@ static inline unsigned int z_vrfy_sys_clock_hw_cycles_per_sec_runtime_get(void)
+ #include <zephyr/syscalls/sys_clock_hw_cycles_per_sec_runtime_get_mrsh.c>
+ #endif /* CONFIG_USERSPACE */
+ #endif /* CONFIG_TIMER_READS_ITS_FREQUENCY_AT_RUNTIME */
++
++EXPORT_SYMBOL(z_clock_hw_cycles_per_sec);
+diff --git a/kernel/thread_exit.c b/kernel/thread_exit.c
+--- a/kernel/thread_exit.c
++++ b/kernel/thread_exit.c
+@@ -11,6 +11,7 @@
+ 
+ #include <zephyr/kernel.h>
+ #include <kernel_internal.h>
++#include <zephyr/llext/symbol.h>
+ 
+ FUNC_NORETURN void z_thread_teardown(void)
+ {
+@@ -67,3 +68,5 @@ FUNC_NORETURN void k_thread_exit(void *result)
+ 	z_thread_teardown();
+ 	CODE_UNREACHABLE;
+ }
++
++EXPORT_SYMBOL(k_thread_exit);
+diff --git a/kernel/userspace/sem.c b/kernel/userspace/sem.c
+--- a/kernel/userspace/sem.c
++++ b/kernel/userspace/sem.c
+@@ -6,6 +6,7 @@
+ 
+ #include <zephyr/sys/sem.h>
+ #include <zephyr/internal/syscall_handler.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #define SYS_SEM_MINIMUM      0
+ #define SYS_SEM_CONTENDED    (SYS_SEM_MINIMUM - 1)
+@@ -120,6 +121,7 @@ int sys_sem_take_interruptible(struct sys_sem *sem, k_timeout_t timeout)
+ 
+ 	return ret;
+ }
++EXPORT_SYMBOL(sys_sem_take_interruptible);
+ #endif /* CONFIG_SIGNAL */
+ 
+ unsigned int sys_sem_count_get(struct sys_sem *sem)
+@@ -133,3 +135,9 @@ bool sys_sem_has_waiters(struct sys_sem *sem)
+ {
+ 	return atomic_get(&sem->futex.waiters) > 0;
+ }
++
++EXPORT_SYMBOL(sys_sem_count_get);
++EXPORT_SYMBOL(sys_sem_take);
++EXPORT_SYMBOL(sys_sem_init);
++EXPORT_SYMBOL(sys_sem_give);
++EXPORT_SYMBOL(sys_sem_has_waiters);
+diff --git a/lib/elastipool/elastipool.c b/lib/elastipool/elastipool.c
+--- a/lib/elastipool/elastipool.c
++++ b/lib/elastipool/elastipool.c
+@@ -6,6 +6,7 @@
+ 
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/kernel.h>
+ #include <zephyr/sys/elastipool.h>
+@@ -386,3 +387,9 @@ int sys_elastipool_api_check_static(const struct sys_elastipool *pool, const voi
+ 
+ 	return 0;
+ }
++
++EXPORT_SYMBOL(sys_elastipool_api_alloc_static);
++EXPORT_SYMBOL(sys_elastipool_api_check_static);
++EXPORT_SYMBOL(sys_elastipool_api_clear_static);
++EXPORT_SYMBOL(sys_elastipool_api_free_static);
++EXPORT_SYMBOL(sys_elastipool_map_alloc);
+diff --git a/lib/hash/hash_func32_murmur3.c b/lib/hash/hash_func32_murmur3.c
+--- a/lib/hash/hash_func32_murmur3.c
++++ b/lib/hash/hash_func32_murmur3.c
+@@ -9,6 +9,7 @@
+ #include <zephyr/toolchain.h>
+ #include <zephyr/sys/hash_function.h>
+ #include <zephyr/sys/util.h>
++#include <zephyr/llext/symbol.h>
+ 
+ static inline uint32_t murmur_32_scramble(uint32_t k)
+ {
+@@ -57,3 +58,5 @@ uint32_t sys_hash32_murmur3(const void *data, size_t n)
+ 
+ 	return h;
+ }
++
++EXPORT_SYMBOL(sys_hash32_murmur3);
+diff --git a/lib/hash/hash_map_sc.c b/lib/hash/hash_map_sc.c
+--- a/lib/hash/hash_map_sc.c
++++ b/lib/hash/hash_map_sc.c
+@@ -10,6 +10,7 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/sys/dlist.h>
+ #include <zephyr/sys/hash_map.h>
+@@ -301,3 +302,5 @@ const struct sys_hashmap_api sys_hashmap_sc_api = {
+ 	.remove = sys_hashmap_sc_remove,
+ 	.get = sys_hashmap_sc_get,
+ };
++
++EXPORT_SYMBOL(sys_hashmap_sc_api);
+diff --git a/lib/libc/common/source/process.c b/lib/libc/common/source/process.c
+--- a/lib/libc/common/source/process.c
++++ b/lib/libc/common/source/process.c
+@@ -9,6 +9,7 @@
+ #include <zephyr/sys/process_state.h>
+ #include <zephyr/sys/process.h>
+ #include <sys_malloc.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #if defined(CONFIG_SYS_PROCESS_EXEC) && defined(CONFIG_USERSPACE) && \
+ 	(CONFIG_SYS_PROCESS_STATE_AREA > 0)
+@@ -119,3 +120,7 @@ void z_process_state_start(int argc, char **argv, char **envp, char ***image_env
+ 	}
+ }
+ #endif
++
++EXPORT_SYMBOL(process_state_get);
++EXPORT_SYMBOL(process_state_lock);
++EXPORT_SYMBOL(process_state_unlock);
+diff --git a/lib/libc/picolibc/CMakeLists.txt b/lib/libc/picolibc/CMakeLists.txt
+--- a/lib/libc/picolibc/CMakeLists.txt
++++ b/lib/libc/picolibc/CMakeLists.txt
+@@ -12,6 +12,7 @@ zephyr_library_sources(
+   )
+ 
+ zephyr_library_sources_ifdef(CONFIG_ZVFS_LIBC_FILE zvfs_libc.c)
++add_subdirectory_ifdef(CONFIG_LLEXT_LIBC_SHARED shared)
+ zephyr_include_directories(include)
+ if(CONFIG_PICOLIBC_USE_MODULE)
+   # temporary workaround for https://github.com/picolibc/picolibc/pull/1079
+diff --git a/lib/libc/picolibc/errno_wrap.c b/lib/libc/picolibc/errno_wrap.c
+--- a/lib/libc/picolibc/errno_wrap.c
++++ b/lib/libc/picolibc/errno_wrap.c
+@@ -25,7 +25,12 @@ int *z_errno_wrap(void)
+ 
+ /* the C library's own thread-local variable, which the headers reach through this */
+ #undef errno
++#ifdef CONFIG_LLEXT_LIBC_SHARED
++/* the module's picolibc reaches errno through this function too; the variable is the image's */
++__THREAD_LOCAL_ERRNO int errno;
++#else
+ extern __THREAD_LOCAL_ERRNO int errno;
++#endif
+ 
+ int *z_errno_wrap(void)
+ {
+diff --git a/lib/libc/picolibc/shared/CMakeLists.txt b/lib/libc/picolibc/shared/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/lib/libc/picolibc/shared/CMakeLists.txt
+@@ -0,0 +1,95 @@
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++#
++# The shared C library of CONFIG_LLEXT_LIBC_SHARED: the picolibc module's objects, minus the
++# members whose job the files here and lib/libc/common do on the kernel's interfaces, linked as
++# one position-independent object by add_libc_shared_target().
++
++# add_libc_shared_target(<name> OUTPUT <file>): a libc.so, SONAME libc.so; the build makes one,
++# the target libc, at the path LIBC_SHARED_FILE for the image to embed and install
++function(add_libc_shared_target target_name)
++  set(single_args OUTPUT)
++  cmake_parse_arguments(PARSE_ARGV 1 LIBC "" "${single_args}" "")
++  zephyr_check_arguments_required_all("add_libc_shared_target" LIBC OUTPUT)
++
++  set(LIBC_SHARED_DIR ${ZEPHYR_BASE}/lib/libc/picolibc/shared)
++  set(LIBC_COMMON_DIR ${ZEPHYR_BASE}/lib/libc/common/source)
++  # picolibc members replaced: locks, exit and signals (locks.c here, lib/libc/common on k_exit()
++  # and k_sig_*), streams on files (lib/libc/common on zvfs), time (lib/libc/common on
++  # sys_clock_gettime()), the ones that would need a POSIX layer underneath (dbm, xdr, mktemp,
++  # sbrk, clock, on_exit and __cxa_atexit, arc4random's raise()), the POSIX functions
++  # libposix.so owns (system(), pathconf(), the regex family and rpmatch() on it), the long
++  # double ecvt() family
++  # (a 5 KiB thread-local buffer every thread of the process would carry), and the math objects
++  # that compile common/pow.c, common/sinf.c and common/sincosf.c a second time
++  set(LIBC_SHARED_DROP
++    lock.c.obj pico-exit.c.obj pico-atexit.c.obj pico-exitprocs.c.obj abort.c.obj signal.c.obj
++    fopen.c.obj fdopen.c.obj fileno.c.obj fclose.c.obj freopen.c.obj remove.c.obj tmpfile.c.obj
++    tmpnam.c.obj time.c.obj clock.c.obj s_pow.c.obj sf_sin.c.obj sf_sincos.c.obj
++    hash.c.obj hash_bigkey.c.obj hash_buf.c.obj hash_log2.c.obj hash_page.c.obj
++    ndbm.c.obj mktemp.c.obj picosbrk.c.obj pico-onexit.c.obj pico-cxa-atexit.c.obj
++    arc4random.c.obj arc4random_uniform.c.obj
++    system.c.obj fpathconf.c.obj pathconf.c.obj regcomp.c.obj regerror.c.obj regexec.c.obj
++    regfree.c.obj rpmatch.c.obj ecvtl.c.obj ecvtl_r.c.obj fcvtl.c.obj fcvtl_r.c.obj gcvtl.c.obj
++    xdr.c.obj xdr_array.c.obj xdr_float.c.obj xdr_mem.c.obj xdr_private.c.obj xdr_rec.c.obj
++    xdr_reference.c.obj xdr_sizeof.c.obj xdr_stdio.c.obj
++  )
++
++  set(archive ${PROJECT_BINARY_DIR}/llext/${target_name}_picolibc.a)
++  add_custom_command(
++    OUTPUT ${archive}
++    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:c> ${archive}
++    COMMAND ${CMAKE_AR} d ${archive} ${LIBC_SHARED_DROP}
++    DEPENDS c $<TARGET_FILE:c>
++    COMMENT "Picking the picolibc members of ${target_name}"
++  )
++  add_custom_target(${target_name}_archive DEPENDS ${archive})
++
++  set(sources
++    ${LIBC_SHARED_DIR}/locks.c
++    ${LIBC_SHARED_DIR}/stdio.c
++    ${LIBC_SHARED_DIR}/malloc.c
++    ${LIBC_SHARED_DIR}/misc.c
++    ${ZEPHYR_BASE}/lib/libc/picolibc/zvfs_libc.c
++    ${ZEPHYR_BASE}/lib/heap/heap.c
++    ${LIBC_COMMON_DIR}/stdlib/_exit.c
++    ${LIBC_COMMON_DIR}/stdlib/exit.c
++    ${LIBC_COMMON_DIR}/stdlib/abort.c
++    ${LIBC_COMMON_DIR}/stdlib/calloc.c
++    ${LIBC_COMMON_DIR}/stdio/zvfs_libc_file.c
++    ${LIBC_COMMON_DIR}/stdio/fopen.c
++    ${LIBC_COMMON_DIR}/stdio/fclose.c
++    ${LIBC_COMMON_DIR}/stdio/remove.c
++    ${LIBC_COMMON_DIR}/stdio/tmpfile.c
++    ${LIBC_COMMON_DIR}/time/time.c
++  )
++  if(CONFIG_COMMON_LIBC_MALLOC_GROW)
++    list(APPEND sources ${ZEPHYR_BASE}/lib/heap/multi_heap.c)
++  endif()
++  if(CONFIG_COMMON_LIBC_SIGNAL)
++    list(APPEND sources ${LIBC_COMMON_DIR}/signal/raise.c ${LIBC_COMMON_DIR}/signal/signal.c)
++  endif()
++  foreach(f asctime ctime gmtime_r localtime)
++    string(TOUPPER ${f} F)
++    if(CONFIG_COMMON_LIBC_${F})
++      list(APPEND sources ${LIBC_COMMON_DIR}/time/${f}.c)
++    endif()
++  endforeach()
++
++  add_llext_target(${target_name}
++    OUTPUT  ${LIBC_OUTPUT}
++    SOURCES ${sources}
++    TYPE    SHARED
++    SONAME  libc.so
++  )
++  set(lib ${target_name}_llext_lib)
++  add_dependencies(${lib} ${target_name}_archive)
++  target_include_directories(${lib} PRIVATE ${ZEPHYR_BASE}/lib/libc/picolibc)
++  # the image's assertion hooks (zassert_fail()) are not a shared object's: no assertions. The
++  # header is read after the configuration's, where a -U on the command line would not be.
++  target_compile_options(${lib} PRIVATE -include ${LIBC_SHARED_DIR}/noassert.h)
++  target_link_libraries(${lib} PRIVATE -Wl,--whole-archive ${archive} -Wl,--no-whole-archive gcc)
++endfunction()
++
++add_libc_shared_target(libc OUTPUT ${PROJECT_BINARY_DIR}/llext/libc.so)
++set(LIBC_SHARED_FILE ${PROJECT_BINARY_DIR}/llext/libc.so CACHE INTERNAL "the libc.so the build makes")
+diff --git a/lib/libc/picolibc/shared/locks.c b/lib/libc/picolibc/shared/locks.c
+new file mode 100644
+--- /dev/null
++++ b/lib/libc/picolibc/shared/locks.c
+@@ -0,0 +1,75 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* picolibc's locks for a shared libc.so: user-memory mutexes of the process's own instance */
++
++#include <stdlib.h>
++#include <sys/lock.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/sys/mutex.h>
++
++struct __lock {
++	struct sys_mutex m;
++};
++
++struct __lock __lock___libc_recursive_mutex = {
++	.m = {.options = K_MUTEX_RECURSIVE},
++};
++
++static void lock_init(_LOCK_T *lock, uint32_t options)
++{
++	struct __lock *l = malloc(sizeof(*l));
++
++	if (l != NULL) {
++		(void)sys_mutex_init_ext(&l->m, options);
++	}
++	*lock = l;
++}
++
++void __retarget_lock_init(_LOCK_T *lock)
++{
++	lock_init(lock, K_MUTEX_NORMAL);
++}
++
++void __retarget_lock_init_recursive(_LOCK_T *lock)
++{
++	lock_init(lock, K_MUTEX_RECURSIVE);
++}
++
++void __retarget_lock_close(_LOCK_T lock)
++{
++	free(lock);
++}
++
++void __retarget_lock_close_recursive(_LOCK_T lock)
++{
++	free(lock);
++}
++
++void __retarget_lock_acquire(_LOCK_T lock)
++{
++	if (lock != NULL) {
++		(void)sys_mutex_lock(&lock->m, K_FOREVER);
++	}
++}
++
++void __retarget_lock_acquire_recursive(_LOCK_T lock)
++{
++	__retarget_lock_acquire(lock);
++}
++
++void __retarget_lock_release(_LOCK_T lock)
++{
++	if (lock != NULL) {
++		(void)sys_mutex_unlock(&lock->m);
++	}
++}
++
++void __retarget_lock_release_recursive(_LOCK_T lock)
++{
++	__retarget_lock_release(lock);
++}
+diff --git a/lib/libc/picolibc/shared/malloc.c b/lib/libc/picolibc/shared/malloc.c
+new file mode 100644
+--- /dev/null
++++ b/lib/libc/picolibc/shared/malloc.c
+@@ -0,0 +1,191 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/*
++ * malloc for a shared libc.so: an arena in the object's instance, which costs the process only
++ * the pages it touches, grown by anonymous private mappings like the image's malloc
++ */
++
++#include <errno.h>
++#include <stdlib.h>
++
++#include <zephyr/kernel.h>
++#include <zephyr/sys/mutex.h>
++#include <zephyr/sys/sys_heap.h>
++#include <zephyr/sys/util.h>
++
++#define ALIGN __alignof__(z_max_align_t)
++#define ARENA_SIZE ROUND_UP(CONFIG_LLEXT_LIBC_SHARED_MALLOC_ARENA_SIZE, ALIGN)
++
++static unsigned char __aligned(ALIGN) malloc_arena[ARENA_SIZE];
++static struct sys_heap malloc_heap;
++static SYS_MUTEX_DEFINE(malloc_lock);
++static bool malloc_ready;
++
++#ifdef CONFIG_COMMON_LIBC_MALLOC_GROW
++#include <zephyr/sys/multi_heap.h>
++#include <zephyr/sys/zvfs.h>
++
++static struct sys_multi_heap malloc_mheap;
++
++static void *heap_choice(struct sys_multi_heap *mheap, void *cfg, size_t align, size_t size)
++{
++	ARG_UNUSED(cfg);
++
++	for (unsigned int i = 0; i < mheap->nheaps; i++) {
++		void *ret = sys_heap_aligned_alloc(mheap->heaps[i].heap, align, size);
++
++		if (ret != NULL) {
++			return ret;
++		}
++	}
++
++	return NULL;
++}
++
++/* a new anonymous private region of the process, its heap header at its start */
++static bool heap_grow(size_t size)
++{
++	const size_t header = ROUND_UP(sizeof(struct sys_heap), ALIGN);
++	struct sys_heap *heap;
++	void *mem;
++	size_t len;
++
++	if ((malloc_mheap.nheaps >= MAX_MULTI_HEAPS) ||
++	    size_add_overflow(size, header + CONFIG_MMU_PAGE_SIZE, &len)) {
++		return false;
++	}
++	len = ROUND_UP(MAX(len, (size_t)CONFIG_COMMON_LIBC_MALLOC_GROW_STEP), CONFIG_MMU_PAGE_SIZE);
++	if (CONFIG_COMMON_LIBC_MALLOC_GROW_MAX > 0) {
++		size_t total = len;
++
++		for (unsigned int i = 0; i < malloc_mheap.nheaps; i++) {
++			total += (size_t)malloc_mheap.heaps[i].user_data;
++		}
++		if (total > (size_t)CONFIG_COMMON_LIBC_MALLOC_GROW_MAX) {
++			return false;
++		}
++	}
++	if (zvfs_mmap(len, ZVFS_PROT_READ | ZVFS_PROT_WRITE, ZVFS_MAP_PRIVATE | ZVFS_MAP_ANONYMOUS,
++		      -1, 0, &mem) != 0) {
++		return false;
++	}
++	heap = mem;
++	sys_heap_init(heap, (uint8_t *)mem + header, len - header);
++	sys_multi_heap_add_heap(&malloc_mheap, heap, (void *)len);
++
++	return true;
++}
++
++static void heap_ready(void)
++{
++	sys_multi_heap_init(&malloc_mheap, heap_choice);
++	sys_multi_heap_add_heap(&malloc_mheap, &malloc_heap, (void *)sizeof(malloc_arena));
++}
++
++static void *heap_alloc(size_t align, size_t size)
++{
++	return sys_multi_heap_aligned_alloc(&malloc_mheap, NULL, align, size);
++}
++
++static void *heap_realloc(void *ptr, size_t align, size_t size)
++{
++	return sys_multi_heap_aligned_realloc(&malloc_mheap, NULL, ptr, align, size);
++}
++
++static void heap_free(void *ptr)
++{
++	sys_multi_heap_free(&malloc_mheap, ptr);
++}
++#else
++static bool heap_grow(size_t size)
++{
++	ARG_UNUSED(size);
++	return false;
++}
++
++static void heap_ready(void)
++{
++}
++
++static void *heap_alloc(size_t align, size_t size)
++{
++	return sys_heap_aligned_alloc(&malloc_heap, align, size);
++}
++
++static void *heap_realloc(void *ptr, size_t align, size_t size)
++{
++	return sys_heap_aligned_realloc(&malloc_heap, ptr, align, size);
++}
++
++static void heap_free(void *ptr)
++{
++	sys_heap_free(&malloc_heap, ptr);
++}
++#endif /* CONFIG_COMMON_LIBC_MALLOC_GROW */
++
++static void lock(void)
++{
++	(void)sys_mutex_lock(&malloc_lock, K_FOREVER);
++	if (!malloc_ready) {
++		sys_heap_init(&malloc_heap, malloc_arena, sizeof(malloc_arena));
++		heap_ready();
++		malloc_ready = true;
++	}
++}
++
++static void unlock(void)
++{
++	(void)sys_mutex_unlock(&malloc_lock);
++}
++
++void *aligned_alloc(size_t alignment, size_t size)
++{
++	void *ret;
++
++	lock();
++	ret = heap_alloc(alignment, size);
++	if ((ret == NULL) && (size != 0) && heap_grow(size)) {
++		ret = heap_alloc(alignment, size);
++	}
++	unlock();
++	if ((ret == NULL) && (size != 0)) {
++		errno = ENOMEM;
++	}
++
++	return ret;
++}
++
++void *malloc(size_t size)
++{
++	return aligned_alloc(ALIGN, size);
++}
++
++void *realloc(void *ptr, size_t size)
++{
++	void *ret;
++
++	lock();
++	ret = heap_realloc(ptr, ALIGN, size);
++	if ((ret == NULL) && (size != 0) && heap_grow(size)) {
++		ret = heap_realloc(ptr, ALIGN, size);
++	}
++	unlock();
++	if ((ret == NULL) && (size != 0)) {
++		errno = ENOMEM;
++	}
++
++	return ret;
++}
++
++void free(void *ptr)
++{
++	if (ptr != NULL) {
++		lock();
++		heap_free(ptr);
++		unlock();
++	}
++}
+diff --git a/lib/libc/picolibc/shared/misc.c b/lib/libc/picolibc/shared/misc.c
+new file mode 100644
+--- /dev/null
++++ b/lib/libc/picolibc/shared/misc.c
+@@ -0,0 +1,37 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* what picolibc calls that a shared libc.so answers on the kernel's interfaces */
++
++#include <errno.h>
++#include <stddef.h>
++#include <time.h>
++
++#include <zephyr/random/random.h>
++
++int getentropy(void *buffer, size_t length)
++{
++	if (length > 256) {
++		errno = EIO;
++		return -1;
++	}
++	/* the call stays out of an image without a secure source: its system call would not bind */
++#if defined(CONFIG_CSPRNG_ENABLED) || defined(CONFIG_TEST_CSPRNG_GENERATOR)
++	if (sys_csrand_get(buffer, length) == 0) {
++		return 0;
++	}
++#else
++	ARG_UNUSED(buffer);
++#endif
++	errno = ENOSYS;
++	return -1;
++}
++
++/* the processor time of a process is not available to its C library */
++clock_t clock(void)
++{
++	return (clock_t)-1;
++}
+diff --git a/lib/libc/picolibc/shared/noassert.h b/lib/libc/picolibc/shared/noassert.h
+new file mode 100644
+--- /dev/null
++++ b/lib/libc/picolibc/shared/noassert.h
+@@ -0,0 +1,8 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* read after the configuration: a shared libc.so has no assertion hooks of the image's */
++#undef CONFIG_ASSERT
+diff --git a/lib/libc/picolibc/shared/stdio.c b/lib/libc/picolibc/shared/stdio.c
+new file mode 100644
+--- /dev/null
++++ b/lib/libc/picolibc/shared/stdio.c
+@@ -0,0 +1,46 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* the standard streams of a shared libc.so: buffered over the process's descriptors 0, 1 and 2 */
++
++#include <stdio.h>
++#include <stdio-bufio.h>
++
++#include <zephyr/sys/zvfs.h>
++
++static ssize_t stdio_read(int fd, void *buf, size_t sz)
++{
++	return zvfs_read(fd, buf, sz);
++}
++
++static ssize_t stdio_write(int fd, const void *buf, size_t sz)
++{
++	return zvfs_write(fd, buf, sz);
++}
++
++static __off_t stdio_lseek(int fd, __off_t offset, int whence)
++{
++	return zvfs_lseek(fd, offset, whence);
++}
++
++/*
++ * buffered streams with buffers of their own (picolibc's bufio writes into the buffer it is
++ * given): stdin and stdout a BUFSIZ each, stdout line-buffered, stderr a byte so that every
++ * character goes out at once; the stream's lock is made on first use
++ */
++#define STDIO_STREAM(name, fd, rw, bflags, size)                                                   \
++	static char name##_buf[size];                                                              \
++	static struct __file_bufio name =                                                          \
++		FDEV_SETUP_BUFIO(fd, name##_buf, size, stdio_read, stdio_write, stdio_lseek, NULL, \
++				 rw, bflags)
++
++STDIO_STREAM(__stdin, 0, __SRD, 0, BUFSIZ);
++STDIO_STREAM(__stdout, 1, __SWR, __BLBF, BUFSIZ);
++STDIO_STREAM(__stderr, 2, __SWR, 0, 1);
++
++FILE *const stdin = &__stdin.xfile.cfile.file;
++FILE *const stdout = &__stdout.xfile.cfile.file;
++FILE *const stderr = &__stderr.xfile.cfile.file;
+diff --git a/lib/os/clock.c b/lib/os/clock.c
+--- a/lib/os/clock.c
++++ b/lib/os/clock.c
+@@ -12,6 +12,7 @@
+ #include <stdint.h>
+ 
+ #include <zephyr/kernel.h>
++#include <zephyr/llext/symbol.h>
+ #include <kernel_internal.h>
+ #include <zephyr/internal/syscall_handler.h>
+ #include <zephyr/sys/clock.h>
+@@ -85,6 +86,7 @@ int sys_clock_gettime(int clock_id, struct timespec *ts)
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL(sys_clock_gettime);
+ 
+ void z_impl_sys_clock_getrtoffset(struct timespec *tp)
+ {
+diff --git a/lib/os/thread.c b/lib/os/thread.c
+--- a/lib/os/thread.c
++++ b/lib/os/thread.c
+@@ -6,6 +6,7 @@
+ 
+ #include "../../kernel/include/kthread.h"
+ #include <ksched.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/internal/syscall_handler.h>
+ #include <kernel_internal.h>
+@@ -978,3 +979,6 @@ int sys_thread_restart(void (*fn)(void *), size_t staged_bytes)
+ 	return -ENOTSUP;
+ }
+ #endif /* CONFIG_ARCH_HAS_STACK_JUMP */
++
++EXPORT_SYMBOL(sys_thread_once);
++EXPORT_SYMBOL(sys_thread_pool);
+diff --git a/lib/os/zvfs/zvfs_exe.c b/lib/os/zvfs/zvfs_exe.c
+--- a/lib/os/zvfs/zvfs_exe.c
++++ b/lib/os/zvfs/zvfs_exe.c
+@@ -8,6 +8,7 @@
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/sys/fdtable.h>
+ #include <zephyr/sys/zvfs.h>
+@@ -129,3 +130,5 @@ int zvfs_exe_resolve(const char *paths, const char *exe, char *buf, size_t buf_s
+ 
+ 	return found ? -EPERM : -ENOENT;
+ }
++
++EXPORT_SYMBOL(zvfs_exe_resolve);
+diff --git a/lib/os/zvfs/zvfs_select.c b/lib/os/zvfs/zvfs_select.c
+--- a/lib/os/zvfs/zvfs_select.c
++++ b/lib/os/zvfs/zvfs_select.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <stdbool.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/kernel.h>
+ #include <zephyr/internal/syscall_handler.h>
+@@ -314,3 +315,8 @@ out:
+ }
+ #include <zephyr/syscalls/zvfs_select_mrsh.c>
+ #endif
++
++EXPORT_SYMBOL(ZVFS_FD_CLR);
++EXPORT_SYMBOL(ZVFS_FD_ISSET);
++EXPORT_SYMBOL(ZVFS_FD_SET);
++EXPORT_SYMBOL(ZVFS_FD_ZERO);
+diff --git a/lib/utils/timeutil.c b/lib/utils/timeutil.c
+--- a/lib/utils/timeutil.c
++++ b/lib/utils/timeutil.c
+@@ -15,6 +15,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <time.h>
++#include <zephyr/llext/symbol.h>
+ 
+ #include <zephyr/sys/__assert.h>
+ #include <zephyr/sys/clock.h>
+@@ -292,3 +293,7 @@ k_timeout_t timespec_abs_to_timeout(uint32_t clock_id, const struct timespec *ab
+ 	return Z_TIMEOUT_TICKS(Z_TICK_ABS((k_ticks_t)MIN(tick, (uint64_t)(INT64_MAX - 1))));
+ }
+ #endif /* CONFIG_TIMEOUT_64BIT */
++
++EXPORT_SYMBOL(timespec_abs_to_timeout);
++EXPORT_SYMBOL(timespec_abs_to_timepoint);
++EXPORT_SYMBOL(timespec_normalize);
+diff --git a/scripts/build/llext_check_shared.py b/scripts/build/llext_check_shared.py
+--- a/scripts/build/llext_check_shared.py
++++ b/scripts/build/llext_check_shared.py
+@@ -3,11 +3,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Check the shape of a shared object built by add_llext_target(TYPE SHARED).
+ 
+-Usage: llext_check_shared.py --soname NAME [--needed LIB ...] FILE
++Usage: llext_check_shared.py --soname NAME [--needed LIB ...] [--disjoint OTHER ...] FILE
+ 
+ Fails when the file is not ET_DYN, lacks PT_DYNAMIC, carries text relocations,
+-is not bound at load time, maps a segment both writable and executable, or has
+-a different SONAME or DT_NEEDED list than the build asked for.
++is not bound at load time, maps a segment both writable and executable, has
++a different SONAME or DT_NEEDED list than the build asked for, or defines a
++symbol that one of the --disjoint objects defines too: two objects a program
++loads together must partition what they provide.
+ """
+ 
+ import argparse
+@@ -17,11 +19,25 @@ import sys
+ from elftools.elf.elffile import ELFFile
+ 
+ 
++def defined_symbols(elf):
++    """the names an object provides: defined, global or weak, default visibility"""
++    names = set()
++    dynsym = elf.get_section_by_name(".dynsym")
++    if dynsym is None:
++        return names
++    for sym in dynsym.iter_symbols():
++        if (sym["st_shndx"] != "SHN_UNDEF" and sym["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK")
++                and sym["st_other"]["visibility"] == "STV_DEFAULT" and sym.name):
++            names.add(sym.name)
++    return names
++
++
+ def main():
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--soname", default=None)
+     parser.add_argument("--needed", action="append", default=[])
+     parser.add_argument("--interp", default=None)
++    parser.add_argument("--disjoint", action="append", default=[])
+     parser.add_argument("file")
+     args = parser.parse_args()
+ 
+@@ -76,6 +92,15 @@ def main():
+         if needed != args.needed:
+             errors.append(f"DT_NEEDED is {needed}, expected {args.needed}")
+ 
++        if args.disjoint:
++            mine = defined_symbols(elf)
++            for other in args.disjoint:
++                with open(other, "rb") as g:
++                    both = sorted(mine & defined_symbols(ELFFile(g)))
++                if both:
++                    shown = ", ".join(both[:12]) + (" ..." if len(both) > 12 else "")
++                    errors.append(f"{len(both)} symbols also defined by {other}: {shown}")
++
+         kinds = collections.Counter()
+         for sect in elf.iter_sections():
+             if sect["sh_type"] in ("SHT_RELA", "SHT_REL"):
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -213,6 +213,42 @@ config LLEXT_DL_LIBRARY_PATH
+ 	  Colon-separated directories in which a needed object is looked for
+ 	  by name, in order, after the objects the process already has open.
+ 
++choice LLEXT_LIBC_BINDING
++	prompt "C library of loaded objects"
++	default LLEXT_LIBC_FROM_IMAGE
++
++config LLEXT_LIBC_FROM_IMAGE
++	bool "The image's C library, through the export table"
++	help
++	  Loaded objects bind their C library and POSIX calls to the image's
++	  own copies, exported in the kernel symbol table.
++
++config LLEXT_LIBC_SHARED
++	bool "Shared objects: /lib/libc.so, and the POSIX layer in /lib/libposix.so"
++	depends on PICOLIBC && PICOLIBC_USE_MODULE
++	depends on ZVFS && FILE_SYSTEM
++	select ZVFS_LIBC_FILE
++	help
++	  The export table carries system calls and kernel helpers only. The C
++	  library is the shared object /lib/libc.so, the picolibc module's
++	  objects with the glue in lib/libc/picolibc/shared, built by
++	  add_libc_shared_target(); the POSIX layer is /lib/libposix.so.
++	  Objects bind to them by DT_NEEDED. Every process runs its own
++	  copy-on-write instance: stdio buffers, malloc arena, environment and
++	  locale are private, the text is shared.
++
++endchoice
++
++config LLEXT_LIBC_SHARED_MALLOC_ARENA_SIZE
++	int "malloc arena of a process's libc.so instance (bytes)"
++	depends on LLEXT_LIBC_SHARED
++	default 65536
++	help
++	  The arena malloc() in libc.so starts with, zero-filled pages of the
++	  object's instance that cost memory only once touched. With
++	  CONFIG_COMMON_LIBC_MALLOC_GROW the arena grows by anonymous private
++	  mappings as the image's malloc does.
++
+ config LLEXT_DLFCN
+ 	bool "Shared objects in processes, dlfcn style"
+ 	# the last error is the thread's
+@@ -504,7 +540,7 @@ config LLEXT_EXPORT_SYMBOL_GROUP_SYSCALL
+ 
+ config LLEXT_EXPORT_SYMBOL_GROUP_LIBC
+ 	bool "Export standard library symbols"
+-	default y if LLEXT_EXPORT_DEFAULT_GROUPS
++	default y if LLEXT_EXPORT_DEFAULT_GROUPS && !LLEXT_LIBC_SHARED
+ 	help
+ 	  Export symbols such as memcpy, memset, strlen.
+ 
+diff --git a/subsys/net/ip/net_if.c b/subsys/net/ip/net_if.c
+--- a/subsys/net/ip/net_if.c
++++ b/subsys/net/ip/net_if.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <zephyr/logging/log.h>
++#include <zephyr/llext/symbol.h>
+ LOG_MODULE_REGISTER(net_if, CONFIG_NET_IF_LOG_LEVEL);
+ 
+ #include <zephyr/init.h>
+@@ -7624,3 +7625,13 @@ void net_if_post_init(void)
+ 		}
+ 	}
+ }
++
++EXPORT_SYMBOL(net_if_foreach);
++EXPORT_SYMBOL(net_if_get_by_iface);
++EXPORT_SYMBOL(net_if_get_by_name);
++EXPORT_SYMBOL(net_if_get_name);
++EXPORT_SYMBOL(net_if_ipv4_addr_foreach);
++EXPORT_SYMBOL(net_if_ipv4_get_netmask_by_addr);
++EXPORT_SYMBOL(net_if_ipv6_addr_foreach);
++EXPORT_SYMBOL(_net_if_list_start);
++EXPORT_SYMBOL(_net_if_list_end);
+diff --git a/subsys/net/lib/sockets/getaddrinfo.c b/subsys/net/lib/sockets/getaddrinfo.c
+--- a/subsys/net/lib/sockets/getaddrinfo.c
++++ b/subsys/net/lib/sockets/getaddrinfo.c
+@@ -9,6 +9,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <ctype.h>
++#include <zephyr/llext/symbol.h>
+ 
+ /* Zephyr headers */
+ #include <zephyr/logging/log.h>
+@@ -540,3 +541,6 @@ const char *zsock_gai_strerror(int errcode)
+ 	}
+ }
+ #undef ERR
++
++EXPORT_SYMBOL(try_resolve_literal_addr);
++EXPORT_SYMBOL(zsock_gai_strerror);
+diff --git a/subsys/net/lib/sockets/getnameinfo.c b/subsys/net/lib/sockets/getnameinfo.c
+--- a/subsys/net/lib/sockets/getnameinfo.c
++++ b/subsys/net/lib/sockets/getnameinfo.c
+@@ -7,6 +7,7 @@
+ #include <stdio.h>
+ #include <errno.h>
+ #include <zephyr/net/socket.h>
++#include <zephyr/llext/symbol.h>
+ 
+ int zsock_getnameinfo(const struct net_sockaddr *addr, net_socklen_t addrlen,
+ 		      char *host, net_socklen_t hostlen,
+@@ -30,3 +31,5 @@ int zsock_getnameinfo(const struct net_sockaddr *addr, net_socklen_t addrlen,
+ 
+ 	return 0;
+ }
++
++EXPORT_SYMBOL(zsock_getnameinfo);
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+--- a/tests/subsys/llext/dl/CMakeLists.txt
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -93,6 +93,28 @@ endforeach()
+ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/ld.so
+   ${ZEPHYR_BINARY_DIR}/include/generated/interp.inc)
+ endif()
++if(CONFIG_LLEXT_LIBC_SHARED)
++add_llext_target(hello_libc
++  OUTPUT  ${PROJECT_BINARY_DIR}/llext/hello_libc
++  SOURCES ${PROJECT_SOURCE_DIR}/src/hello_libc.c
++  TYPE    SHARED
++  NEEDED  libc
++)
++# the target libgcc: the long double arithmetic of the program is a soft-float call on arm64
++execute_process(
++  COMMAND ${CMAKE_C_COMPILER} ${TOOLCHAIN_C_FLAGS} -print-libgcc-file-name
++  OUTPUT_VARIABLE hello_libgcc
++  OUTPUT_STRIP_TRAILING_WHITESPACE
++)
++target_link_libraries(hello_libc_llext_lib PRIVATE ${hello_libgcc})
++# the build's libc target makes it, in another directory
++add_dependencies(app libc)
++set_source_files_properties(${LIBC_SHARED_FILE} PROPERTIES GENERATED TRUE)
++generate_inc_file_for_target(app ${LIBC_SHARED_FILE}
++  ${ZEPHYR_BINARY_DIR}/include/generated/libc.inc)
++generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/hello_libc
++  ${ZEPHYR_BINARY_DIR}/include/generated/hello_libc.inc)
++endif()
+ foreach(lib libdep libuser libdeep libdeeper libinit libtls libtls2)
+   generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/${lib}.so
+     ${ZEPHYR_BINARY_DIR}/include/generated/${lib}.inc)
+diff --git a/tests/subsys/llext/dl/prj.conf b/tests/subsys/llext/dl/prj.conf
+--- a/tests/subsys/llext/dl/prj.conf
++++ b/tests/subsys/llext/dl/prj.conf
+@@ -23,3 +23,6 @@ CONFIG_HEAP_MEM_POOL_SIZE=32768
+ CONFIG_MAIN_STACK_SIZE=4096
+ CONFIG_ZTEST_STACK_SIZE=4096
+ CONFIG_TEST_EXTRA_STACK_SIZE=2048
++# the smallest tmpfs map, one page of contents beside its record: the test accounts for
++# frames, and a map of sixteen that is partly in use counts as sixteen
++CONFIG_TMPFS_PAGES_PER_MAP=2
+diff --git a/tests/subsys/llext/dl/src/hello_libc.c b/tests/subsys/llext/dl/src/hello_libc.c
+new file mode 100644
+--- /dev/null
++++ b/tests/subsys/llext/dl/src/hello_libc.c
+@@ -0,0 +1,46 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/* an executable on the shared C library: stdio, malloc, the environment and strtold() of libc.so */
++
++#define _POSIX_C_SOURCE 200809L
++
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++extern char **environ;
++
++int main(int argc, char **argv, char **envp)
++{
++	FILE *f = fopen("/tmp/lib/libc.out", "w");
++	/* the loader set libc.so's environ to the entry environment; setenv() may replace it */
++	bool entered = (environ == envp);
++	char *word;
++
++	(void)argc;
++	(void)argv;
++	if (f == NULL) {
++		return 2;
++	}
++	word = malloc(8);
++	if (word == NULL) {
++		return 3;
++	}
++	strcpy(word, "libc");
++	if (setenv("LIBC", "shared", 1) != 0) {
++		return 4;
++	}
++	fprintf(f, "%s %s %ld %ld\n", word, getenv("LIBC"), strtol("42", NULL, 10),
++		(long)(strtold("1.5", NULL) * 2));
++	free(word);
++	if (fclose(f) != 0) {
++		return 5;
++	}
++
++	return entered ? 42 : 99;
++}
+diff --git a/tests/subsys/llext/dl/src/main.c b/tests/subsys/llext/dl/src/main.c
+--- a/tests/subsys/llext/dl/src/main.c
++++ b/tests/subsys/llext/dl/src/main.c
+@@ -65,6 +65,17 @@ static const uint8_t hello_exe[] __aligned(8) = {
+ #define BIN   MNT "/bin"
+ #define HELLO BIN "/hello"
+ #endif
++#ifdef CONFIG_LLEXT_LIBC_SHARED
++static const uint8_t libc_so[] __aligned(8) = {
++#include "libc.inc"
++};
++static const uint8_t hello_libc_exe[] __aligned(8) = {
++#include "hello_libc.inc"
++};
++#define LIBC_SO    LIB "/libc.so"
++#define HELLO_LIBC BIN "/hello_libc"
++#define LIBC_OUT   LIB "/libc.out"
++#endif
+ #ifdef CONFIG_LLEXT_DL_INTERP
+ static const uint8_t hello_dyn_exe[] __aligned(8) = {
+ #include "hello_dyn.inc"
+@@ -781,6 +792,57 @@ static void exec_interp(void)
+ }
+ #endif /* CONFIG_LLEXT_DL_INTERP */
+ 
++#ifdef CONFIG_LLEXT_LIBC_SHARED
++/*
++ * an executable on the shared C library: its stdio, malloc and environment are its own libc.so
++ * instance's, the library's text is shared with the next process, and the image exports no libc
++ */
++static void exec_libc(bool user)
++{
++	size_t before, one, two;
++	k_pid_t child, other;
++	char out[32] = {0};
++	int fd, ret;
++
++	zassert_is_null(llext_find_sym(NULL, "printf"), "the image exports printf");
++	zassert_is_null(llext_find_sym(NULL, "malloc"), "the image exports malloc");
++	zassert_not_null(llext_find_sym(NULL, "z_errno_wrap"), "errno has no export");
++
++	before = frames_settled();
++
++	child = exec_child(0, user);
++	ret = sys_exec_load(child, HELLO_LIBC);
++	zassert_ok(ret, "loading %s failed: %d", HELLO_LIBC, ret);
++	one = frames_free();
++	other = exec_child(1, user);
++	ret = sys_exec_load(other, HELLO_LIBC);
++	zassert_ok(ret, "loading the second %s failed: %d", HELLO_LIBC, ret);
++	two = frames_free();
++	if (!k_is_user_context() && IS_ENABLED(CONFIG_FILE_SYSTEM_PAGE_LENDING)) {
++		/* libc.so's text is tmpfs's own pages for both: each pays for its data alone */
++		zassert_equal(before - one, one - two, "the second libc.so cost %zu of %zu bytes",
++			      one - two, before - one);
++	} else if (!k_is_user_context()) {
++		zassert_true(before - one > one - two, "the second libc.so cost %zu of %zu bytes",
++			     one - two, before - one);
++	}
++	k_thread_start(child);
++	ret = exec_wait(child);
++	zassert_equal(ret, 42, "the first process exited with %d", ret);
++	k_thread_start(other);
++	ret = exec_wait(other);
++	zassert_equal(ret, 42, "the second process exited with %d", ret);
++
++	fd = zvfs_open(LIBC_OUT, ZVFS_O_RDONLY, 0);
++	zassert_true(fd >= 0, "%s: %d", LIBC_OUT, errno);
++	zassert_true(zvfs_read(fd, out, sizeof(out) - 1) > 0);
++	zassert_ok(zvfs_close(fd));
++	zassert_str_equal(out, "libc shared 42 3\n");
++	/* the processes' pages go with the next mapping operation after their reap */
++	zassert_ok(llext_dl_close(dl_open(LIBDEP, 0)));
++}
++#endif /* CONFIG_LLEXT_LIBC_SHARED */
++
+ /* an executable shared object becomes a child's image, its needed objects with it */
+ ZTEST(llext_dl, test_sys_exec_load)
+ {
+@@ -821,7 +883,7 @@ ZTEST(llext_dl, test_sys_exec_load)
+ 	exec_discard(child);
+ 	child = exec_child(0, user);
+ 	ret = sys_exec_load(child, HELLO);
+-	zassert_ok(ret);
++	zassert_ok(ret, "loading the third image failed: %d", ret);
+ 	k_thread_start(child);
+ 	zassert_equal(exec_wait(child), HELLO_STATUS);
+ #ifdef CONFIG_ZVFS_TEXT_BUSY
+@@ -834,6 +896,10 @@ ZTEST(llext_dl, test_sys_exec_load)
+ 	zassert_true(llext_dl_open(LIBDEP, 0, &ret) >= 0);
+ 	zassert_ok(llext_dl_close(ret));
+ 	expect_frames(before, "after the image processes exited");
++#ifdef CONFIG_LLEXT_LIBC_SHARED
++	/* its own accounting: the programs write a file; tmpfs's bookkeeping pages are theirs */
++	exec_libc(user);
++#endif
+ }
+ 
+ /* p1: the path of the image to replace this process with */
+@@ -956,6 +1022,12 @@ static void *suite_setup(void)
+ 	zassert_ok(fs_mkdir(BIN));
+ 	write_file(HELLO, hello_exe, sizeof(hello_exe));
+ #endif
++#ifdef CONFIG_LLEXT_LIBC_SHARED
++	write_file(LIBC_SO, libc_so, sizeof(libc_so));
++	/* the program's output file, made here: its node and page are part of the baseline */
++	write_file(LIBC_OUT, "x", 1);
++	write_file(HELLO_LIBC, hello_libc_exe, sizeof(hello_libc_exe));
++#endif
+ #ifdef CONFIG_LLEXT_DL_INTERP
+ 	write_file(HELLO_DYN, hello_dyn_exe, sizeof(hello_dyn_exe));
+ 	write_file(HELLO_NOINT, hello_noint_exe, sizeof(hello_noint_exe));
+diff --git a/tests/subsys/llext/dl/testcase.yaml b/tests/subsys/llext/dl/testcase.yaml
+--- a/tests/subsys/llext/dl/testcase.yaml
++++ b/tests/subsys/llext/dl/testcase.yaml
+@@ -108,6 +108,49 @@ tests:
+       # every live user process holds an x86 domain; a pending exec a second
+       - platform:qemu_x86_64/atom:CONFIG_X86_MAX_ADDITIONAL_MEM_DOMAINS=8
+   # executables with a program interpreter: entered in user mode on a System V stack
++  llext.dl.libc:
++    filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP
++    platform_exclude:
++      - qemu_x86_64
++      - qemu_riscv64
++    extra_configs:
++      - CONFIG_PICOLIBC=y
++      - CONFIG_PICOLIBC_USE_MODULE=y
++      - CONFIG_LLEXT_LIBC_SHARED=y
++      - CONFIG_SYS_PROCESS_EXEC=y
++      - CONFIG_ZVFS_TEXT_BUSY=y
++      - CONFIG_SYS_PROCESS_MAX=4
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      # libc.so's thread-local variables: some 600 bytes
++      - CONFIG_THREAD_LOCAL_STORAGE_SLOTS=128
++      - CONFIG_LLEXT_DL_TLS=y
++      - CONFIG_LLEXT_HEAP_SIZE=256
++      - CONFIG_ZVFS_MMAP_MAX=64
++  llext.dl.libc.userspace:
++    filter: CONFIG_ARCH_HAS_MEM_PAGE_REMAP
++    platform_exclude:
++      - qemu_x86_64
++      - qemu_riscv64
++    tags: userspace
++    extra_configs:
++      - CONFIG_PICOLIBC=y
++      - CONFIG_PICOLIBC_USE_MODULE=y
++      - CONFIG_LLEXT_LIBC_SHARED=y
++      - CONFIG_SYS_PROCESS_EXEC=y
++      - CONFIG_ZVFS_TEXT_BUSY=y
++      - CONFIG_SYS_PROCESS_MAX=4
++      - CONFIG_THREAD_LOCAL_STORAGE=y
++      # libc.so's thread-local variables: some 600 bytes
++      - CONFIG_THREAD_LOCAL_STORAGE_SLOTS=128
++      - CONFIG_LLEXT_DL_TLS=y
++      - CONFIG_LLEXT_HEAP_SIZE=256
++      - CONFIG_ZVFS_MMAP_MAX=64
++      - CONFIG_TEST_USERSPACE=y
++      - CONFIG_USERSPACE=y
++      - CONFIG_MAX_THREAD_BYTES=3
++      - CONFIG_MAX_DOMAIN_PARTITIONS=32
++      - CONFIG_PRIVILEGED_STACK_SIZE=8192
++      - CONFIG_SYS_PROCESS_STATE_AREA=4096
+   llext.dl.interp.userspace:
+     filter: CONFIG_ARCH_HAS_EXEC_JUMP and CONFIG_ARCH_HAS_MEM_PAGE_REMAP
+     tags: userspace

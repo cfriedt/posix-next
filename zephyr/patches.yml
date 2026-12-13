@@ -5977,3 +5977,38 @@ patches:
       flush) never ran it. The loaders resolve "exit" from the image's
       closure as they do "main" and "environ", into a new member of
       sys_process_start, and the start code enters it before the kernel's.
+  - path: zephyr/llext-libc-shared.patch
+    sha256sum: fd1f32b41a6e40b7cb9335e86a880a1a22948b75a320912469d561fb19beed88
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-12
+    upstreamable: true
+    comments: |
+      The C library as a shared object: the choice LLEXT_LIBC_BINDING,
+      whose default LLEXT_LIBC_FROM_IMAGE is today's binding of a loaded
+      object's printf() or malloc() to the image's copies through the
+      export table, and LLEXT_LIBC_SHARED, under which the export table
+      carries system calls and kernel helpers only and /lib/libc.so is a
+      shared object the loaders bring in by DT_NEEDED. add_libc_shared_
+      target() in lib/libc/picolibc/shared links it from the picolibc
+      module's objects (built position-independent, minus the members the
+      glue replaces) and the glue: standard streams on descriptors 0-2 over
+      zvfs, locks on sys_mutex, malloc on an arena in the object's instance
+      (CONFIG_LLEXT_LIBC_SHARED_MALLOC_ARENA_SIZE, grown as the image's
+      with CONFIG_COMMON_LIBC_MALLOC_GROW), getentropy() on the kernel's
+      random source, exit(), time() and the signals on the same kernel
+      calls the image's libc uses; clock() is -1. errno stays the thread's
+      through the exported z_errno_wrap(), which the image defines the
+      variable for under the option. An extension build defines no app
+      memory partitions (its data is its instance's). The kernel helpers a
+      shared libc or POSIX layer calls from user mode and that are not
+      system calls are exported (sys_mutex, sys_condvar, sys_sem, the
+      elastipool and hashmap APIs, timeutil, clock, process state, net_if
+      and the resolver helpers, the thread-exit and syscall-return hooks).
+      llext_check_shared.py gains --disjoint, proving two objects define
+      no symbol twice. The dl test gains llext.dl.libc and .userspace: no
+      printf export, two processes sharing the library's text (the second
+      costs fewer pages than the first), a program writing through
+      libc.so's stdio, malloc, environment and strtold(); on arm64 here,
+      x86 and riscv follow with their linker scripts.
