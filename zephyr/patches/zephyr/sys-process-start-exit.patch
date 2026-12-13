@@ -1,0 +1,105 @@
+diff --git a/include/zephyr/sys/process.h b/include/zephyr/sys/process.h
+index b6d6241646a..6759e09fd16 100644
+--- a/include/zephyr/sys/process.h
++++ b/include/zephyr/sys/process.h
+@@ -172,6 +172,8 @@ struct sys_process_start {
+ 	int (*main)(int argc, char **argv, char **envp);
+ 	/** The image's environ, if it exports one: the loader binds it to envp */
+ 	char ***environ;
++	/** The image's exit(), if its objects define one: a return from main() ends through it */
++	void (*exit)(int status);
+ 	/** The image's program interpreter, entered on the initial stack when it has one */
+ 	struct sys_process_interp interp;
+ 	/** Descriptor actions to apply before entering, relocated into the buffer */
+diff --git a/kernel/include/kernel_internal.h b/kernel/include/kernel_internal.h
+index 0894051ab43..07b94bd3f77 100644
+--- a/kernel/include/kernel_internal.h
++++ b/kernel/include/kernel_internal.h
+@@ -325,6 +325,7 @@ static inline void z_kcl_process_drop(struct k_process *proc)
+ struct z_llext_dl_exec {
+ 	const void *main;
+ 	const void *environ;
++	const void *exit;
+ 	void *state_area;
+ 	size_t state_size;
+ 	/* a program interpreter: its entry (0: none) and the executable's auxiliary vector */
+diff --git a/lib/os/process.c b/lib/os/process.c
+index 632e3c05c1b..50ec0738119 100644
+--- a/lib/os/process.c
++++ b/lib/os/process.c
+@@ -1947,7 +1947,13 @@ static void process_leader_entry(void *p1, void *p2, void *p3)
+ 		process_image_cloexec();
+ 		/* the image ABI: a normal return from main() is exit(status) */
+ 		z_process_state_start(argc, argv, &argv[argc + 1], start.environ);
+-		exit(start.main(argc, argv, &argv[argc + 1]));
++		int status = start.main(argc, argv, &argv[argc + 1]);
++
++		/* the image's own exit() when it brings one, so its handlers run */
++		if (start.exit != NULL) {
++			start.exit(status);
++		}
++		exit(status);
+ 	}
+ #endif /* CONFIG_SYS_PROCESS_EXEC */
+ #ifdef CONFIG_LLEXT_DL_INTERP
+@@ -2377,6 +2383,7 @@ static int exec_load_dynamic(struct k_process *proc, k_tid_t child, const char *
+ 		proc->state_area_size = img.state_size;
+ 		*(const void **)&blk->start.main = img.main;
+ 		*(const void **)&blk->start.environ = img.environ;
++		*(const void **)&blk->start.exit = img.exit;
+ 		exec_interp_start(&blk->start, &img);
+ 	}
+ 
+@@ -2509,6 +2516,7 @@ static int exec_load(k_tid_t child, struct k_process *proc, struct clone_argbloc
+ 		process_state_from_image(proc, ext);
+ 		*(const void **)&blk->start.main = main_sym;
+ 		*(const void **)&blk->start.environ = llext_find_sym(&ext->exp_tab, "environ");
++		*(const void **)&blk->start.exit = llext_find_sym(&ext->exp_tab, "exit");
+ 	}
+ 
+ 	return 0;
+@@ -2636,6 +2644,7 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 	struct clone_argblock *blk = NULL;
+ 	const void *main_sym = NULL;
+ 	const void *environ_sym = NULL;
++	const void *exit_sym = NULL;
+ #ifdef CONFIG_SYS_PROCESS_EXEC
+ 	struct z_llext_dl_exec dl_img = {0};
+ 	bool dl_pending = false;
+@@ -2657,11 +2666,14 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 			} else {
+ 				environ_sym = llext_find_sym(
+ 					&((struct llext *)proc->image_next)->exp_tab, "environ");
++				exit_sym = llext_find_sym(
++					&((struct llext *)proc->image_next)->exp_tab, "exit");
+ 			}
+ 		} else if (z_llext_dl_exec_pending(proc, &dl_img)) {
+ 			dl_pending = true;
+ 			main_sym = dl_img.main;
+ 			environ_sym = dl_img.environ;
++			exit_sym = dl_img.exit;
+ 			if ((main_sym == NULL) && (dl_img.interp_entry == 0)) {
+ 				ret = -ENOEXEC;
+ 			}
+@@ -2695,6 +2707,7 @@ static int exec_start(k_thread_entry_t entry, char *const *argv, char *const *en
+ 	zvfs_fds_cloexec();
+ 	*(const void **)&blk->start.main = main_sym;
+ 	*(const void **)&blk->start.environ = environ_sym;
++	*(const void **)&blk->start.exit = exit_sym;
+ #if defined(CONFIG_LLEXT_DL) && defined(CONFIG_SYS_PROCESS_EXEC)
+ 	if (dl_pending) {
+ 		exec_interp_start(&blk->start, &dl_img);
+diff --git a/subsys/llext/llext_dl.c b/subsys/llext/llext_dl.c
+index 154bf118c47..c458770c34b 100644
+--- a/subsys/llext/llext_dl.c
++++ b/subsys/llext/llext_dl.c
+@@ -1072,6 +1072,9 @@ int z_llext_dl_exec_load(struct k_process *proc, struct k_mem_domain *domain, co
+ 	if (closure_sym(dp, h, "environ", &sym)) {
+ 		dp->exec.environ = (const void *)sym;
+ 	}
++	if (closure_sym(dp, h, "exit", &sym)) {
++		dp->exec.exit = (const void *)sym;
++	}
+ #ifdef CONFIG_LLEXT_DL_INTERP
+ placed:
+ #endif
