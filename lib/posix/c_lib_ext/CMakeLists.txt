@@ -6,7 +6,10 @@ zephyr_library()
 
 if(NOT CONFIG_TC_PROVIDES_POSIX_C_LIB_EXT)
 
-zephyr_library_sources(
+zephyr_library_sources(strfmon.c)
+
+# with the shared C library these are libc.so's (picolibc's, and its glue's getentropy())
+zephyr_library_sources_ifndef(CONFIG_LLEXT_LIBC_SHARED
   fnmatch.c
   getentropy.c
   getopt.c
@@ -15,15 +18,12 @@ zephyr_library_sources(
   strcasecmp.c
   strncasecmp.c
   strdup.c
-  strfmon.c
   strnlen.c
 )
 
 # technically not part of POSIX_C_LIB_EXT, but closely related
-zephyr_library_sources(
-  getopt_long.c
-  zephyr_getopt.c
-)
+zephyr_library_sources_ifndef(CONFIG_LLEXT_LIBC_SHARED getopt_long.c)
+zephyr_library_sources(zephyr_getopt.c)
 
 endif()
 

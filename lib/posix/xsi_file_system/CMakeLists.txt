@@ -12,9 +12,9 @@ zephyr_library_compile_options(-U_POSIX_C_SOURCE -D_POSIX_C_SOURCE=200809L)
 zephyr_library_compile_options(-U_XOPEN_SOURCE -D_XOPEN_SOURCE=700)
 
 if(NOT CONFIG_TC_PROVIDES_XSI_FILE_SYSTEM)
+  # with the shared C library basename() and dirname() are libc.so's
+  zephyr_library_sources_ifndef(CONFIG_LLEXT_LIBC_SHARED basename.c dirname.c)
   zephyr_library_sources(
-    basename.c
-    dirname.c
     ftw.c
     lockf.c
     mknod.c

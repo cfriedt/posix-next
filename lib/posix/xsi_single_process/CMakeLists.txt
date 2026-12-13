@@ -14,5 +14,9 @@ zephyr_library_compile_options(-U_POSIX_C_SOURCE -D_POSIX_C_SOURCE=200809L)
 zephyr_library_compile_options_ifdef(CONFIG_XSI -U_XOPEN_SOURCE -D_XOPEN_SOURCE=700)
 
 if(NOT CONFIG_TC_PROVIDES_XSI_SINGLE_PROCESS)
-  zephyr_library_sources(xsi_single_process.c putenv.c)
+  zephyr_library_sources(xsi_single_process.c)
+  # with the shared C library the environment is libc.so's
+  if(NOT CONFIG_LLEXT_LIBC_SHARED)
+    zephyr_library_sources(putenv.c)
+  endif()
 endif()

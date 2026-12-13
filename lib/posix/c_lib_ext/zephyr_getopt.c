@@ -40,8 +40,11 @@ union opterr_state {
 	       })                                                                                  \
 		 .opterr)
 
+/* with the shared C library the variables are libc.so's */
+#ifndef CONFIG_LLEXT_LIBC_SHARED
 __weak char *optarg;
 __weak int opterr, optind, optopt;
+#endif
 
 /* https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap12.html#tag_12_02
  *

@@ -30,7 +30,8 @@ zephyr_library_include_directories(
 zephyr_library_compile_options(-U_POSIX_C_SOURCE -D_POSIX_C_SOURCE=200809L)
 zephyr_library_compile_options_ifdef(CONFIG_XSI -U_XOPEN_SOURCE -D_XOPEN_SOURCE=700)
 
-if(NOT CONFIG_TC_PROVIDES_POSIX_SIGNALS_EXT)
+# with the shared C library strsignal() is libc.so's
+if(NOT CONFIG_TC_PROVIDES_POSIX_SIGNALS_EXT AND NOT CONFIG_LLEXT_LIBC_SHARED)
   zephyr_library_sources(strsignal.c)
   zephyr_library_sources_ifndef(CONFIG_POSIX_SIGNAL_STRING_DESC_DISABLE ${STRSIGNAL_TABLE_H})
 endif()

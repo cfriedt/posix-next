@@ -15,9 +15,9 @@ if(NOT CONFIG_TC_PROVIDES_POSIX_FILE_SYSTEM_EXT)
   zephyr_library_sources(
     alphasort.c
     dirfd.c
-    getdelim.c
-    getline.c
     mkdtemp.c
     scandir.c
   )
+  # with the shared C library the stream functions are libc.so's
+  zephyr_library_sources_ifndef(CONFIG_LLEXT_LIBC_SHARED getdelim.c getline.c)
 endif()

@@ -18,9 +18,9 @@ if(NOT CONFIG_TC_PROVIDES_POSIX_FD_MGMT)
     dup.c
     dup2.c
     fcntl.c
-    fseeko.c
-    ftello.c
     ftruncate.c
     lseek.c
   )
+  # with the shared C library the stream functions are libc.so's
+  zephyr_library_sources_ifndef(CONFIG_LLEXT_LIBC_SHARED fseeko.c ftello.c)
 endif()
