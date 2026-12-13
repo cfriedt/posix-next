@@ -7384,3 +7384,31 @@ patches:
       The user tracing backend gets the system call hooks the SystemView
       and test backends already have: sys_trace_syscall_enter_user() and
       sys_trace_syscall_exit_user(), weak no-ops the application defines.
+  - path: zephyr/llext-unused-support.patch
+    sha256sum: 0f0893eca0a34ed47ad7762dc9a130be473f9e7dd416086441aa9af8abcde62a
+    module: zephyr
+    author: Chris Friedt
+    email: chris@fr4.co
+    date: 2026-12-13
+    upstreamable: true
+    comments: |
+      A build is a closed world: the image, the shared objects and the
+      programs it embeds are all of the code that will run, so what none
+      of them imports is dead weight. scripts/build/llext_unused_support.py
+      reports it for a build directory (the image's exports no object
+      imports, each shared object's exports no program or library imports,
+      the system calls offered against the z_impl_* names imported; a weak
+      reference is a use when something defines the name), and its prune
+      mode acts on it: the programs, the libraries in dependency order and
+      the image, each library relinked with the build's own link command
+      plus a version script keeping what its users import and
+      --gc-sections, ninja told of the new output, the dependents relinked
+      after, the image rebuilt on the result, sizes before and after
+      printed. CMake wraps it: llext_prune_exports() as the opt-in target
+      `prune`, llext_unused_check() as a target built with the image that
+      fails when an object's unused exports outgrow a checked-in count.
+      On the toybox sample under the shared C library (x86_64) libc.so
+      goes from 232 to 56 KiB of text and libposix.so from 237 to 145,
+      the image carrying 396 KiB less rodata; the pruned image runs the
+      whole tour.
+      Documented in doc/services/llext/unused.rst.
