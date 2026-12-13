@@ -1,0 +1,732 @@
+diff --git a/cmake/modules/extensions.cmake b/cmake/modules/extensions.cmake
+index a8936eed99b..0e8f20b30d6 100644
+--- a/cmake/modules/extensions.cmake
++++ b/cmake/modules/extensions.cmake
+@@ -7180,6 +7180,69 @@ function(llext_link_options target_name)
+   target_link_options(${target_name}_llext_lib PRIVATE ${ARGN})
+ endfunction()
+ 
++# llext_prune_exports(APP <llext targets>... LIBS <llext targets>... [KEEP <names>...])
++#
++# A build target "prune" (west build -t prune) that strips the shared objects
++# LIBS to what APP and the libraries before them in LIBS import, by relinking
++# each with a version script and --gc-sections through the build's own link
++# commands, in that order, and relinks the image with the pruned objects
++# embedded: scripts/build/llext_unused_support.py prune. LIBS are in
++# dependency order, the one the others need last. KEEP names stay exported
++# regardless. Nothing happens unless the target is built.
++function(llext_prune_exports)
++  set(multi_args APP LIBS KEEP)
++  cmake_parse_arguments(PARSE_ARGV 0 PRUNE "" "" "${multi_args}")
++  zephyr_check_arguments_required_all("llext_prune_exports" PRUNE APP LIBS)
++  set(apps)
++  foreach(app ${PRUNE_APP})
++    get_target_property(out ${app} pkg_output)
++    if(NOT out)
++      message(FATAL_ERROR "llext_prune_exports: ${app} is not an llext target")
++    endif()
++    list(APPEND apps ${out})
++  endforeach()
++  set(libs)
++  foreach(lib ${PRUNE_LIBS})
++    get_target_property(out ${lib} pkg_output)
++    if(NOT out)
++      message(FATAL_ERROR "llext_prune_exports: ${lib} is not an llext target")
++    endif()
++    list(APPEND libs ${out})
++  endforeach()
++  set(keep)
++  if(PRUNE_KEEP)
++    set(keep --keep ${PRUNE_KEEP})
++  endif()
++  add_custom_target(prune
++    COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_BASE}/scripts/build/llext_unused_support.py prune
++            --build-dir ${CMAKE_BINARY_DIR} --app ${apps} --libs ${libs}
++            --image ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME} ${keep}
++    DEPENDS ${logical_target_for_zephyr_elf}
++    COMMENT "Pruning ${PRUNE_LIBS} to what ${PRUNE_APP} imports"
++    USES_TERMINAL
++  )
++endfunction()
++
++# llext_unused_check(COUNTS <file>)
++#
++# After the image links, fail the build when a shared object or the image
++# exports more names nothing in the build imports than <file> allows: the
++# report of scripts/build/llext_unused_support.py against checked-in counts,
++# so an unused export cannot grow unnoticed. The file maps an object's name
++# (zephyr.elf, libc.so, ...) to its allowed count.
++function(llext_unused_check)
++  set(single_args COUNTS)
++  cmake_parse_arguments(PARSE_ARGV 0 CHECK "" "${single_args}" "")
++  zephyr_check_arguments_required_all("llext_unused_check" CHECK COUNTS)
++  add_custom_target(llext_unused_check ALL
++    COMMAND ${PYTHON_EXECUTABLE} ${ZEPHYR_BASE}/scripts/build/llext_unused_support.py
++            ${CMAKE_BINARY_DIR} --check ${CHECK_COUNTS}
++    DEPENDS ${logical_target_for_zephyr_elf}
++    COMMENT "Checking that no unused export grew past ${CHECK_COUNTS}"
++    VERBATIM
++  )
++endfunction()
++
+ #[=======================================================================[.rst:
+ Build control functions
+ =======================
+diff --git a/doc/services/llext/index.rst b/doc/services/llext/index.rst
+index a3c9992be5c..25ad86d8de6 100644
+--- a/doc/services/llext/index.rst
++++ b/doc/services/llext/index.rst
+@@ -16,6 +16,7 @@ and introspected to some degree, as well as unloaded when no longer needed.
+    config
+    build
+    load
++   unused
+    debug
+    api
+ 
+diff --git a/doc/services/llext/load.rst b/doc/services/llext/load.rst
+index 13cbc7d4ff0..0bcfb7ae7d6 100644
+--- a/doc/services/llext/load.rst
++++ b/doc/services/llext/load.rst
+@@ -253,6 +253,11 @@ nothing in ``libc.so`` needs it back. An image that wants the two objects depend
+ on their targets, embeds the outputs (marked generated, as another directory makes
+ them) and writes them to ``/lib`` itself.
+ 
++A build is a closed world: the image, the shared objects and the programs it
++embeds are all of the code that will run, so what none of them imports is dead
++weight. :ref:`llext_unused` describes the tool that reports it, prunes the
++shared objects to what their users import and keeps unused exports from growing.
++
+ With :kconfig:option:`CONFIG_LLEXT_DLFCN` the same comes in the shape of
+ ``<dlfcn.h>``, from ``<zephyr/llext/dlfcn.h>``: :c:func:`llext_dlopen` takes a
+ mode of ``LLEXT_RTLD_NOW`` or ``LLEXT_RTLD_LAZY`` (bound at open all the same)
+diff --git a/doc/services/llext/unused.rst b/doc/services/llext/unused.rst
+new file mode 100644
+index 00000000000..6b63f39b5cc
+--- /dev/null
++++ b/doc/services/llext/unused.rst
+@@ -0,0 +1,99 @@
++.. _llext_unused:
++
++Unused support
++##############
++
++A build that embeds extensions is a closed world: the image, the shared objects
++and the programs in its root file system are all of the code that will run, so
++an export none of them imports, and a system call none of them makes, is dead
++weight the image carries for nobody. :zephyr_file:`scripts/build/llext_unused_support.py`
++finds it from a build directory and, step by step and each step opted into,
++removes it: it prunes the shared objects to what their users import and fails
++a build whose unused exports grow. Nothing in it runs unless a build asks.
++
++The report
++**********
++
++.. code-block:: console
++
++   $ scripts/build/llext_unused_support.py build/toybox-qemu_x86_64_atom
++   zephyr.elf: text 396.0 KiB, rodata 1204.2 KiB, data 37.8 KiB, bss 6902.0 KiB; 207 exports, 0 imported by nothing ...
++   libc.so: text 232.3 KiB, rodata 121.1 KiB, data+bss 557.1 KiB; 1077 exports, 947 imported by nothing (189.2 KiB); 28 imports
++   libposix.so: text 237.2 KiB, rodata 50.4 KiB, data+bss 12.9 KiB; 466 exports, 304 imported by nothing (40.4 KiB); 243 imports
++   toybox.llext: text 310.9 KiB, rodata 166.4 KiB, data+bss 34.2 KiB; 2 exports, 1 imported by nothing (0.1 KiB); 279 imports
++
++The report reads every extension the build produced (``build/zephyr/llext``)
++and the image. For each it gives the sizes of its segments, how many names it
++exports and how many of those nothing else in the build imports, with the bytes
++of functions and objects behind them; for the image also the system calls it
++offers against the ``z_impl_*`` names the objects import, which is how an
++extension running in user mode binds a system call. A weak reference counts as
++a use when something defines the name. ``--json FILE`` writes the whole report,
++including the lists of unused names per object; ``--baseline FILE`` compares
++with a report saved earlier and fails when any object's unused exports grew.
++
++Pruning the shared objects
++**************************
++
++The ``prune`` mode acts on the report. Given the programs, the shared objects in
++dependency order and the image, it relinks each shared object with a version
++script that keeps global only the names its users import, and with the
++unreferenced sections dropped, then relinks the image with the pruned objects
++embedded and prints the sizes before and after:
++
++.. code-block:: console
++
++   $ west build -d build/toybox-qemu_x86_64_atom -t prune
++   libposix.so: 161 of 466 names kept global
++   libc.so: 128 of 1077 names kept global
++   object          text before    after  rodata before    after  rw before    after  (KiB)
++   libposix.so           237.2    145.0           50.4     25.8       13.0      7.4
++   libc.so               232.3     55.9          121.1     28.3      557.2    550.1
++   zephyr.elf            396.0    396.0         1204.2    812.2     6939.8   6939.8
++
++The users of a shared object are the programs and the shared objects before it
++in the order given, so the one the others need comes last and is pruned to what
++the pruned ones still import. ``main``, ``environ`` and ``exit`` stay in every
++object that defines them, since the loaders bind those by name, and so do the
++names given with ``KEEP``. The relinks run the build's own link commands with
++the version script and ``--gc-sections`` added, so the result is what the
++build would have produced from a smaller library. The CMake function wraps it
++as a build target:
++
++.. code-block:: cmake
++
++   llext_prune_exports(APP toybox fault LIBS libposix libc)
++
++``west build -t prune`` is a step a build opts into after it is complete; a
++later build that relinks the objects produces the unpruned ones again, and the
++target is run again before the image is used. The sizes of the pruned objects
++are the honest measure of what a program needs from a library: in the example
++``libc.so`` keeps a quarter of its text and the image loses the 392 KiB of
++embedded library bytes that no program would have reached.
++
++Keeping unused exports from growing
++***********************************
++
++An unused export costs nothing to add and nobody notices it, so a build that
++has pruned once can state what it tolerates and fail when more appears:
++
++.. code-block:: cmake
++
++   llext_unused_check(COUNTS ${CMAKE_CURRENT_SOURCE_DIR}/unused-exports.json)
++
++adds a target, built with the image, that runs the report and fails the build
++when any object exports more names nothing imports than the checked-in file
++allows. The file maps an object's name to its count:
++
++.. code-block:: json
++
++   {
++    "fault.llext": 1,
++    "libc.so": 947,
++    "libposix.so": 304,
++    "toybox.llext": 1,
++    "zephyr.elf": 0
++   }
++
++A change that means to add an export regenerates the file from the report
++(``--json``); one that does not, fails.
+diff --git a/scripts/build/llext_unused_support.py b/scripts/build/llext_unused_support.py
+new file mode 100644
+index 00000000000..588f2669938
+--- /dev/null
++++ b/scripts/build/llext_unused_support.py
+@@ -0,0 +1,519 @@
++#!/usr/bin/env python3
++# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++# SPDX-License-Identifier: Apache-2.0
++"""Report, bound or prune the support a build's root file system does not use.
++
++  llext_unused_support.py BUILD_DIR [--json OUT] [--check COUNTS] [--version-scripts DIR]
++  llext_unused_support.py version-script --defines ... --users ... --out MAP [--keep ...]
++  llext_unused_support.py prune --build-dir B --app PROG... --libs LIB... --image zephyr.elf
++
++The closed world is the build: zephyr.elf, every shared object and every
++extension program it produced. The image's export table is the set of
++__llext_sym_<name> symbols in zephyr.elf; an object's imports and exports
++are its .dynsym. The report lists the exports no object imports, the
++exports of each shared object no program or library imports, and the
++system calls the image offers, with the sizes the unstripped *_debug.elf
++beside each object gives for the functions involved; a weak reference
++counts as a use when something defines the name and is never unresolved.
++--check fails when an object's unused exports outgrow the counts in a
++JSON file. version-script writes the linker version script that keeps a
++library's exports to what its users import. prune relinks the libraries
++of a finished build that way, in dependency order, and rebuilds the image
++on the result, printing the sizes before and after.
++"""
++
++import argparse
++import json
++import os
++import sys
++
++from elftools.elf.elffile import ELFFile
++
++
++def elf_symbols(path):
++    """(undefined names, {defined default-visibility name: size}) of any ELF, from .symtab
++    when it has one (relocatable objects, unstripped links), else from .dynsym"""
++    undefined = set()
++    defined = {}
++    with open(path, "rb") as f:
++        elf = ELFFile(f)
++        tab = elf.get_section_by_name(".symtab") or elf.get_section_by_name(".dynsym")
++        if tab is None:
++            return undefined, defined
++        for sym in tab.iter_symbols():
++            if not sym.name or sym["st_info"]["bind"] not in ("STB_GLOBAL", "STB_WEAK"):
++                continue
++            if sym["st_shndx"] == "SHN_UNDEF":
++                undefined.add(sym.name)
++            elif sym["st_other"]["visibility"] == "STV_DEFAULT":
++                defined[sym.name] = max(defined.get(sym.name, 0), sym["st_size"])
++    return undefined, defined
++
++
++def archive_members(path):
++    """the object files of a static archive, as (name, bytes)"""
++    import io
++
++    with open(path, "rb") as f:
++        data = f.read()
++    assert data[:8] == b"!<arch>\n", path
++    off = 8
++    names = None
++    while off + 60 <= len(data):
++        hdr = data[off : off + 60]
++        name = hdr[:16].decode().rstrip()
++        size = int(hdr[48:58])
++        body = data[off + 60 : off + 60 + size]
++        if name == "//":
++            names = body
++        elif name.startswith("/") and names is not None and name[1:].isdigit():
++            idx = int(name[1:])
++            end = names.find(b"/\n", idx)
++            yield names[idx:end].decode(), io.BytesIO(body)
++        elif not name.startswith("/"):
++            yield name.rstrip("/"), io.BytesIO(body)
++        off += 60 + size + (size & 1)
++
++
++def symbols_of_inputs(paths):
++    """undefined and defined names over object files, archives and linked ELFs"""
++    undefined = set()
++    defined = {}
++    for path in paths:
++        if path.endswith(".a"):
++            for _name, body in archive_members(path):
++                elf = ELFFile(body)
++                tab = elf.get_section_by_name(".symtab")
++                if tab is None:
++                    continue
++                for sym in tab.iter_symbols():
++                    if not sym.name or sym["st_info"]["bind"] not in ("STB_GLOBAL", "STB_WEAK"):
++                        continue
++                    if sym["st_shndx"] == "SHN_UNDEF":
++                        undefined.add(sym.name)
++                    elif sym["st_other"]["visibility"] == "STV_DEFAULT":
++                        defined[sym.name] = max(defined.get(sym.name, 0), sym["st_size"])
++        else:
++            u, d = elf_symbols(path)
++            undefined |= u
++            for k, v in d.items():
++                defined[k] = max(defined.get(k, 0), v)
++    # a name an input defines is not an import of the set
++    return undefined - set(defined), defined
++
++
++def dyn_symbols(path):
++    """(imports, {export: size}, weak imports) of a shared object or extension, from .dynsym"""
++    imports = set()
++    weak = set()
++    exports = {}
++    with open(path, "rb") as f:
++        elf = ELFFile(f)
++        dynsym = elf.get_section_by_name(".dynsym")
++        if dynsym is None:
++            return imports, exports, weak
++        for sym in dynsym.iter_symbols():
++            if not sym.name or sym["st_info"]["bind"] not in ("STB_GLOBAL", "STB_WEAK"):
++                continue
++            if sym["st_shndx"] == "SHN_UNDEF":
++                imports.add(sym.name)
++                if sym["st_info"]["bind"] == "STB_WEAK":
++                    weak.add(sym.name)
++            elif sym["st_other"]["visibility"] == "STV_DEFAULT":
++                exports[sym.name] = sym["st_size"]
++    return imports, exports, weak
++
++
++def image_exports(path):
++    """the kernel export table of zephyr.elf: each entry a name pointer and an address; the name
++    is read through the segment that holds it (a string in rodata, or an offset into
++    llext_exports_strtab when the build links exports by name through that table)"""
++    names = set()
++    sizes = {}
++    with open(path, "rb") as f:
++        elf = ELFFile(f)
++        table = elf.get_section_by_name("llext_const_symbol_area")
++        strtab = elf.get_section_by_name("llext_exports_strtab")
++        loads = [seg for seg in elf.iter_segments() if seg["p_type"] == "PT_LOAD"]
++
++        def string_at(vaddr):
++            if strtab is not None:
++                data = strtab.data()
++                end = data.find(b"\0", vaddr)
++                return data[vaddr:end].decode() if 0 <= vaddr < len(data) and end > vaddr else None
++            for seg in loads:
++                start = seg["p_vaddr"]
++                if start <= vaddr < start + seg["p_filesz"]:
++                    f.seek(seg["p_offset"] + vaddr - start)
++                    raw = f.read(256)
++                    return raw[: raw.find(b"\0")].decode() if b"\0" in raw else None
++            return None
++
++        if table is not None:
++            ptr = elf.elfclass // 8
++            order = "little" if elf.little_endian else "big"
++            data = table.data()
++            for off in range(0, len(data) - 2 * ptr + 1, 2 * ptr):
++                name = string_at(int.from_bytes(data[off : off + ptr], order))
++                if name:
++                    names.add(name)
++        symtab = elf.get_section_by_name(".symtab")
++        for sym in symtab.iter_symbols():
++            if sym["st_info"]["type"] in ("STT_FUNC", "STT_OBJECT"):
++                sizes[sym.name] = max(sizes.get(sym.name, 0), sym["st_size"])
++    return names, sizes
++
++
++def syscalls(build_dir):
++    """the system calls the image offers, from the generated list"""
++    path = os.path.join(build_dir, "zephyr", "misc", "generated", "syscalls.json")
++    if not os.path.exists(path):
++        return set()
++    names = set()
++    with open(path) as f:
++        entries = json.load(f)
++    for entry in entries:
++        decl = entry[0][0]
++        names.add(decl.split("(")[0].split()[-1].lstrip("*"))
++    return names
++
++
++def segments(path):
++    """text (R E), rodata (R), data+bss (RW) of a loadable object, in bytes"""
++    text = ro = rw = 0
++    with open(path, "rb") as f:
++        elf = ELFFile(f)
++        for seg in elf.iter_segments():
++            if seg["p_type"] != "PT_LOAD":
++                continue
++            flags = seg["p_flags"]
++            if flags & 1:
++                text += seg["p_filesz"]
++            elif flags & 2:
++                rw += seg["p_memsz"]
++            else:
++                ro += seg["p_filesz"]
++    return {"text": text, "rodata": ro, "rw": rw}
++
++
++def image_sections(path):
++    """text, rodata, data and bss of the image, from its output sections"""
++    sizes = {"text": 0, "rodata": 0, "data": 0, "bss": 0}
++    with open(path, "rb") as f:
++        elf = ELFFile(f)
++        for sect in elf.iter_sections():
++            name = sect.name.lstrip(".")
++            if name in ("text", "rodata"):
++                sizes[name] += sect["sh_size"]
++            elif name in ("data", "datas"):
++                sizes["data"] += sect["sh_size"]
++            elif name in ("bss", "noinit"):
++                sizes["bss"] += sect["sh_size"]
++    return sizes
++
++
++def find_objects(build_dir):
++    """every shared object and extension the build produced, with its debug ELF when kept"""
++    objects = {}
++    for root, _dirs, files in os.walk(build_dir):
++        for name in files:
++            if name.endswith((".so", ".llext")) and "_llext_lib" not in name:
++                path = os.path.join(root, name)
++                debug = os.path.join(root, name.rsplit(".", 1)[0] + "_debug.elf")
++                if name.endswith(".llext"):
++                    debug = os.path.join(root, name.rsplit(".", 1)[0] + "_llext_debug.elf")
++                objects[name] = (path, debug if os.path.exists(debug) else None)
++    return objects
++
++
++# names the loaders bind without an import: the executable's entry and environment (kernel linker
++# and ld.so), and the exit the start code enters
++LOADER_NAMES = {"main", "environ", "exit"}
++
++
++def version_script(defines, users, out, keep=()):
++    """write a version script keeping global the names the library's inputs define and the
++    users' inputs import, plus the names the loaders bind by name and the ones asked for;
++    everything else becomes local, for --gc-sections to take"""
++    _u, defined = symbols_of_inputs(defines)
++    imports, _d = symbols_of_inputs(users)
++    kept = sorted(set(defined) & (imports | LOADER_NAMES | set(keep)))
++    with open(out, "w") as f:
++        f.write("{\n  global:\n")
++        f.writelines(f"    {n};\n" for n in kept)
++        f.write("  local: *;\n};\n")
++    return len(kept), len(defined)
++
++
++def link_command(build_dir, output):
++    """the build's own link command for OUTPUT (a path under the build directory), from ninja"""
++    import subprocess
++
++    rel = os.path.relpath(output, build_dir)
++    out = subprocess.run(
++        ["ninja", "-C", build_dir, "-t", "commands", rel],
++        capture_output=True,
++        text=True,
++        check=True,
++    ).stdout
++    lib_file = rel.rsplit("/", 1)[-1].replace(".so", "_llext_lib.so")
++    for line in out.splitlines():
++        if " -o " not in line or lib_file not in line:
++            continue
++        # the link proper, out of a chain like "cd DIR && <link> && <post-link check>"
++        for part in line.split(" && "):
++            if " -o " in part and lib_file in part:
++                return part.strip()
++    raise SystemExit(f"no link command for {rel} in the build")
++
++
++def relink(build_dir, cmd, output):
++    """run a link command out of band and tell ninja about the output's new state, so the build
++    keeps it instead of linking it again by its own rule"""
++    import subprocess
++
++    subprocess.run(cmd, shell=True, cwd=build_dir, check=True)
++    subprocess.run(
++        ["ninja", "-C", build_dir, "-t", "restat", os.path.relpath(output, build_dir)],
++        check=True,
++        capture_output=True,
++    )
++
++
++def prune(build_dir, apps, libs, image, keep):
++    """prune LIBS in order, each by what APPS and the libraries pruned before it import, relinking
++    each with the build's command plus a version script and --gc-sections; then relink the image
++    through the build so it embeds the pruned objects; print sizes before and after"""
++    import subprocess
++
++    # the build first, so the programs and libraries read are the current ones
++    subprocess.run(["ninja", "-C", build_dir], check=True, capture_output=True)
++    before = {os.path.basename(lib): segments(lib) for lib in libs}
++    before["zephyr.elf"] = image_sections(image)
++    users = list(apps)
++    relinks = []
++    for lib in libs:
++        name = os.path.basename(lib)
++        lib_target = os.path.join(os.path.dirname(lib), name.replace(".so", "_llext_lib.so"))
++        cmd = link_command(build_dir, lib)
++        # the library's inputs: the objects and archives on its link line, relative to the build
++        inputs = [
++            os.path.join(build_dir, tok) if not os.path.isabs(tok) else tok
++            for tok in cmd.split()
++            if tok.endswith((".o", ".obj", ".a"))
++        ]
++        inputs = [tok for tok in inputs if os.path.exists(tok)]
++        out = os.path.join(build_dir, "llext", name + ".map")
++        os.makedirs(os.path.dirname(out), exist_ok=True)
++        kept, total = version_script(inputs, users, out, keep)
++        print(f"{name}: {kept} of {total} names kept global")
++        relinks.append((cmd + f" -Wl,--version-script={out} -Wl,--gc-sections", lib_target))
++        relink(build_dir, *relinks[-1])
++        # the packaged object follows its library through the build's copy step
++        subprocess.run(
++            ["ninja", "-C", build_dir, os.path.relpath(lib, build_dir)],
++            check=True,
++            capture_output=True,
++        )
++        users.append(lib)
++    # a library linked against one pruned after it is older than that one now and the build would
++    # relink it unpruned: link them again, dependents last
++    for cmd, target in reversed(relinks[:-1]):
++        relink(build_dir, cmd, target)
++    subprocess.run(["ninja", "-C", build_dir], check=True, capture_output=True)
++    after = {os.path.basename(lib): segments(lib) for lib in libs}
++    after["zephyr.elf"] = image_sections(image)
++
++    def kib(n):
++        return f"{n / 1024:.1f}"
++
++    print(
++        f"{'object':14} {'text before':>12} {'after':>8} {'rodata before':>14} {'after':>8} "
++        f"{'rw before':>10} {'after':>8}  (KiB)"
++    )
++    for name in before:
++        b, a = before[name], after[name]
++        if name == "zephyr.elf":
++            print(
++                f"{name:14} {kib(b['text']):>12} {kib(a['text']):>8} "
++                f"{kib(b['rodata']):>14} {kib(a['rodata']):>8} "
++                f"{kib(b['data'] + b['bss']):>10} {kib(a['data'] + a['bss']):>8}"
++            )
++        else:
++            print(
++                f"{name:14} {kib(b['text']):>12} {kib(a['text']):>8} "
++                f"{kib(b['rodata']):>14} {kib(a['rodata']):>8} "
++                f"{kib(b['rw']):>10} {kib(a['rw']):>8}"
++            )
++    return 0
++
++
++def main():
++    if len(sys.argv) > 1 and sys.argv[1] == "prune":
++        pr = argparse.ArgumentParser(
++            prog="llext_unused_support.py prune",
++            description="prune shared objects to what the application imports",
++        )
++        pr.add_argument("--build-dir", required=True)
++        pr.add_argument("--app", nargs="+", required=True, help="the programs (linked extensions)")
++        pr.add_argument(
++            "--libs",
++            nargs="+",
++            required=True,
++            help="the shared objects, in dependency order: the one others need last",
++        )
++        pr.add_argument("--image", required=True, help="zephyr.elf")
++        pr.add_argument("--keep", nargs="*", default=[], help="names to keep global regardless")
++        args = pr.parse_args(sys.argv[2:])
++        return prune(args.build_dir, args.app, args.libs, args.image, args.keep)
++    if len(sys.argv) > 1 and sys.argv[1] == "version-script":
++        vs = argparse.ArgumentParser(
++            prog="llext_unused_support.py version-script",
++            description="pre-link: a version script for one library",
++        )
++        vs.add_argument(
++            "--defines", nargs="+", required=True, help="the library's objects or archives"
++        )
++        vs.add_argument(
++            "--users", nargs="+", required=True, help="objects, archives or ELFs that use it"
++        )
++        vs.add_argument("--out", required=True)
++        vs.add_argument("--keep", nargs="*", default=[], help="names to keep global regardless")
++        args = vs.parse_args(sys.argv[2:])
++        kept, total = version_script(args.defines, args.users, args.out, args.keep)
++        print(f"{args.out}: {kept} of {total} defined names kept global")
++        return 0
++    parser = argparse.ArgumentParser(
++        description="report the exports and system calls nothing in a build imports; "
++        "doc/services/llext/unused.rst"
++    )
++    parser.add_argument("build_dir")
++    parser.add_argument("--json", default=None)
++    parser.add_argument("--baseline", default=None)
++    parser.add_argument(
++        "--check",
++        default=None,
++        metavar="COUNTS",
++        help="fail when an object exports more unused names than this JSON allows",
++    )
++    parser.add_argument(
++        "--version-scripts",
++        default=None,
++        metavar="DIR",
++        help="write DIR/<object>.map keeping only the exports something imports",
++    )
++    args = parser.parse_args()
++
++    image = os.path.join(args.build_dir, "zephyr", "zephyr.elf")
++    exports, image_sizes = image_exports(image)
++    objects = find_objects(args.build_dir)
++
++    imports_by = {}
++    exports_by = {}
++    weak_by = {}
++    for name, (path, _debug) in sorted(objects.items()):
++        imp, exp, weak = dyn_symbols(path)
++        imports_by[name] = imp
++        exports_by[name] = exp
++        weak_by[name] = weak
++    all_imports = set().union(*imports_by.values()) if imports_by else set()
++
++    report = {"image": {"sections": image_sections(image), "exports": len(exports)}, "objects": {}}
++    provided = set(exports)
++    for exp in exports_by.values():
++        provided |= set(exp)
++    report["unresolved"] = {
++        name: sorted(imp - provided - weak_by[name])
++        for name, imp in imports_by.items()
++        if imp - provided - weak_by[name]
++    }
++    unused_exports = sorted(exports - all_imports)
++    report["image"]["unused_exports"] = unused_exports
++    report["image"]["unused_export_bytes"] = sum(image_sizes.get(n, 0) for n in unused_exports)
++    offered = {n for n in exports if n.startswith("z_impl_")}
++    used = {n for n in all_imports if n.startswith("z_impl_")}
++    report["image"]["syscalls"] = len(syscalls(args.build_dir))
++    report["image"]["syscalls_offered"] = len(offered)
++    report["image"]["unused_syscalls"] = sorted(offered - used)
++
++    for name, (path, _debug) in sorted(objects.items()):
++        exp = exports_by[name]
++        others = set().union(*(imp for other, imp in imports_by.items() if other != name))
++        unused = sorted(set(exp) - others)
++        report["objects"][name] = {
++            "segments": segments(path),
++            "exports": len(exp),
++            "imports": len(imports_by[name]),
++            "unused_exports": unused,
++            "unused_export_bytes": sum(exp[n] for n in unused),
++        }
++
++    def kib(n):
++        return f"{n / 1024:.1f} KiB"
++
++    seg = report["image"]["sections"]
++    img = report["image"]
++    print(
++        f"zephyr.elf: text {kib(seg['text'])}, rodata {kib(seg['rodata'])}, "
++        f"data {kib(seg['data'])}, bss {kib(seg['bss'])}; "
++        f"{img['exports']} exports, {len(unused_exports)} imported by nothing "
++        f"({kib(img['unused_export_bytes'])} of functions and objects); "
++        f"{img['syscalls']} system calls, {img['syscalls_offered']} exported, "
++        f"{len(img['unused_syscalls'])} of those called by no object"
++    )
++    for name, obj in report["objects"].items():
++        seg = obj["segments"]
++        print(
++            f"{name}: text {kib(seg['text'])}, rodata {kib(seg['rodata'])}, "
++            f"data+bss {kib(seg['rw'])}; "
++            f"{obj['exports']} exports, {len(obj['unused_exports'])} imported by nothing "
++            f"({kib(obj['unused_export_bytes'])}); {obj['imports']} imports"
++        )
++
++    for name, missing in report["unresolved"].items():
++        print(
++            f"{name}: {len(missing)} imports nothing provides: {' '.join(missing[:8])}"
++            + (" ..." if len(missing) > 8 else "")
++        )
++    if args.version_scripts:
++        os.makedirs(args.version_scripts, exist_ok=True)
++        for name, obj in report["objects"].items():
++            used = sorted(set(exports_by[name]) - set(obj["unused_exports"]))
++            with open(os.path.join(args.version_scripts, name + ".map"), "w") as f:
++                f.write("{\n  global:\n")
++                f.writelines(f"    {n};\n" for n in used)
++                f.write("  local: *;\n};\n")
++    if args.json:
++        with open(args.json, "w") as f:
++            json.dump(report, f, indent=1, sort_keys=True)
++    if args.check:
++        with open(args.check) as f:
++            allowed = json.load(f)
++        counts = {"zephyr.elf": len(unused_exports)}
++        counts.update({name: len(obj["unused_exports"]) for name, obj in report["objects"].items()})
++        grew = [
++            f"{n}: {c} unused exports, {allowed[n]} allowed"
++            for n, c in counts.items()
++            if n in allowed and c > allowed[n]
++        ]
++        if grew:
++            print("\n".join(grew), file=sys.stderr)
++            return 1
++    if args.baseline:
++        with open(args.baseline) as f:
++            base = json.load(f)
++        grew = []
++        if len(unused_exports) > len(base["image"]["unused_exports"]):
++            grew.append("zephyr.elf exports")
++        for name, obj in report["objects"].items():
++            old = base["objects"].get(name)
++            if old is not None and len(obj["unused_exports"]) > len(old["unused_exports"]):
++                grew.append(name)
++        if grew:
++            print("unused support grew in: " + ", ".join(grew), file=sys.stderr)
++            return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
