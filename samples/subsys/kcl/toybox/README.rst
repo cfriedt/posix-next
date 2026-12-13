@@ -50,8 +50,8 @@ Requirements
 ************
 
 The image builds on the services of the :zephyr:code-sample:`posix-toybox`
-sample (its ``common.conf``: user-mode processes, the PSE54 and XSI option
-groups, QEMU's user-mode network with its DNS, the descriptor and pipe pools),
+sample (the defaults of its ``Kconfig.common``: user-mode processes, the PSE54 and
+XSI option groups, QEMU's user-mode network with its DNS, the descriptor and pipe pools),
 adding the compatibility layer, the root file system and the pools a Linux
 toybox needs. toybox is built out of tree from the toybox module's checkout,
 with the command set of the same sample (``zephyr/toybox.frag`` in the toybox
