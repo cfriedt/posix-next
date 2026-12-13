@@ -47,6 +47,23 @@ static const uint8_t ldso_image[] __aligned(8) = {
 static const uint8_t ldso_image[1];
 #endif
 
+#ifdef CONFIG_LLEXT_LIBC_SHARED
+/* the C library and the POSIX layer, shared objects the image and the commands need */
+#define LIBC_PATH    "/lib/libc.so"
+#define LIBPOSIX_PATH "/lib/libposix.so"
+static const uint8_t libc_so_image[] __aligned(8) = {
+#include "libc_so.inc"
+};
+static const uint8_t libposix_so_image[] __aligned(8) = {
+#include "libposix_so.inc"
+};
+#else
+#define LIBC_PATH    ""
+#define LIBPOSIX_PATH ""
+static const uint8_t libc_so_image[1];
+static const uint8_t libposix_so_image[1];
+#endif
+
 /* the commands the image provides: each is a /bin symlink to the binary */
 static const char *const toybox_commands[] = {
 #include "toybox_commands.inc"
@@ -358,6 +375,13 @@ int main(void)
 		(void)fs_mkdir("/lib");
 		if (write_file(LDSO_PATH, ldso_image, sizeof(ldso_image)) < 0 ||
 		    chmod(LDSO_PATH, 0755) != 0) {
+			return -1;
+		}
+	}
+	if (IS_ENABLED(CONFIG_LLEXT_LIBC_SHARED)) {
+		(void)fs_mkdir("/lib");
+		if (write_file(LIBC_PATH, libc_so_image, sizeof(libc_so_image)) < 0 ||
+		    write_file(LIBPOSIX_PATH, libposix_so_image, sizeof(libposix_so_image)) < 0) {
 			return -1;
 		}
 	}
