@@ -1,0 +1,248 @@
+diff --git a/lib/libc/picolibc/shared/CMakeLists.txt b/lib/libc/picolibc/shared/CMakeLists.txt
+--- a/lib/libc/picolibc/shared/CMakeLists.txt
++++ b/lib/libc/picolibc/shared/CMakeLists.txt
+@@ -88,7 +88,11 @@ function(add_libc_shared_target target_name)
+   # the image's assertion hooks (zassert_fail()) are not a shared object's: no assertions. The
+   # header is read after the configuration's, where a -U on the command line would not be.
+   target_compile_options(${lib} PRIVATE -include ${LIBC_SHARED_DIR}/noassert.h)
+-  target_link_libraries(${lib} PRIVATE -Wl,--whole-archive ${archive} -Wl,--no-whole-archive gcc)
++  target_link_libraries(${lib} PRIVATE -Wl,--whole-archive ${archive} -Wl,--no-whole-archive)
++  if(NOT CONFIG_LLEXT_EXPORT_SYMBOL_GROUP_COMPILER_RT)
++    target_link_options(${lib} PRIVATE $<TARGET_PROPERTY:linker,lib_include_dir>)
++    target_link_libraries(${lib} PRIVATE $<TARGET_PROPERTY:linker,rt_library>)
++  endif()
+ endfunction()
+ 
+ add_libc_shared_target(libc OUTPUT ${PROJECT_BINARY_DIR}/llext/libc.so)
+diff --git a/subsys/llext/Kconfig b/subsys/llext/Kconfig
+--- a/subsys/llext/Kconfig
++++ b/subsys/llext/Kconfig
+@@ -228,6 +228,7 @@ config LLEXT_LIBC_SHARED
+ 	depends on PICOLIBC && PICOLIBC_USE_MODULE
+ 	depends on ZVFS && FILE_SYSTEM
+ 	select ZVFS_LIBC_FILE
++	select LLEXT_EXPORT_SYMBOL_GROUP_COMPILER_RT if RISCV && !64BIT
+ 	help
+ 	  The export table carries system calls and kernel helpers only. The C
+ 	  library is the shared object /lib/libc.so, the picolibc module's
+@@ -544,6 +545,15 @@ config LLEXT_EXPORT_SYMBOL_GROUP_LIBC
+ 	help
+ 	  Export symbols such as memcpy, memset, strlen.
+ 
++config LLEXT_EXPORT_SYMBOL_GROUP_COMPILER_RT
++	bool "Export compiler run-time helpers"
++	depends on RISCV && !64BIT
++	help
++	  Export the libgcc helpers that 64-bit integer and soft-float
++	  arithmetic compile to on a 32-bit RISC-V target. The target's libgcc
++	  is not position independent, so a shared extension cannot link it
++	  and leaves these calls to the kernel's copies.
++
+ config LLEXT_EXPORT_SYMBOL_GROUP_DEVICE
+ 	bool "Export Zephyr devices"
+ 	help
+diff --git a/subsys/llext/llext_export.c b/subsys/llext/llext_export.c
+--- a/subsys/llext/llext_export.c
++++ b/subsys/llext/llext_export.c
+@@ -57,6 +57,187 @@ EXPORT_GROUP_SYMBOL(LIBC, __aeabi_memclr4);
+ EXPORT_GROUP_SYMBOL(LIBC, __aeabi_memclr8);
+ #endif /* CONFIG_ARM && !CONFIG_CPU_AARCH32_CORTEX_R */
+ 
++#if defined(CONFIG_RISCV) && !defined(CONFIG_64BIT)
++/*
++ * 64-bit integer and soft-float arithmetic on a 32-bit RISC-V target are calls
++ * into libgcc, whose objects are not position independent: a shared extension
++ * leaves them to these.
++ */
++extern void __ashldi3(void);
++extern void __ashrdi3(void);
++extern void __lshrdi3(void);
++extern void __muldi3(void);
++extern void __divdi3(void);
++extern void __moddi3(void);
++extern void __udivdi3(void);
++extern void __umoddi3(void);
++extern void __udivmoddi4(void);
++extern void __cmpdi2(void);
++extern void __ucmpdi2(void);
++extern void __bswapsi2(void);
++extern void __bswapdi2(void);
++extern void __ffssi2(void);
++extern void __ffsdi2(void);
++extern void __clzsi2(void);
++extern void __clzdi2(void);
++extern void __ctzsi2(void);
++extern void __ctzdi2(void);
++extern void __popcountsi2(void);
++extern void __popcountdi2(void);
++extern void __addsf3(void);
++extern void __subsf3(void);
++extern void __mulsf3(void);
++extern void __divsf3(void);
++extern void __negsf2(void);
++extern void __eqsf2(void);
++extern void __nesf2(void);
++extern void __gesf2(void);
++extern void __gtsf2(void);
++extern void __lesf2(void);
++extern void __ltsf2(void);
++extern void __unordsf2(void);
++extern void __fixsfsi(void);
++extern void __fixsfdi(void);
++extern void __fixunssfsi(void);
++extern void __fixunssfdi(void);
++extern void __floatsisf(void);
++extern void __floatdisf(void);
++extern void __floatunsisf(void);
++extern void __floatundisf(void);
++extern void __adddf3(void);
++extern void __subdf3(void);
++extern void __muldf3(void);
++extern void __divdf3(void);
++extern void __negdf2(void);
++extern void __eqdf2(void);
++extern void __nedf2(void);
++extern void __gedf2(void);
++extern void __gtdf2(void);
++extern void __ledf2(void);
++extern void __ltdf2(void);
++extern void __unorddf2(void);
++extern void __fixdfsi(void);
++extern void __fixdfdi(void);
++extern void __fixunsdfsi(void);
++extern void __fixunsdfdi(void);
++extern void __floatsidf(void);
++extern void __floatdidf(void);
++extern void __floatunsidf(void);
++extern void __floatundidf(void);
++extern void __extendsfdf2(void);
++extern void __truncdfsf2(void);
++extern void __extendsftf2(void);
++extern void __extenddftf2(void);
++extern void __trunctfsf2(void);
++extern void __trunctfdf2(void);
++extern void __addtf3(void);
++extern void __subtf3(void);
++extern void __multf3(void);
++extern void __divtf3(void);
++extern void __eqtf2(void);
++extern void __netf2(void);
++extern void __getf2(void);
++extern void __gttf2(void);
++extern void __letf2(void);
++extern void __lttf2(void);
++extern void __fixtfsi(void);
++extern void __fixtfdi(void);
++extern void __floatsitf(void);
++extern void __floatditf(void);
++extern void __floatunsitf(void);
++extern void __floatunditf(void);
++extern float _Complex __mulsc3(float a, float b, float c, float d);
++extern double _Complex __muldc3(double a, double b, double c, double d);
++extern long double _Complex __multc3(long double a, long double b, long double c, long double d);
++
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ashldi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ashrdi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __lshrdi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __muldi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __divdi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __moddi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __udivdi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __umoddi3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __udivmoddi4);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __cmpdi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ucmpdi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __bswapsi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __bswapdi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ffssi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ffsdi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __clzsi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __clzdi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ctzsi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ctzdi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __popcountsi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __popcountdi2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __addsf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __subsf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __mulsf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __divsf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __negsf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __eqsf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __nesf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __gesf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __gtsf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __lesf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ltsf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __unordsf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixsfsi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixsfdi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixunssfsi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixunssfdi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatsisf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatdisf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatunsisf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatundisf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __adddf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __subdf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __muldf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __divdf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __negdf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __eqdf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __nedf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __gedf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __gtdf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ledf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __ltdf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __unorddf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixdfsi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixdfdi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixunsdfsi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixunsdfdi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatsidf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatdidf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatunsidf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatundidf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __extendsfdf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __truncdfsf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __extendsftf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __extenddftf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __trunctfsf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __trunctfdf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __addtf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __subtf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __multf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __divtf3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __eqtf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __netf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __getf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __gttf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __letf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __lttf2);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixtfsi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __fixtfdi);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatsitf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatditf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatunsitf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __floatunditf);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __mulsc3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __muldc3);
++EXPORT_GROUP_SYMBOL(COMPILER_RT, __multc3);
++#endif /* CONFIG_RISCV && !CONFIG_64BIT */
++
+ #if defined(CONFIG_ARM) && defined(CONFIG_THREAD_LOCAL_STORAGE)
+ /* Arm code reads its thread pointer through this EABI function, not a register */
+ extern void __aeabi_read_tp(void);
+diff --git a/tests/subsys/llext/dl/CMakeLists.txt b/tests/subsys/llext/dl/CMakeLists.txt
+--- a/tests/subsys/llext/dl/CMakeLists.txt
++++ b/tests/subsys/llext/dl/CMakeLists.txt
+@@ -106,7 +106,9 @@ execute_process(
+   OUTPUT_VARIABLE hello_libgcc
+   OUTPUT_STRIP_TRAILING_WHITESPACE
+ )
+-target_link_libraries(hello_libc_llext_lib PRIVATE ${hello_libgcc})
++if(NOT CONFIG_LLEXT_EXPORT_SYMBOL_GROUP_COMPILER_RT)
++  target_link_libraries(hello_libc_llext_lib PRIVATE ${hello_libgcc})
++endif()
+ # the build's libc target makes it, in another directory
+ add_dependencies(app libc)
+ set_source_files_properties(${LIBC_SHARED_FILE} PROPERTIES GENERATED TRUE)
