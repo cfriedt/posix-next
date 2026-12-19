@@ -486,6 +486,25 @@ static ALWAYS_INLINE struct sockaddr_in6 *posix_sin6(void *addr)
 )
 
 /**
+ * @brief Compare layout of @ref cmsghdr and @ref net_cmsghdr.
+ *
+ * Ancillary data is passed between a program and the network stack as it is: there is no
+ * conversion. The two headers must therefore be the same object: the same size and alignment,
+ * which the @c NET_CMSG_ macros place and step the objects of a buffer by, the same fields, and
+ * the data where @c NET_CMSG_LEN counts it from.
+ *
+ * @returns @c true when the layouts are identical, otherwise @c false.
+ */
+#define posix_cmsghdr_layout_eq() ( \
+	POSIX_NET_STRUCT_LAYOUT_EQ(struct net_cmsghdr, struct cmsghdr) && \
+	(__alignof__(struct net_cmsghdr) == __alignof__(struct cmsghdr)) && \
+	POSIX_NET_FIELD_LAYOUT_EQ(struct net_cmsghdr, struct cmsghdr, cmsg_len, cmsg_len) && \
+	POSIX_NET_FIELD_LAYOUT_EQ(struct net_cmsghdr, struct cmsghdr, cmsg_level, cmsg_level) && \
+	POSIX_NET_FIELD_LAYOUT_EQ(struct net_cmsghdr, struct cmsghdr, cmsg_type, cmsg_type) && \
+	(offsetof(struct cmsghdr, cmsg_data) == NET_CMSG_LEN(0)) \
+)
+
+/**
  * @brief Convert a POSIX @ref msghdr to a @ref zsock_msghdr.
  *
  * Fast path: when @ref posix_msghdr_layout_eq, @ref posix_sockaddr_in_layout_eq, and
