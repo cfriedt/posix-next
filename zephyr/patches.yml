@@ -7469,3 +7469,36 @@ patches:
       and kptables uintptr_t here too: Zephyr's uint64_t is unsigned long
       long, so on RV64 it is not uintptr_t and the mixed pointers would not
       compile. The SATP debug message prints an unsigned long.
+  - path: zephyr/riscv-mmu-demand-paging.patch
+    sha256sum: e1b45071885056cedc9f68e3deee2ddb780fc04b4bb2502de36f3341eefd5570
+    module: zephyr
+    author: Jisheng Zhang
+    email: jszhang@kernel.org
+    date: 2026-10-13
+    merge-pr: https://github.com/zephyrproject-rtos/zephyr/pull/122430
+    comments: |
+      Cherry-pick of 44caf0b240 "riscv: mmu: add support for on-demand
+      mappings and demand paging" from zephyr#122430, fitted to the
+      posix-next table model: ARCH_HAS_DEMAND_PAGING and
+      ARCH_HAS_DEMAND_MAPPING under RISCV_MMU && !SMP, paged-out PTEs
+      (PTE_SW_PAGED_OUT, PTE_SW_WRITABLE, K_MEM_MAP_UNPAGED), set_pte()
+      counting a paged-out leaf as present, arch_mem_page_in/out(),
+      arch_page_location_get(), arch_page_info_get(), arch_mem_scratch(),
+      the page fault path in z_riscv_fault() and riscv_mmu.h.
+      Not taken: upstream's table model. Domain tables stay memcpy copies
+      with raw parent writes and release_root() (no recursive
+      dec_table_ref(), no reference-counted copy_table()), and the kernel
+      tables are still built at PRE_KERNEL_1 with the default domain
+      patched afterwards (no EARLY arch_mem_prepare(); z_mem_manage_init()
+      runs after PRE_KERNEL_2). Upstream's per-domain leaf copy in
+      arch_mem_map() and its partition add loop are covered by
+      sync_domain_leaves() and map_user_range().
+      Fitted to it: z_riscv_fault() tries the write fault hook before
+      demand paging; the PTE counts of privatized tables, the PTE_USER
+      stamp on kernel text, the user-leaf guard of sync_leaves_range(),
+      restore_kernel_ptes() and unmap_private_pages() treat a paged-out
+      entry as present; map_user_range() carries a paged-out kernel leaf's
+      backing-store token into the domain; arch_mem_unmap() revokes the
+      domain leaves that map the kernel's frame, so a forked domain's
+      private copies survive. Demand paging together with kernel views is
+      not covered: the paging hooks update domain tables only.
