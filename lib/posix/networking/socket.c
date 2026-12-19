@@ -28,6 +28,9 @@ BUILD_ASSERT(MSG_PEEK == ZSOCK_MSG_PEEK);
 BUILD_ASSERT(MSG_TRUNC == ZSOCK_MSG_TRUNC);
 BUILD_ASSERT(MSG_WAITALL == ZSOCK_MSG_WAITALL);
 
+/* ancillary data reaches the network stack unconverted */
+BUILD_ASSERT(posix_cmsghdr_layout_eq());
+
 #ifdef CONFIG_MINIMAL_LIBC
 BUILD_ASSERT(posix_in_addr_layout_eq());
 BUILD_ASSERT(posix_sockaddr_in_layout_eq());

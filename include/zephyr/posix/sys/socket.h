@@ -89,9 +89,10 @@ struct msghdr {
 #if !(defined(_CMSGHDR_DECLARED) || defined(__cmsghdr_defined)) || defined(__DOXYGEN__)
 /** @brief Ancillary data object header. */
 struct cmsghdr {
-	socklen_t cmsg_len;   /**< Number of bytes, including header. */
-	int       cmsg_level; /**< Originating protocol. */
-	int       cmsg_type;  /**< Protocol-specific type. */
+	socklen_t     cmsg_len;    /**< Number of bytes, including header. */
+	int           cmsg_level;  /**< Originating protocol. */
+	int           cmsg_type;   /**< Protocol-specific type. */
+	z_max_align_t cmsg_data[]; /**< Ancillary data, at the alignment of an object. */
 };
 #define _CMSGHDR_DECLARED
 #define __cmsghdr_defined
@@ -102,21 +103,13 @@ struct cmsghdr {
 
 
 /** @brief Pointer to ancillary data payload. */
-#define CMSG_DATA(cmsg) ((unsigned char *)(cmsg) + ROUND_UP(sizeof(struct cmsghdr), sizeof(size_t)))
+#define CMSG_DATA(cmsg) ((unsigned char *)NET_CMSG_DATA(cmsg))
 
 /** @brief Next ancillary data object in a message. */
-#define CMSG_NXTHDR(mhdr, cmsg)                                                        \
-	(((cmsg) == NULL) ? CMSG_FIRSTHDR(mhdr) :                                        \
-	 (((unsigned char *)(cmsg) + ROUND_UP((cmsg)->cmsg_len, sizeof(size_t)) +                     \
-	   ROUND_UP(sizeof(struct cmsghdr), sizeof(size_t)) >                                         \
-	   (unsigned char *)((mhdr)->msg_control) + (mhdr)->msg_controllen) ?            \
-	  NULL :                                                                         \
-	  (struct cmsghdr *)((unsigned char *)(cmsg) + ROUND_UP((cmsg)->cmsg_len, sizeof(size_t)))))
+#define CMSG_NXTHDR(mhdr, cmsg) ((struct cmsghdr *)NET_CMSG_NXTHDR(mhdr, cmsg))
 
 /** @brief First ancillary data object in a message. */
-#define CMSG_FIRSTHDR(mhdr)                                                            \
-	(((mhdr)->msg_controllen >= sizeof(struct cmsghdr) ?                           \
-	  (struct cmsghdr *)((mhdr)->msg_control) : NULL))
+#define CMSG_FIRSTHDR(mhdr) ((struct cmsghdr *)NET_CMSG_FIRSTHDR(mhdr))
 
 #if !(defined(_LINGER_DECLARED) || defined(__linger_defined)) || defined(__DOXYGEN__)
 /** @brief Socket linger option structure. */
