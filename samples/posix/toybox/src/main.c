@@ -224,6 +224,13 @@ static void tour(void)
 	RUN("sh", "-c",
 	    "i=0; while [ $i -lt 20 ]; do x=$(echo $i); [ \"$x\" = \"$i\" ] || break; "
 	    "i=$((i+1)); done; echo cmdsub loop $i");
+#ifdef CONFIG_SAMPLE_TOYBOX_PROC_CONFIG
+	/* a reader that leaves early ends the writer: its next write fails with EPIPE */
+	RUN("sh", "-c", "zcat /proc/config.gz | head -n 5 > /tmp/scratch/config; "
+	    "echo captured $(wc -l < /tmp/scratch/config) lines from /proc/config.gz");
+#endif
+	/* a block in a pipeline is a subshell: its loop runs there, beside three more children */
+	RUN("sh", "-c", "for i in 1 2 3; do echo piped loop $i; done | cat | cat | tail -n 1");
 #endif
 #ifdef CONFIG_USERSPACE
 	/* a user-mode process that faults is killed by the signal; the shell
