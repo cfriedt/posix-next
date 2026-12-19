@@ -1,0 +1,444 @@
+diff --git a/arch/riscv/core/mmu.c b/arch/riscv/core/mmu.c
+index 0339db8746e..065380c18cb 100644
+--- a/arch/riscv/core/mmu.c
++++ b/arch/riscv/core/mmu.c
+@@ -1423,63 +1423,82 @@ static pte_t partition_attr_to_pte(k_mem_partition_attr_t attr)
+ 	return pte;
+ }
+ 
+-/* Each L1 table entry maps 2^RISCV_PGLEVEL_SHIFT(1) bytes */
+-#define L1_MAP_SIZE BIT(RISCV_PGLEVEL_SHIFT(1))
+-
+-#if PGTABLE_LEVELS == 2
+ /*
+- * Sv32 has one root entry per 4 MB and the next level contains leaf PTEs.
+- * Kernel text can span root entries, so make a private leaf table for each
+- * part of the ROM region before granting user access to its text pages.
++ * Point @a parent[@a idx] at a private copy of the table it shares, PTE count
++ * included. Must hold xlat_lock.
+  */
+-static int domain_privatize_kernel_text(pte_t *domain_root)
++static pte_t *privatize_table(pte_t *parent, unsigned int idx)
+ {
+-	extern char __rom_region_start[];
+-	extern char __text_region_start[];
+-	extern char __rom_region_end[];
+-
+-	const uintptr_t rom_start = ROUND_DOWN((uintptr_t)__rom_region_start, PAGE_SIZE);
+-	const uintptr_t text_start = (uintptr_t)__text_region_start;
+-	const uintptr_t rom_end = ROUND_UP((uintptr_t)__rom_region_end, PAGE_SIZE);
+-	const uintptr_t root_size = BIT(RISCV_PGLEVEL_SHIFT(0));
+-	uintptr_t chunk;
+-
+-	for (chunk = ROUND_DOWN(rom_start, root_size); chunk < rom_end;
+-	     chunk += root_size) {
+-		unsigned int root_idx = VPN(chunk, 0);
+-		pte_t root_pte = domain_root[root_idx];
+-		pte_t *private_l1;
++	pte_t *table = new_table();
+ 
+-		if (!pte_is_table(root_pte)) {
+-			continue;
++	if (table == NULL) {
++		return NULL;
++	}
++	inc_table_ref(table);
++	memcpy(table, (void *)pte_to_phys(parent[idx]), PAGE_SIZE);
++	for (unsigned int i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
++		if (pte_is_occupied(table[i])) {
++			adjust_table_usage(table, 1);
+ 		}
++	}
++	/* Raw write: intermediate domain tables are not set_pte()-tracked. */
++	parent[idx] = pte_create((uintptr_t)table, PTE_TYPE_TABLE);
+ 
+-		private_l1 = new_table();
+-		inc_table_ref(private_l1);
+-		memcpy(private_l1, (void *)pte_to_phys(root_pte), PAGE_SIZE);
+-		domain_root[root_idx] = pte_create((uintptr_t)private_l1, PTE_TYPE_TABLE);
++	return table;
++}
+ 
+-		for (unsigned int i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-			uintptr_t page_va = chunk + ((uintptr_t)i << PAGE_SIZE_SHIFT);
+-			pte_t pte = private_l1[i];
++/*
++ * Replace the tables under @a table (level @a lv, mapping from @a base) that
++ * lead to the leaves of [text_start, rom_end) with private copies, and set
++ * (@a user) or clear PTE_USER on those leaves, paged-out ones included. The
++ * kernel image may span several entries at every level: a root entry maps
++ * 4 MiB on Sv32.
++ *
++ * Must be called with xlat_lock held.
++ */
++static int privatize_text(pte_t *table, int lv, uintptr_t base, uintptr_t text_start,
++			  uintptr_t rom_end, bool user)
++{
++	const uintptr_t span = BIT(RISCV_PGLEVEL_SHIFT(lv));
+ 
+-			if (!pte_is_occupied(pte)) {
+-				continue;
+-			}
++	for (unsigned int i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
++		const uintptr_t va = base + ((uintptr_t)i << RISCV_PGLEVEL_SHIFT(lv));
++		const pte_t pte = table[i];
++		pte_t *next;
++		int ret;
+ 
+-			adjust_table_usage(private_l1, 1);
+-			if (pte_is_leaf(pte) && page_va >= text_start && page_va < rom_end) {
+-				private_l1[i] = pte | PTE_USER;
++		if (va >= rom_end) {
++			break;
++		}
++		if (va + (span - 1U) < text_start) {
++			continue;
++		}
++		if (lv == PGTABLE_LEVELS - 1) {
++			if (pte_is_occupied(pte) && pte_is_leaf(pte) && (va >= text_start)) {
++				table[i] = user ? (pte | PTE_USER) : (pte & ~(pte_t)PTE_USER);
+ 			}
++			continue;
++		}
++		if (!pte_is_table(pte)) {
++			continue;
++		}
++
++		next = privatize_table(table, i);
++		if (next == NULL) {
++			return -ENOMEM;
++		}
++		ret = privatize_text(next, lv + 1, va, text_start, rom_end, user);
++		if (ret != 0) {
++			return ret;
+ 		}
+ 	}
+ 
+ 	return 0;
+ }
+-#else
++
+ /*
+- * Privatize the L1/L2 page tables that cover the kernel .text/.rodata
+- * region for a domain page table, then add PTE_USER to pages in
++ * Privatize the tables that cover the kernel .text/.rodata region for a
++ * domain page table, then add PTE_USER to pages in
+  * [__text_region_start, __rom_region_end) so that user mode can execute
+  * kernel text (z_thread_entry, syscall stubs, etc.).
+  *
+@@ -1487,144 +1506,18 @@ static int domain_privatize_kernel_text(pte_t *domain_root)
+  * PTE_USER=0 so that S-mode can fetch instructions from them while the
+  * domain SATP is active - this is required during SATP switch at trap
+  * exit / arch_user_mode_enter just before SRET.
++ *
++ * Every other table stays the kernel's: a mapping the domain makes there
++ * privatizes it first (ensure_private_tables()).
+  */
+ static int domain_privatize_kernel_text(pte_t *domain_root)
+ {
+-	extern char __rom_region_start[];
+ 	extern char __text_region_start[];
+ 	extern char __rom_region_end[];
+ 
+-	const uintptr_t rom_start = ROUND_DOWN((uintptr_t)__rom_region_start, PAGE_SIZE);
+-	const uintptr_t text_start = (uintptr_t)__text_region_start;
+-	const uintptr_t rom_end = ROUND_UP((uintptr_t)__rom_region_end, PAGE_SIZE);
+-	const unsigned int l0_idx = VPN(rom_start, 0);
+-	pte_t *private_l1;
+-	pte_t l0_pte;
+-	uintptr_t l1_base = 0;
+-
+-	l0_pte = domain_root[l0_idx];
+-	if (!pte_is_valid(l0_pte) || pte_is_leaf(l0_pte)) {
+-		/* No intermediate table for kernel ROM - nothing to privatize. */
+-		return 0;
+-	}
+-
+-	/*
+-	 * Create a private copy of the L1 table so modifications to domain
+-	 * leaf PTEs do not affect the kernel page tables (which share the
+-	 * same L1 via the root-table memcpy in arch_mem_domain_init).
+-	 */
+-	private_l1 = new_table();
+-	if (!private_l1) {
+-		return -ENOMEM;
+-	}
+-	inc_table_ref(private_l1);
+-	memcpy(private_l1, (void *)pte_to_phys(l0_pte), PAGE_SIZE);
+-	domain_root[l0_idx] = pte_create((uintptr_t)private_l1, PTE_TYPE_TABLE);
+-
+-	/*
+-	 * Privatize the L2 tables that intersect [text_start, rom_end) and
+-	 * stamp PTE_USER on their leaf entries, so that user threads can
+-	 * execute kernel text (z_thread_entry, syscall stubs, etc.) while the
+-	 * domain SATP is active. Every other table stays the kernel's: a
+-	 * mapping the domain makes there privatizes it first
+-	 * (ensure_private_tables()), and a kernel mapping made later needs no
+-	 * mirroring into a table the domain shares.
+-	 */
+-	for (unsigned int l1_idx = 0; l1_idx < RISCV_PGTABLE_ENTRIES; l1_idx++) {
+-		pte_t l1_pte = private_l1[l1_idx];
+-		pte_t *private_l2;
+-		unsigned int i;
+-
+-		l1_base = ((uintptr_t)l0_idx << RISCV_PGLEVEL_SHIFT(0)) |
+-			  ((uintptr_t)l1_idx << RISCV_PGLEVEL_SHIFT(1));
+-		if (!pte_is_valid(l1_pte) || pte_is_leaf(l1_pte) || (l1_base >= rom_end) ||
+-		    (l1_base + L1_MAP_SIZE <= text_start)) {
+-			continue;
+-		}
+-
+-		private_l2 = new_table();
+-		if (!private_l2) {
+-			return -ENOMEM;
+-		}
+-		inc_table_ref(private_l2);
+-		memcpy(private_l2, (void *)pte_to_phys(l1_pte), PAGE_SIZE);
+-		private_l1[l1_idx] = pte_create((uintptr_t)private_l2, PTE_TYPE_TABLE);
+-
+-		/*
+-		 * Initialize the PTE count to match the entries we copied
+-		 * so that dec_pte_count() stays balanced when partitions
+-		 * are unmapped later.
+-		 */
+-		for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-			if (pte_is_occupied(private_l2[i])) {
+-				adjust_table_usage(private_l2, 1);
+-			}
+-		}
+-
+-
+-#if PGTABLE_LEVELS == 4
+-		/*
+-		 * Sv48: L2 entries are still intermediate nodes (VPN[1]).
+-		 * Descend one more level: privatise each L2→L3 table and
+-		 * stamp PTE_USER on the L3 leaf PTEs that cover kernel text.
+-		 */
+-		for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-			pte_t l2_pte = private_l2[i];
+-			pte_t *private_l3;
+-			unsigned int j;
+-			uintptr_t l2_base = l1_base | ((uintptr_t)i << RISCV_PGLEVEL_SHIFT(2));
+-
+-			if (!pte_is_valid(l2_pte) || pte_is_leaf(l2_pte) || (l2_base >= rom_end) ||
+-			    (l2_base + BIT(RISCV_PGLEVEL_SHIFT(2)) <= text_start)) {
+-				continue;
+-			}
+-
+-			private_l3 = new_table();
+-			if (!private_l3) {
+-				return -ENOMEM;
+-			}
+-			inc_table_ref(private_l3);
+-			memcpy(private_l3, (void *)pte_to_phys(l2_pte), PAGE_SIZE);
+-			private_l2[i] = pte_create((uintptr_t)private_l3, PTE_TYPE_TABLE);
+-
+-			for (j = 0; j < RISCV_PGTABLE_ENTRIES; j++) {
+-				if (pte_is_occupied(private_l3[j])) {
+-					adjust_table_usage(private_l3, 1);
+-				}
+-			}
+-
+-			for (j = 0; j < RISCV_PGTABLE_ENTRIES; j++) {
+-				uintptr_t page_va =
+-					l2_base + ((uintptr_t)j << PAGE_SIZE_SHIFT);
+-				pte_t pte = private_l3[j];
+-
+-				if (!pte_is_occupied(pte) || !pte_is_leaf(pte)) {
+-					continue;
+-				}
+-				if (page_va >= text_start && page_va < rom_end) {
+-					private_l3[j] = pte | PTE_USER;
+-				}
+-			}
+-		}
+-#else
+-		/* Sv39: L2 entries are leaf PTEs - stamp PTE_USER directly. */
+-		for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-			uintptr_t page_va = l1_base + ((uintptr_t)i << PAGE_SIZE_SHIFT);
+-			pte_t pte = private_l2[i];
+-
+-			if (!pte_is_occupied(pte) || !pte_is_leaf(pte)) {
+-				continue;
+-			}
+-			if (page_va >= text_start && page_va < rom_end) {
+-				private_l2[i] = pte | PTE_USER;
+-			}
+-		}
+-#endif
+-	}
+-
+-	return 0;
++	return privatize_text(domain_root, 0, 0, (uintptr_t)__text_region_start,
++			      ROUND_UP((uintptr_t)__rom_region_end, PAGE_SIZE), true);
+ }
+-#endif /* PGTABLE_LEVELS == 2 */
+ 
+ /*
+  * Copy the kernel's table entries covering [va, end) that @a d_tbl lacks, down
+@@ -1846,7 +1739,6 @@ static int ensure_private_tables(pte_t *domain_root, uintptr_t va, size_t size)
+ 			unsigned int idx = VPN(cur, lv);
+ 			pte_t d_pte = d_tbl[idx];
+ 			pte_t *d_next, *k_next = NULL;
+-			unsigned int i;
+ 
+ 			if (!pte_is_valid(d_pte) || !pte_is_table(d_pte)) {
+ 				break;
+@@ -1863,23 +1755,10 @@ static int ensure_private_tables(pte_t *domain_root, uintptr_t va, size_t size)
+ 
+ 			/* If domain shares this table with the kernel, privatize it. */
+ 			if (k_next != NULL && d_next == k_next) {
+-				pte_t *priv = new_table();
+-
+-				if (!priv) {
++				d_next = privatize_table(d_tbl, idx);
++				if (d_next == NULL) {
+ 					return -ENOMEM;
+ 				}
+-				inc_table_ref(priv);
+-				memcpy(priv, k_next, PAGE_SIZE);
+-				for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-					if (pte_is_occupied(priv[i])) {
+-						adjust_table_usage(priv, 1);
+-					}
+-				}
+-				/* Raw write: intermediate domain tables are
+-				 * not set_pte()-tracked.
+-				 */
+-				d_tbl[idx] = pte_create((uintptr_t)priv, PTE_TYPE_TABLE);
+-				d_next = priv;
+ 			}
+ 
+ 			d_tbl = d_next;
+@@ -1890,47 +1769,10 @@ static int ensure_private_tables(pte_t *domain_root, uintptr_t va, size_t size)
+ }
+ 
+ #ifdef CONFIG_RISCV_MMU_KERNEL_VIEW
+-/* A private copy of a page table, PTE count included. Must hold xlat_lock. */
+-static pte_t *copy_table(const pte_t *src)
+-{
+-	pte_t *table = new_table();
+-	unsigned int i;
+-
+-	if (table == NULL) {
+-		return NULL;
+-	}
+-	inc_table_ref(table);
+-	memcpy(table, src, PAGE_SIZE);
+-	for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-		if (pte_is_occupied(table[i])) {
+-			adjust_table_usage(table, 1);
+-		}
+-	}
+-
+-	return table;
+-}
+-
+-/* Clear PTE_USER on the leaves of @table in [text_start, rom_end). */
+-static void clear_user_text(pte_t *table, uintptr_t base, uintptr_t text_start,
+-			    uintptr_t rom_end)
+-{
+-	unsigned int i;
+-
+-	for (i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-		uintptr_t page_va = base + ((uintptr_t)i << PAGE_SIZE_SHIFT);
+-		pte_t pte = table[i];
+-
+-		if (pte_is_occupied(pte) && pte_is_leaf(pte) && (page_va >= text_start) &&
+-		    (page_va < rom_end)) {
+-			table[i] = pte & ~((pte_t)PTE_USER);
+-		}
+-	}
+-}
+-
+ /*
+  * Build the kernel's view of a domain whose memory diverges from the
+  * kernel's own (a forking child): the domain's own tables, except that the
+- * leaf tables covering kernel text are copied so PTE_USER can stay clear
++ * tables leading to kernel text are copied so PTE_USER can stay clear
+  * there (S-mode cannot execute a user page).  Everything else is shared
+  * with the user view, so the diverged leaves z_mem_domain_clone_remap()
+  * installs are seen by both.  Threads of the domain trap into this view
+@@ -1941,18 +1783,10 @@ static void clear_user_text(pte_t *table, uintptr_t base, uintptr_t text_start,
+  */
+ static int kernel_view_init(struct k_mem_domain *domain)
+ {
+-	extern char __rom_region_start[];
+ 	extern char __text_region_start[];
+ 	extern char __rom_region_end[];
+-
+-	const uintptr_t rom_start = ROUND_DOWN((uintptr_t)__rom_region_start, PAGE_SIZE);
+-	const uintptr_t text_start = (uintptr_t)__text_region_start;
+-	const uintptr_t rom_end = ROUND_UP((uintptr_t)__rom_region_end, PAGE_SIZE);
+-	const unsigned int l0_idx = VPN(rom_start, 0);
+ 	pte_t *root;
+-	pte_t *l1;
+-	pte_t l0_pte;
+-	unsigned int l1_idx;
++	int ret;
+ 
+ 	root = new_table();
+ 	if (root == NULL) {
+@@ -1961,58 +1795,12 @@ static int kernel_view_init(struct k_mem_domain *domain)
+ 	inc_table_ref(root);
+ 	memcpy(root, domain->arch.ptables, PAGE_SIZE);
+ 
+-	l0_pte = root[l0_idx];
+-	if (!pte_is_valid(l0_pte) || !pte_is_table(l0_pte)) {
+-		goto done;
+-	}
+-
+-	l1 = copy_table((pte_t *)pte_to_phys(l0_pte));
+-	if (l1 == NULL) {
+-		return -ENOMEM;
+-	}
+-	root[l0_idx] = pte_create((uintptr_t)l1, PTE_TYPE_TABLE);
+-
+-	for (l1_idx = 0; l1_idx < RISCV_PGTABLE_ENTRIES; l1_idx++) {
+-		pte_t l1_pte = l1[l1_idx];
+-		uintptr_t l1_base = ((uintptr_t)l0_idx << RISCV_PGLEVEL_SHIFT(0)) |
+-				    ((uintptr_t)l1_idx << RISCV_PGLEVEL_SHIFT(1));
+-		pte_t *l2;
+-
+-		if (!pte_is_valid(l1_pte) || pte_is_leaf(l1_pte) || (l1_base >= rom_end) ||
+-		    (l1_base + L1_MAP_SIZE <= text_start)) {
+-			continue;
+-		}
+-
+-		l2 = copy_table((pte_t *)pte_to_phys(l1_pte));
+-		if (l2 == NULL) {
+-			return -ENOMEM;
+-		}
+-		l1[l1_idx] = pte_create((uintptr_t)l2, PTE_TYPE_TABLE);
+-
+-#if PGTABLE_LEVELS == 4
+-		for (unsigned int i = 0; i < RISCV_PGTABLE_ENTRIES; i++) {
+-			pte_t l2_pte = l2[i];
+-			uintptr_t l2_base = l1_base | ((uintptr_t)i << RISCV_PGLEVEL_SHIFT(2));
+-			pte_t *l3;
+-
+-			if (!pte_is_valid(l2_pte) || pte_is_leaf(l2_pte) || (l2_base >= rom_end) ||
+-			    (l2_base + BIT(RISCV_PGLEVEL_SHIFT(2)) <= text_start)) {
+-				continue;
+-			}
+-
+-			l3 = copy_table((pte_t *)pte_to_phys(l2_pte));
+-			if (l3 == NULL) {
+-				return -ENOMEM;
+-			}
+-			l2[i] = pte_create((uintptr_t)l3, PTE_TYPE_TABLE);
+-			clear_user_text(l3, l2_base, text_start, rom_end);
+-		}
+-#else
+-		clear_user_text(l2, l1_base, text_start, rom_end);
+-#endif
++	ret = privatize_text(root, 0, 0, (uintptr_t)__text_region_start,
++			     ROUND_UP((uintptr_t)__rom_region_end, PAGE_SIZE), false);
++	if (ret != 0) {
++		return ret;
+ 	}
+ 
+-done:
+ 	domain->arch.kptables = root;
+ 	domain->arch.kasid = alloc_asid();
+ 
