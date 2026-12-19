@@ -1,0 +1,155 @@
+diff --git a/boards/qemu/riscv32/board.cmake b/boards/qemu/riscv32/board.cmake
+index a510c6bee91..f84f7b0ca4d 100644
+--- a/boards/qemu/riscv32/board.cmake
++++ b/boards/qemu/riscv32/board.cmake
+@@ -8,6 +8,11 @@ include(${ZEPHYR_BASE}/boards/common/qemu_riscv.board.cmake)
+ qemu_riscv_cpu_from_dt(qemu_riscv_cpu)
+ qemu_riscv_binary_suffix(QEMU_BINARY_SUFFIX)
+ 
++if(CONFIG_RISCV_S_MODE)
++  # rv32i is a QEMU "bare" model: mmu= is off unless requested.
++  string(APPEND qemu_riscv_cpu ",s=on,u=on,pmp=on,priv_spec=v1.12.0,mmu=on,sv32=on")
++endif()
++
+ set(QEMU_CPU_TYPE "${qemu_riscv_cpu}")
+ 
+ if(CONFIG_RISCV_APLIC_MSI)
+diff --git a/boards/qemu/riscv32/board.yml b/boards/qemu/riscv32/board.yml
+index 51f9574d99f..f7654871498 100644
+--- a/boards/qemu/riscv32/board.yml
++++ b/boards/qemu/riscv32/board.yml
+@@ -6,6 +6,7 @@ board:
+     - name: qemu_virt_riscv32
+       variants:
+         - name: smp
++        - name: sv32
+         - name: aia-imsic
+           variants:
+             - name: smp
+diff --git a/boards/qemu/riscv32/doc/index.rst b/boards/qemu/riscv32/doc/index.rst
+index c2823c0467f..45cfc409023 100644
+--- a/boards/qemu/riscv32/doc/index.rst
++++ b/boards/qemu/riscv32/doc/index.rst
+@@ -5,6 +5,10 @@ Overview
+ 
+ The RISCV32 QEMU board configuration is used to emulate the RISCV32 architecture.
+ 
++The ``qemu_riscv32/qemu_virt_riscv32/sv32`` variant runs Zephyr in supervisor
++mode with the Sv32 MMU (:kconfig:option:`CONFIG_RISCV_MMU_SV32`) in place of
++PMP-based memory protection.
++
+ ELF Loading Convention
+ ***********************
+ 
+diff --git a/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32.dts b/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32.dts
+new file mode 100644
+index 00000000000..b1ac0e8388a
+--- /dev/null
++++ b/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32.dts
+@@ -0,0 +1,29 @@
++/*
++ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++/dts-v1/;
++
++#include <qemu/virt-riscv32.dtsi>
++#include <qemu/virt-riscv-plic.dtsi>
++#include <qemu/virt-riscv-virtio-net.dtsi>
++
++/ {
++	chosen {
++		zephyr,console = &uart0;
++		zephyr,shell-uart = &uart0;
++		zephyr,sram = &ram0;
++	};
++};
++
++&{/cpus} {
++	riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicsr", "zifencei", "zicntr",
++			       "zkr";
++	riscv,privilege-modes = "m", "s", "u";
++	mmu-type = "riscv,sv32";
++};
++
++&uart0 {
++	status = "okay";
++};
+diff --git a/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32.yaml b/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32.yaml
+new file mode 100644
+index 00000000000..2e80769e978
+--- /dev/null
++++ b/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32.yaml
+@@ -0,0 +1,15 @@
++identifier: qemu_riscv32/qemu_virt_riscv32/sv32
++name: QEMU Emulation for RISC-V 32-bit Sv32 MMU
++type: qemu
++simulation:
++  - name: qemu
++arch: riscv
++toolchain:
++  - zephyr
++supported:
++  - netif:eth
++ram: 262144
++flash: 32768
++testing:
++  ignore_tags:
++    - bluetooth
+diff --git a/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32_defconfig b/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32_defconfig
+new file mode 100644
+index 00000000000..9b9ad2a0c45
+--- /dev/null
++++ b/boards/qemu/riscv32/qemu_riscv32_qemu_virt_riscv32_sv32_defconfig
+@@ -0,0 +1,7 @@
++CONFIG_CONSOLE=y
++CONFIG_SERIAL=y
++CONFIG_UART_CONSOLE=y
++CONFIG_STACK_SENTINEL=y
++CONFIG_XIP=n
++CONFIG_RISCV_S_MODE=y
++CONFIG_SHELL_BACKEND_SERIAL_INTERRUPT_DRIVEN=n
+diff --git a/doc/hardware/arch/risc-v.rst b/doc/hardware/arch/risc-v.rst
+index ccb8493e0bd..6533fbbdc82 100644
+--- a/doc/hardware/arch/risc-v.rst
++++ b/doc/hardware/arch/risc-v.rst
+@@ -110,6 +110,8 @@ When :kconfig:option:`CONFIG_RISCV_MMU` is enabled (requires
+ :kconfig:option:`CONFIG_RISCV_S_MODE`), Zephyr uses hardware page-table
+ address translation.  The following virtual addressing modes are supported:
+ 
++- **Sv32** (:kconfig:option:`CONFIG_RISCV_MMU_SV32`): 32-bit virtual
++  addresses, 2-level page tables.  The mode of 32-bit targets.
+ - **Sv39** (:kconfig:option:`CONFIG_RISCV_MMU_SV39`): 39-bit virtual
+   addresses, 3-level page tables.  Suitable for most 64-bit embedded
+   targets.
+@@ -117,10 +119,13 @@ address translation.  The following virtual addressing modes are supported:
+   addresses, 4-level page tables.  For platforms requiring a larger
+   virtual address space.
+ 
++Sv39 and Sv48 require a 64-bit target.
++
+ The addressing mode is selected automatically from devicetree: it is derived
+ from the ``mmu-type`` property of the RISC-V CPU node(s) (for example
+-``mmu-type = "riscv,sv39"`` or ``"riscv,sv48"``), which selects the matching
+-:kconfig:option:`CONFIG_RISCV_MMU_SV39` / :kconfig:option:`CONFIG_RISCV_MMU_SV48`
++``mmu-type = "riscv,sv32"``, ``"riscv,sv39"`` or ``"riscv,sv48"``), which
++selects the matching :kconfig:option:`CONFIG_RISCV_MMU_SV32`,
++:kconfig:option:`CONFIG_RISCV_MMU_SV39` or :kconfig:option:`CONFIG_RISCV_MMU_SV48`
+ option.  :kconfig:option:`CONFIG_RISCV_MMU` itself is only available when every
+ enabled hart declares an ``mmu-type`` other than ``riscv,none``.
+ 
+diff --git a/tests/arch/riscv/mmu/tests.yaml b/tests/arch/riscv/mmu/tests.yaml
+index c001bbf19eb..1020c6da63e 100644
+--- a/tests/arch/riscv/mmu/tests.yaml
++++ b/tests/arch/riscv/mmu/tests.yaml
+@@ -11,3 +11,9 @@ tests:
+     tags:
+       - riscv
+       - mmu
++  arch.riscv.mmu.sv32:
++    platform_allow:
++      - qemu_riscv32/qemu_virt_riscv32/sv32
++    tags:
++      - riscv
++      - mmu
