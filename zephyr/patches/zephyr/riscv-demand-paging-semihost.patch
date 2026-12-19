@@ -1,0 +1,68 @@
+diff --git a/include/zephyr/arch/riscv/common/linker.ld b/include/zephyr/arch/riscv/common/linker.ld
+index 2183021c194..cb5c8d2028b 100644
+--- a/include/zephyr/arch/riscv/common/linker.ld
++++ b/include/zephyr/arch/riscv/common/linker.ld
+@@ -459,10 +459,43 @@ GROUP_END(DTCM)
+  */
+ #include <snippets-sections.ld>
+ 
++#ifdef CONFIG_MMU
++#define LAST_RAM_ALIGN . = ALIGN(CONFIG_MMU_PAGE_SIZE);
++#else
+ #define LAST_RAM_ALIGN MPU_MIN_SIZE_ALIGN
++#endif
+ 
+ #include <zephyr/linker/ram-end.ld>
+ 
++#ifdef CONFIG_LINKER_USE_ONDEMAND_SECTION
++    /*
++     * Keep these sections outside z_mapped_start..z_mapped_end so their
++     * pages are not pinned as part of the resident kernel image. The
++     * backing store must preserve their load-image contents independently
++     * of the RAM frames that may initially contain them.
++     */
++    SECTION_PROLOGUE(.ondemand_text,,ALIGN(CONFIG_MMU_PAGE_SIZE))
++    {
++	lnkr_ondemand_start = .;
++	lnkr_ondemand_text_start = .;
++	KEEP(*(.ondemand_text .ondemand_text.*))
++	. = ALIGN(CONFIG_MMU_PAGE_SIZE);
++	lnkr_ondemand_text_end = .;
++    } GROUP_DATA_LINK_IN(RAMABLE_REGION, ROMABLE_REGION)
++    lnkr_ondemand_text_size = ABSOLUTE(SIZEOF(.ondemand_text));
++    lnkr_ondemand_load_start = LOADADDR(.ondemand_text);
++
++    SECTION_PROLOGUE(.ondemand_rodata,,ALIGN(CONFIG_MMU_PAGE_SIZE))
++    {
++	lnkr_ondemand_rodata_start = .;
++	KEEP(*(.ondemand_rodata .ondemand_rodata.*))
++	. = ALIGN(CONFIG_MMU_PAGE_SIZE);
++	lnkr_ondemand_rodata_end = .;
++	lnkr_ondemand_end = .;
++    } GROUP_DATA_LINK_IN(RAMABLE_REGION, ROMABLE_REGION)
++    lnkr_ondemand_rodata_size = ABSOLUTE(SIZEOF(.ondemand_rodata));
++#endif
++
+     GROUP_END(RAMABLE_REGION)
+ 
+ #include <zephyr/linker/debug-sections.ld>
+diff --git a/subsys/mem_mgmt/demand_paging/backing_store/backing_store_ondemand_semihost.c b/subsys/mem_mgmt/demand_paging/backing_store/backing_store_ondemand_semihost.c
+index 26095e4b628..0ec154b9a62 100644
+--- a/subsys/mem_mgmt/demand_paging/backing_store/backing_store_ondemand_semihost.c
++++ b/subsys/mem_mgmt/demand_paging/backing_store/backing_store_ondemand_semihost.c
+@@ -57,8 +57,14 @@ void k_mem_paging_backing_store_page_finalize(struct k_mem_page_frame *pf,
+ int k_mem_paging_backing_store_location_query(void *addr, uintptr_t *location)
+ {
+ 	uintptr_t offset = (uintptr_t)addr - (uintptr_t)lnkr_ondemand_start;
++	/* RISC-V includes reset and exception sections before .text in the binary. */
++#ifdef CONFIG_RISCV
++	uintptr_t image_start = (uintptr_t)__rom_region_start;
++#else
++	uintptr_t image_start = (uintptr_t)__text_region_start;
++#endif
+ 	uintptr_t file_offset = (uintptr_t)lnkr_ondemand_load_start
+-				- (uintptr_t)__text_region_start + offset;
++				- image_start + offset;
+ 
+ 	__ASSERT(file_offset % CONFIG_MMU_PAGE_SIZE == 0, "file_offset = %#lx", file_offset);
+ 	*location = file_offset;
