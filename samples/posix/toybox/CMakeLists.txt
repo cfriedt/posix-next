@@ -75,11 +75,27 @@ generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/fault.llext
   ${ZEPHYR_BINARY_DIR}/include/generated/fault_ext.inc
 )
 
+# and one that lists the shared objects a program needs, and where the loader finds them
+add_llext_target(ldd_ext
+  OUTPUT  ${PROJECT_BINARY_DIR}/llext/ldd.llext
+  SOURCES ${PROJECT_SOURCE_DIR}/src/ldd_ext.c
+  TYPE    SHARED
+  ${interp}
+  ${fault_needed}
+)
+llext_compile_options(ldd_ext
+  -U_POSIX_C_SOURCE -D_POSIX_C_SOURCE=200809L
+  -U_XOPEN_SOURCE -D_XOPEN_SOURCE=700
+)
+generate_inc_file_for_target(app ${PROJECT_BINARY_DIR}/llext/ldd.llext
+  ${ZEPHYR_BINARY_DIR}/include/generated/ldd_ext.inc
+)
+
 # the shared libraries stripped to what this root file system calls, on demand (west build -t
 # prune): the programs first, then libposix.so by what they import, then libc.so by what they and
 # the pruned libposix.so import; and a check that no unused export grew, for CI
 if(CONFIG_LLEXT_LIBC_SHARED)
-  llext_prune_exports(APP toybox_llext fault_ext LIBS libposix libc)
+  llext_prune_exports(APP toybox_llext fault_ext ldd_ext LIBS libposix libc)
 endif()
 if(CONFIG_SAMPLE_TOYBOX_UNUSED_CHECK)
   llext_unused_check(COUNTS ${CMAKE_CURRENT_SOURCE_DIR}/unused-exports.json)

@@ -20,6 +20,7 @@
 
 #define TOYBOX_PATH "/bin/toybox"
 #define FAULT_PATH "/bin/fault"
+#define LDD_PATH "/bin/ldd"
 
 static struct fs_mount_t root_mnt = {
 	.type = FS_EXT2,
@@ -34,6 +35,11 @@ static const uint8_t toybox_image[] __aligned(8) = {
 /* a command of our own: a process that takes a CPU fault */
 static const uint8_t fault_image[] __aligned(8) = {
 #include "fault_ext.inc"
+};
+
+/* and one that lists the shared objects a program needs */
+static const uint8_t ldd_image[] __aligned(8) = {
+#include "ldd_ext.inc"
 };
 
 #ifdef CONFIG_SAMPLE_TOYBOX_DYNAMIC
@@ -364,7 +370,8 @@ int main(void)
 	    write_file("/etc/hosts", hosts, strlen(hosts)) < 0 ||
 	    write_file("/etc/resolv.conf", resolv_conf, strlen(resolv_conf)) < 0 ||
 	    write_file(TOYBOX_PATH, toybox_image, sizeof(toybox_image)) < 0 ||
-	    write_file(FAULT_PATH, fault_image, sizeof(fault_image)) < 0) {
+	    write_file(FAULT_PATH, fault_image, sizeof(fault_image)) < 0 ||
+	    write_file(LDD_PATH, ldd_image, sizeof(ldd_image)) < 0) {
 		return -1;
 	}
 	if (IS_ENABLED(CONFIG_SAMPLE_TOYBOX_PROC_CONFIG)) {
@@ -390,7 +397,8 @@ int main(void)
 		}
 	}
 	/* a file created by the file system API has no execute permission */
-	if (chmod(TOYBOX_PATH, 0755) != 0 || chmod(FAULT_PATH, 0755) != 0) {
+	if (chmod(TOYBOX_PATH, 0755) != 0 || chmod(FAULT_PATH, 0755) != 0 ||
+	    chmod(LDD_PATH, 0755) != 0) {
 		printf("chmod failed: %d\n", errno);
 		return -1;
 	}

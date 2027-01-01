@@ -54,11 +54,20 @@ leads the console's foreground process group, so Ctrl-C interrupts the command i
 With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_LIBC_SHARED` (the ``libc`` scenarios) the C library
 and the POSIX layer are shared objects of their own, ``/lib/libc.so`` and ``/lib/libposix.so``,
 that toybox names in ``DT_NEEDED`` and every process maps like the image, so the kernel exports
-system calls and kernel helpers only. A build is a closed world, so what toybox and ``fault`` do
-not import from the two libraries is dead weight: ``west build -t prune`` relinks the libraries
-down to the names their users import and rebuilds the image on the result, printing the sizes
-before and after (``scripts/build/llext_unused_support.py`` in the Zephyr tree, which also
-reports the unused exports and system calls of any build directory). With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_EXPORT_ALLOW`, on by default
+system calls and kernel helpers only. ``/bin/ldd``, a second small image, lists the shared
+objects a program needs and where the loader finds each on
+:kconfig:option:`CONFIG_LLEXT_DL_LIBRARY_PATH`, without running the program:
+
+.. code-block:: console
+
+   $ ldd /bin/toybox
+           libposix.so => /lib/libposix.so
+           libc.so => /lib/libc.so
+
+A build is a closed world, so what toybox, ``fault`` and ``ldd`` do not import from the two
+libraries is dead weight: ``west build -t prune`` relinks the libraries down to the names their
+users import and rebuilds the image on the result, printing the sizes before and after
+(``scripts/build/llext_unused_support.py`` in the Zephyr tree, which also reports the unused exports and system calls of any build directory). With :kconfig:option:`CONFIG_SAMPLE_TOYBOX_EXPORT_ALLOW`, on by default
 there, the image itself exports and dispatches only what ``export-allow.txt`` beside this file
 lists: what the programs and libraries import, and the system calls the image's own code can
 make from user mode, both derived from a build by the same script (``--allowlist``). The
